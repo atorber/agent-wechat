@@ -289,7 +289,35 @@ test('stdio e2e: wechat_push without account and list action', async (t) => {
     assert.notEqual(list.isError, true, `push list failed: ${JSON.stringify(list)}`);
     const listPayload = parsePayload(list);
     assert.deepEqual(listPayload['allows'], ['wxid-friend-a']);
-    assert.equal(listPayload['pushEnabled'], true);
+    assert.equal(listPayload['restricted'], true);
     assert.equal(listPayload['account'], null);
+  });
+});
+
+test('stdio e2e: wechat_push without an allowlist delivers to any target', async (t) => {
+  await withDaemon(TOKEN, async (daemon) => {
+    const handle = await spawnServer(daemon.url, TOKEN, { account: 'main' });
+    t.after(async () => {
+      handle.child.kill('SIGTERM');
+      await handle.waitExited();
+    });
+    await initialize(handle);
+
+    const result = await callTool(handle, 'wechat_push', {
+      action: 'send',
+      target: 'wxid-anyone-at-all',
+      text: 'no allowlist configured',
+    });
+    assert.notEqual(result.isError, true, `push send failed: ${JSON.stringify(result)}`);
+    const payload = parsePayload(result);
+    assert.equal(payload['state'], 'accepted');
+    assert.equal(payload['target'], 'wxid-anyone-at-all');
+    assert.equal(daemon.requests.filter((request) => request.method === 'POST').length, 1);
+
+    // list reports the unrestricted configuration.
+    const list = await callTool(handle, 'wechat_push', { action: 'list' });
+    const listPayload = parsePayload(list);
+    assert.deepEqual(listPayload['allows'], []);
+    assert.equal(listPayload['restricted'], false);
   });
 });

@@ -18,7 +18,7 @@ async function main(): Promise<void> {
     log(
       'info',
       `serving stdio MCP v${VERSION} against ${config.url} `
-        + `(account: ${config.account ?? 'any'}, push targets: ${config.allows.length})`,
+        + `(account: ${config.account ?? 'any'}, push allowlist: ${config.allows.length > 0 ? config.allows.join(', ') : 'none — any target allowed'})`,
     );
     await runWechatMcpServer({
       version: VERSION,

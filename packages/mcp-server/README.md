@@ -13,7 +13,7 @@ the `wx` CLI.
 | Tool | Scope | Description |
 |---|---|---|
 | `wechat_status` | `read` | Daemon connection status and account list; never returns the API token. |
-| `wechat_push` _(0.2.0)_ | `send` | One-way notification to whitelisted targets; idempotent via the daemon's `Idempotency-Key`. |
+| `wechat_push` _(0.2.0)_ | `send` | One-way notification to WeChat targets (optional allowlist); idempotent via the daemon's `Idempotency-Key`. |
 
 ## Configuration
 
@@ -25,7 +25,7 @@ Precedence: command line > environment > `client.toml`.
 | Server entry | `--server <name>` | `AGENT_WECHAT_SERVER` | `activeServer` |
 | Token | `--token-file` | `AGENT_WECHAT_TOKEN_FILE`, `AGENT_WECHAT_TOKEN` | `servers.<name>.tokenFile` |
 | Account | `--account` | `AGENT_WECHAT_ACCOUNT` | `servers.<name>.defaultAccountId` |
-| Push allowlist _(0.2.0)_ | `--allow <id>` (repeatable) | `AGENT_WECHAT_MCP_ALLOW` (comma-separated) | — |
+| Push allowlist _(0.2.0, optional)_ | `--allow <id>` (repeatable) | `AGENT_WECHAT_MCP_ALLOW` (comma-separated) | — |
 
 `client.toml` is read from `$XDG_CONFIG_HOME/agent-wechat/client.toml`
 (default `~/.config/agent-wechat/client.toml`); `AGENT_WECHAT_CONFIG` selects
@@ -38,10 +38,11 @@ touch.
 
 ## Push semantics (`wechat_push`)
 
-- **Allowlist**: `wechat_push` only delivers to targets listed via `--allow`
-  (repeatable) or `AGENT_WECHAT_MCP_ALLOW` (comma-separated). The match is
-  exact; an empty allowlist disables sending entirely. Lookups (`status`) and
-  `list` work regardless.
+- **Allowlist (optional)**: when `--allow` (repeatable) or
+  `AGENT_WECHAT_MCP_ALLOW` (comma-separated) is configured, `wechat_push`
+  delivers only to those targets (exact match). With no allowlist entry,
+  sends to **any target** are allowed — set one when the MCP client is not
+  fully trusted. Lookups (`status`) and `list` work regardless.
 - **At-most-once**: a send is POSTed to the daemon exactly once with an
   idempotency key (default `mcp:<uuid>`, custom via `key`). The server never
   retries with a different key — a duplicate WeChat message is worse than an

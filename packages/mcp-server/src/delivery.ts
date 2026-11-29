@@ -93,12 +93,13 @@ export interface SendFlowResult {
   readonly note: string;
 }
 
-/** Throws PushKeyError when the target is not on the push allowlist. */
+/** Throws PushKeyError when an allowlist is configured and the target is not on it. An empty allowlist means unrestricted. */
 export function checkAllowlist(allows: readonly string[], target: string): void {
+  if (allows.length === 0) return;
   if (!allows.includes(target)) {
     throw new PushKeyError(
       'invalid_target',
-      `target is not on the push allowlist (allowed: ${allows.length > 0 ? allows.join(', ') : '(empty — push disabled)'})`,
+      `target is not on the push allowlist (allowed: ${allows.join(', ')})`,
     );
   }
 }

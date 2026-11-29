@@ -1,4 +1,4 @@
-/** `wechat_push` — one-way notifications to allowlisted targets via the daemon send API. */
+/** `wechat_push` — one-way notifications via the daemon send API, optionally restricted by an allowlist. */
 
 import type { DaemonClient, SendIntent } from '../daemon/client.ts';
 import {
@@ -19,18 +19,19 @@ export interface PushToolDeps {
 export const pushToolDefinition = {
   name: 'wechat_push',
   description:
-    'Send a one-way notification to a whitelisted WeChat target through the agent-wechat daemon, '
+    'Send a one-way notification to a WeChat target through the agent-wechat daemon, '
     + 'or look up the outcome of a previous send. Actions: "send" (target + text required; '
     + 'idempotent, at-most-once), "status" (look up one send by key or id), '
-    + '"list" (show the push allowlist and account). Send targets must be configured '
-    + 'in the server allowlist (--allow / AGENT_WECHAT_MCP_ALLOW).',
+    + '"list" (show the push configuration). When the server allowlist (--allow / '
+    + 'AGENT_WECHAT_MCP_ALLOW) is configured, only listed targets may receive sends; '
+    + 'without an allowlist any target is allowed.',
   inputSchema: {
     type: 'object' as const,
     properties: {
       action: {
         type: 'string' as const,
         enum: ['send', 'status', 'list'],
-        description: 'send = deliver text to an allowlisted target; status = look up one send; list = show push configuration.',
+        description: 'send = deliver text to a target (restricted to the allowlist when one is configured); status = look up one send; list = show push configuration.',
       },
       target: { type: 'string' as const, description: 'Chat id to push to (e.g. a wxid or @chatroom id). Required for action=send.' },
       text: { type: 'string' as const, description: 'Message text (non-empty, <= 65536 UTF-8 bytes). Required for action=send.' },
@@ -64,7 +65,7 @@ export async function runPushTool(deps: PushToolDeps, args: PushArgs): Promise<M
       action: 'list',
       account: deps.account ?? null,
       allows: deps.allows,
-      pushEnabled: deps.allows.length > 0,
+      restricted: deps.allows.length > 0,
       readbackTimeoutMs: deps.readbackTimeoutMs,
     });
   }

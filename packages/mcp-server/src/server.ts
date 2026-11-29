@@ -21,7 +21,7 @@ export interface WechatMcpServerDeps {
   readonly version: string;
   readonly client: DaemonClient;
   readonly account: string | undefined;
-  /** Push allowlist (exact target ids); empty = push disabled. */
+  /** Push allowlist (exact target ids); empty = unrestricted (any target). */
   readonly allows: readonly string[];
   /** Send readback budget for wechat_push. */
   readonly readbackTimeoutMs: number;
@@ -73,7 +73,8 @@ export async function runWechatMcpServer(deps: WechatMcpServerDeps): Promise<voi
     {
       instructions:
         'Tools in this server talk to the local agent-wechat daemon (HTTP API v1). '
-        + 'wechat_status is read-only. wechat_push delivers one-way notifications only to allowlisted targets '
+        + 'wechat_status is read-only. wechat_push delivers one-way notifications (restricted to the allowlist '
+        + 'when one is configured, otherwise any target) '
         + '(at-most-once, idempotency-key protected) and can look up previous sends. '
         + 'One configured WeChat account set is shared by every client of the daemon.',
       capabilities: { tools: {} },

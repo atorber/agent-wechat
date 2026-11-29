@@ -72,7 +72,10 @@ test('validators reject malformed input', () => {
 test('allowlist is an exact match and blocks everything else', () => {
   checkAllowlist(['wxid-a', '@chatroom-b'], 'wxid-a');
   assert.throws(() => checkAllowlist(['wxid-a'], 'wxid-a '), PushKeyError);
-  assert.throws(() => checkAllowlist([], 'wxid-a'), /push disabled|allowlist/i);
+});
+
+test('an unset (empty) allowlist imposes no restriction', () => {
+  checkAllowlist([], 'wxid-anyone');
 });
 
 test('generated keys look like mcp:<uuid> and are accepted by the validator', () => {
@@ -151,6 +154,23 @@ test('runSendFlow rejects non-allowlisted targets before any HTTP call', async (
     /allowlist/,
   );
   assert.equal(called, false, 'no HTTP call may happen for a blocked target');
+});
+
+test('runSendFlow with no allowlist delivers to any target', async () => {
+  let postedTarget = '';
+  const client = stubClient({
+    sendText: async (_account, target) => {
+      postedTarget = target;
+      return intent({ state: 'accepted', serverId: 'wx-1' });
+    },
+  });
+  const result = await runSendFlow(
+    { ...DEPS, client, allows: [] },
+    { target: 'wxid-anyone', text: 'hi', key: undefined },
+  );
+  assert.equal(postedTarget, 'wxid-anyone');
+  assert.equal(result.state, 'accepted');
+  assert.equal(result.pending, false);
 });
 
 test('lookupSend requires exactly one reference', async () => {

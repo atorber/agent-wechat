@@ -22,7 +22,7 @@ export interface ResolvedConfig {
   readonly token: string;
   /** Selected account, when known; `undefined` lets tools list everything. */
   readonly account: string | undefined;
-  /** Push allowlist (exact target ids; M2). Empty = push disabled. */
+  /** Push allowlist (exact target ids). Empty = unrestricted (any target). */
   readonly allows: readonly string[];
   /** Send readback budget (M2). */
   readonly readbackTimeoutMs: number;
@@ -55,7 +55,7 @@ Options:
   --server <name>          Select a server entry from client.toml by name
   --token-file <path>      File with the daemon API token
   --account <id>           Default WeChat account id
-  --allow <id>             Push allowlist entry; repeatable (used by wechat_push)
+  --allow <id>             Push allowlist entry; repeatable; optional — unset means any target (used by wechat_push)
   --readback-timeout <ms>  Send readback budget in milliseconds (default ${DEFAULT_READBACK_TIMEOUT_MS})
   --help                   Show this help
   --version                Show the version
