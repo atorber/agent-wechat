@@ -13,6 +13,7 @@ import {
   validatePushTarget,
   validatePushText,
 } from '../src/delivery.ts';
+import { DaemonError } from '../src/daemon/errors.ts';
 import type { DaemonClient, SendIntent } from '../src/daemon/client.ts';
 
 function intent(overrides: Partial<SendIntent> = {}): SendIntent {
@@ -176,4 +177,41 @@ test('runSendFlow with no allowlist delivers to any target', async () => {
 test('lookupSend requires exactly one reference', async () => {
   await assert.rejects(() => lookupSend(stubClient({}), 'main', {}), /exactly one/);
   await assert.rejects(() => lookupSend(stubClient({}), 'main', { key: 'k', id: 'i' }), /exactly one/);
+});
+
+test('runSendFlow reports the key when the POST fails ambiguously', async () => {
+  const client = stubClient({
+    sendText: async () => {
+      throw new DaemonError('daemon_unreachable', 'connection reset');
+    },
+  });
+  await assert.rejects(
+    () => runSendFlow({ ...DEPS, client }, { target: 'wxid-a', text: 'hello', key: 'caller-key-ambig' }),
+    (error: unknown) => {
+      assert.ok(error instanceof DaemonError);
+      assert.equal(error.code, 'daemon_unreachable');
+      assert.match(error.message, /caller-key-ambig/);
+      assert.match(error.message, /action status/);
+      return true;
+    },
+  );
+});
+
+test('runSendFlow reports the key when readback polling fails', async () => {
+  const client = stubClient({
+    sendText: async () => intent({ state: 'queued' }),
+    sendByKey: async () => {
+      throw new DaemonError('daemon_unreachable', 'poll timeout');
+    },
+  });
+  await assert.rejects(
+    () => runSendFlow({ ...DEPS, client }, { target: 'wxid-a', text: 'hello', key: 'poll-key-1' }),
+    (error: unknown) => {
+      assert.ok(error instanceof DaemonError);
+      assert.equal(error.code, 'daemon_unreachable');
+      assert.match(error.message, /poll-key-1/);
+      assert.match(error.message, /action status/);
+      return true;
+    },
+  );
 });

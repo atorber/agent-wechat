@@ -189,21 +189,35 @@ function selectEntry(
   return toml?.legacy;
 }
 
+/**
+ * Token precedence matches the documented CLI > env > client.toml order:
+ * `--token-file` → `AGENT_WECHAT_TOKEN` → `AGENT_WECHAT_TOKEN_FILE` →
+ * `tokenFile` in client.toml. A CLI file path must not be overridden by an
+ * ambient `AGENT_WECHAT_TOKEN` in the MCP host environment.
+ */
 async function resolveToken(
   tokenFileArg: string | undefined,
   env: Readonly<Record<string, string | undefined>>,
   entry: ClientTomlServerEntry | undefined,
   readFileImpl: (path: string) => Promise<string>,
 ): Promise<string> {
+  if (tokenFileArg !== undefined) return readTokenFile(tokenFileArg, readFileImpl);
   const direct = env['AGENT_WECHAT_TOKEN'];
   if (typeof direct === 'string' && direct.trim().length > 0) return direct;
-  const file = firstDefined(tokenFileArg, env['AGENT_WECHAT_TOKEN_FILE'], entry?.tokenFile);
+  const file = firstDefined(env['AGENT_WECHAT_TOKEN_FILE'], entry?.tokenFile);
   if (file === undefined) {
     throw new ConfigError(
       'no API token: set --token-file, AGENT_WECHAT_TOKEN_FILE, AGENT_WECHAT_TOKEN, or tokenFile in client.toml',
       'token',
     );
   }
+  return readTokenFile(file, readFileImpl);
+}
+
+async function readTokenFile(
+  file: string,
+  readFileImpl: (path: string) => Promise<string>,
+): Promise<string> {
   let bytes: string;
   try {
     bytes = await readFileImpl(file);

@@ -113,25 +113,30 @@ export async function runSendFlow(deps: SendFlowDeps, input: SendFlowInput): Pro
   const key = input.key === undefined ? generatePushKey() : validatePushKey(input.key);
 
   // At-most-once: exactly one POST. If it throws after the request may have
-  // reached the daemon, we do not retry — the key is reported so the send can
-  // be looked up with action `status`.
+  // reached the daemon, we do not retry — the key is always reported so the
+  // send can be looked up with action `status` (never resend with a new key).
   let intent: SendIntent;
   try {
     intent = await deps.client.sendText(deps.account, target, text, key);
   } catch (error) {
-    if (error instanceof DaemonError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new DaemonError('unexpected_response', `send POST failed ambiguously; look up key ${key} with action status: ${message}`);
+    throw ambiguousSendError(key, error);
   }
   if (typeof intent?.id !== 'string' || intent.id.length === 0) {
-    throw new DaemonError('unexpected_response', 'send POST did not return a send intent with an id');
+    throw new DaemonError(
+      'unexpected_response',
+      `send POST did not return a send intent with an id; look up key ${key} with action status`,
+    );
   }
 
   const deadline = Date.now() + deps.readbackTimeoutMs;
   const pollIntervalMs = deps.pollIntervalMs ?? POLL_INTERVAL_MS_DEFAULT;
   while (!isTerminalState(intent.state) && Date.now() < deadline) {
     await sleep(pollIntervalMs);
-    intent = await deps.client.sendByKey(deps.account, key);
+    try {
+      intent = await deps.client.sendByKey(deps.account, key);
+    } catch (error) {
+      throw ambiguousSendError(key, error);
+    }
   }
 
   const pending = !isTerminalState(intent.state);
@@ -162,6 +167,18 @@ export async function lookupSend(
   }
   if (ref.key !== undefined) return client.sendByKey(account, validatePushKey(ref.key));
   return client.sendById(account, validatePushTarget(ref.id as string));
+}
+
+/** Preserve DaemonError code/status but always surface the key for later lookup. */
+function ambiguousSendError(key: string, error: unknown): DaemonError {
+  const detail = error instanceof Error ? error.message : String(error);
+  const code = error instanceof DaemonError ? error.code : 'unexpected_response';
+  const status = error instanceof DaemonError ? error.status : undefined;
+  return new DaemonError(
+    code,
+    `send outcome uncertain; look up key ${key} with action status: ${detail}`,
+    status,
+  );
 }
 
 function sleep(ms: number): Promise<void> {

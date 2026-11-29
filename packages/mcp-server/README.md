@@ -23,7 +23,7 @@ Precedence: command line > environment > `client.toml`.
 |---|---|---|---|
 | Daemon URL | `--url` | `AGENT_WECHAT_URL` | `client.toml` (`servers.<name>.url`) |
 | Server entry | `--server <name>` | `AGENT_WECHAT_SERVER` | `activeServer` |
-| Token | `--token-file` | `AGENT_WECHAT_TOKEN_FILE`, `AGENT_WECHAT_TOKEN` | `servers.<name>.tokenFile` |
+| Token | `--token-file` | `AGENT_WECHAT_TOKEN`, then `AGENT_WECHAT_TOKEN_FILE` | `servers.<name>.tokenFile` |
 | Account | `--account` | `AGENT_WECHAT_ACCOUNT` | `servers.<name>.defaultAccountId` |
 | Push allowlist _(0.2.0, optional)_ | `--allow <id>` (repeatable) | `AGENT_WECHAT_MCP_ALLOW` (comma-separated) | — |
 
