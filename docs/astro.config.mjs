@@ -106,6 +106,7 @@ export default defineConfig({
             { label: 'Manage Saved stickers', translations: { 'zh-CN': '管理收藏表情' }, slug: 'deepseek-harness/stickers' },
             { label: 'Read receipts', translations: { 'zh-CN': '已读回执' }, slug: 'deepseek-harness/read-receipts' },
           ] },
+          { label: 'Skills', slug: 'use/skills' },
           { label: 'HTTP API', translations: { 'zh-CN': 'HTTP API' }, slug: 'use/api' },
         ] },
         { label: 'How it works', translations: { 'zh-CN': '工作原理' }, items: [
