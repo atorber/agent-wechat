@@ -80,10 +80,10 @@ export default defineConfig({
         ] },
         { label: 'Use it', translations: { 'zh-CN': '使用指南' }, items: [
           { label: 'CLI recipes', translations: { 'zh-CN': 'CLI 常用命令' }, slug: 'use/cli' },
-          { label: 'Contacts', slug: 'use/contacts' },
+          { label: 'Contacts', translations: { 'zh-CN': '联系人' }, slug: 'use/contacts' },
           { label: 'Manage groups', translations: { 'zh-CN': '管理群聊' }, slug: 'use/groups' },
           { label: 'Send attachments', translations: { 'zh-CN': '发送附件' }, slug: 'use/media' },
-          { label: 'Use and manage stickers', slug: 'use/stickers' },
+          { label: 'Use and manage stickers', translations: { 'zh-CN': '使用与管理表情' }, slug: 'use/stickers' },
           { label: 'Settings', translations: { 'zh-CN': '设置' }, slug: 'use/settings' },
           { label: 'Video and image quality', translations: { 'zh-CN': '视频与图片画质' }, slug: 'use/quality' },
           { label: 'OpenClaw', translations: { 'zh-CN': 'OpenClaw' }, items: [
@@ -93,7 +93,7 @@ export default defineConfig({
             { label: 'Remember earlier calls', translations: { 'zh-CN': '记忆过往通话' }, slug: 'openclaw/call-memory' },
             { label: 'Who the bot answers', translations: { 'zh-CN': '响应权限控制' }, slug: 'openclaw/access' },
             { label: 'Agent tools', translations: { 'zh-CN': '智能体工具' }, slug: 'openclaw/tools' },
-            { label: 'Manage Saved stickers', slug: 'openclaw/stickers' },
+            { label: 'Manage Saved stickers', translations: { 'zh-CN': '管理“我的表情”' }, slug: 'openclaw/stickers' },
             { label: 'Read receipts', translations: { 'zh-CN': '已读回执' }, slug: 'openclaw/read-receipts' },
           ] },
           { label: 'DeepSeek Harness', translations: { 'zh-CN': 'DeepSeek Harness' }, items: [
@@ -106,6 +106,8 @@ export default defineConfig({
             { label: 'Manage Saved stickers', translations: { 'zh-CN': '管理收藏表情' }, slug: 'deepseek-harness/stickers' },
             { label: 'Read receipts', translations: { 'zh-CN': '已读回执' }, slug: 'deepseek-harness/read-receipts' },
           ] },
+          { label: 'MCP server', translations: { 'zh-CN': 'MCP 服务' }, slug: 'use/mcp' },
+          { label: 'Skills', slug: 'use/skills' },
           { label: 'HTTP API', translations: { 'zh-CN': 'HTTP API' }, slug: 'use/api' },
         ] },
         { label: 'How it works', translations: { 'zh-CN': '工作原理' }, items: [
@@ -125,7 +127,7 @@ export default defineConfig({
           { label: 'Calls API', translations: { 'zh-CN': '通话控制 API' }, slug: 'reference/calls-api' },
           { label: 'Call media API', translations: { 'zh-CN': '通话媒体 API' }, slug: 'reference/calls-media' },
           { label: 'Rust libraries', translations: { 'zh-CN': 'Rust 开发库' }, slug: 'reference/rust-libraries' },
-          { label: 'Sticker API', slug: 'reference/stickers' },
+          { label: 'Sticker API', translations: { 'zh-CN': '表情 API' }, slug: 'reference/stickers' },
           { label: 'Troubleshooting', translations: { 'zh-CN': '故障排查' }, slug: 'reference/troubleshooting' },
           { label: 'Build from source', translations: { 'zh-CN': '源码构建' }, slug: 'reference/build' },
           { label: 'Translate', translations: { 'zh-CN': '参与翻译' }, slug: 'reference/translate' },
