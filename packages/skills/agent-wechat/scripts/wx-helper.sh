@@ -2,6 +2,8 @@
 set -euo pipefail
 
 # Locate the configured native CLI without splitting executable paths or argv.
+# Fingerprint only enough to reject unrelated binaries named wx; command syntax
+# for agents still comes from that binary's --help, not from this script.
 WX_CMD=()
 is_native() {
   local help
