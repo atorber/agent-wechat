@@ -38,6 +38,20 @@ export interface RequestOptions {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+/** Mirror of the daemon's NativeSendIntent (packages/shared native.generated.ts). */
+export interface SendIntent {
+  readonly id: string;
+  readonly accountId: string;
+  readonly destination: string;
+  /** queued | submitting | accepted | failed | needs_review | cancelled */
+  readonly state: string;
+  readonly clientId: string | null;
+  readonly serverId: string | null;
+  readonly errorCode: string | null;
+  readonly localMessageId?: string | undefined;
+  readonly createdAt: string;
+}
+
 export class DaemonClient {
   readonly #origin: string;
   readonly #token: string;
@@ -65,6 +79,30 @@ export class DaemonClient {
       throw new DaemonError('unexpected_response', 'GET /v1/accounts returned no items array');
     }
     return payload as { items: unknown[] };
+  }
+
+  /** POST /v1/accounts/{a}/sends — plain text send under an idempotency key. */
+  async sendText(account: string, threadId: string, text: string, idempotencyKey: string): Promise<SendIntent> {
+    return this.#request('POST', `/v1/accounts/${encodeURIComponent(account)}/sends`, {
+      body: { threadId, text },
+      idempotencyKey,
+    }) as Promise<SendIntent>;
+  }
+
+  /** GET /v1/accounts/{a}/sends/by-idempotency-key?key=… */
+  async sendByKey(account: string, key: string): Promise<SendIntent> {
+    return this.#request(
+      'GET',
+      `/v1/accounts/${encodeURIComponent(account)}/sends/by-idempotency-key?key=${encodeURIComponent(key)}`,
+    ) as Promise<SendIntent>;
+  }
+
+  /** GET /v1/accounts/{a}/sends/{id} */
+  async sendById(account: string, id: string): Promise<SendIntent> {
+    return this.#request(
+      'GET',
+      `/v1/accounts/${encodeURIComponent(account)}/sends/${encodeURIComponent(id)}`,
+    ) as Promise<SendIntent>;
   }
 
   async #request(

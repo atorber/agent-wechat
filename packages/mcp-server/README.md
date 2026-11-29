@@ -36,6 +36,23 @@ Use a **dedicated least-privilege token** for MCP: `wx` token issuance with
 scopes `read` (+ `send` for push) limited to the accounts the server should
 touch.
 
+## Push semantics (`wechat_push`)
+
+- **Allowlist**: `wechat_push` only delivers to targets listed via `--allow`
+  (repeatable) or `AGENT_WECHAT_MCP_ALLOW` (comma-separated). The match is
+  exact; an empty allowlist disables sending entirely. Lookups (`status`) and
+  `list` work regardless.
+- **At-most-once**: a send is POSTed to the daemon exactly once with an
+  idempotency key (default `mcp:<uuid>`, custom via `key`). The server never
+  retries with a different key — a duplicate WeChat message is worse than an
+  ambiguous outcome.
+- **Readback**: after the POST the server polls the send by key until it
+  reaches a terminal state (`accepted` / `failed` / `needs_review` /
+  `cancelled`) or the readback budget (`--readback-timeout`, default 20 s)
+  expires. A still-unsettled send is reported as `pending: true` **with its
+  key**; look it up later with `action: "status"`. Never resend on
+  `pending` — use the key to decide.
+
 ## Run
 
 ```bash

@@ -21,7 +21,11 @@ interface ChildHandle {
   waitExited(): Promise<void>;
 }
 
-async function spawnServer(daemonUrl: string, token: string): Promise<ChildHandle> {
+async function spawnServer(
+  daemonUrl: string,
+  token: string,
+  options: { account?: string; allow?: string } = {},
+): Promise<ChildHandle> {
   const child = spawn(process.execPath, ['--experimental-strip-types', CLI_PATH], {
     env: {
       ...process.env,
@@ -29,6 +33,8 @@ async function spawnServer(daemonUrl: string, token: string): Promise<ChildHandl
       AGENT_WECHAT_CONFIG: '/nonexistent/agent-wechat/client.toml',
       AGENT_WECHAT_URL: daemonUrl,
       AGENT_WECHAT_TOKEN: token,
+      ...(options.account === undefined ? {} : { AGENT_WECHAT_ACCOUNT: options.account }),
+      ...(options.allow === undefined ? {} : { AGENT_WECHAT_MCP_ALLOW: options.allow }),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -120,7 +126,7 @@ test('stdio e2e: initialize, list tools, call wechat_status', async (t) => {
     const listed = await handle.request({ method: 'tools/list', params: {} });
     const tools = (listed['result'] as { tools: { name: string }[] } | undefined)?.tools;
     assert.ok(Array.isArray(tools), 'tools/list must return tools');
-    assert.deepEqual(tools.map((tool) => tool.name), ['wechat_status']);
+    assert.deepEqual(tools.map((tool) => tool.name), ['wechat_status', 'wechat_push']);
 
     const called = await handle.request({
       method: 'tools/call',
@@ -168,5 +174,122 @@ test('stdio e2e: bad token surfaces as an isError tool result', async (t) => {
     assert.equal(result.isError, true, 'bad token must produce an isError result');
     const body = JSON.parse(result.content[0]?.text ?? '{}') as { error?: { code?: string } };
     assert.equal(body.error?.code, 'unauthorized');
+  });
+});
+
+interface ToolCallResult {
+  isError?: boolean;
+  content: { type: string; text: string }[];
+}
+
+async function callTool(handle: ChildHandle, name: string, args: Record<string, unknown>): Promise<ToolCallResult> {
+  const called = await handle.request({
+    method: 'tools/call',
+    params: { name, arguments: args },
+  });
+  const result = called['result'] as ToolCallResult | undefined;
+  assert.ok(result !== undefined, `tools/call ${name} must return a result`);
+  return result;
+}
+
+function parsePayload(result: ToolCallResult): Record<string, unknown> {
+  return JSON.parse(result.content[0]?.text ?? '{}') as Record<string, unknown>;
+}
+
+test('stdio e2e: wechat_push send → delivered, key lookup works, one POST only', async (t) => {
+  await withDaemon(TOKEN, async (daemon) => {
+    const handle = await spawnServer(daemon.url, TOKEN, {
+      account: 'main',
+      allow: 'wxid-friend-a,wxid-friend-b',
+    });
+    t.after(async () => {
+      handle.child.kill('SIGTERM');
+      await handle.waitExited();
+    });
+    await initialize(handle);
+
+    const result = await callTool(handle, 'wechat_push', {
+      action: 'send',
+      target: 'wxid-friend-a',
+      text: 'hello from mcp',
+    });
+    assert.notEqual(result.isError, true, `push send failed: ${JSON.stringify(result)}`);
+    const payload = parsePayload(result);
+    assert.equal(payload['action'], 'send');
+    assert.equal(payload['state'], 'accepted');
+    assert.equal(payload['pending'], false);
+    assert.equal(payload['target'], 'wxid-friend-a');
+    assert.ok(typeof payload['key'] === 'string' && payload['key'].startsWith('mcp:'), 'key must be generated as mcp:<uuid>');
+    const key = payload['key'] as string;
+
+    // Exactly one POST, carrying the Idempotency-Key.
+    const posts = daemon.requests.filter((request) => request.method === 'POST');
+    assert.equal(posts.length, 1, `expected exactly one POST, got ${posts.length}`);
+
+    // The generated key is retrievable via action=status.
+    const status = await callTool(handle, 'wechat_push', { action: 'status', key });
+    assert.notEqual(status.isError, true, `push status failed: ${JSON.stringify(status)}`);
+    const statusPayload = parsePayload(status);
+    assert.equal(statusPayload['state'], 'accepted');
+    assert.equal(statusPayload['sendId'], payload['sendId']);
+
+    // stdout + token hygiene.
+    for (const line of handle.stdoutLines) {
+      if (line.trim().length === 0) continue;
+      const parsed = JSON.parse(line) as { jsonrpc?: string };
+      assert.equal(parsed.jsonrpc, '2.0');
+    }
+    assert.ok(!handle.stderrText().includes(TOKEN), 'stderr leaked the token');
+  });
+});
+
+test('stdio e2e: wechat_push respects the allowlist', async (t) => {
+  await withDaemon(TOKEN, async (daemon) => {
+    const handle = await spawnServer(daemon.url, TOKEN, {
+      account: 'main',
+      allow: 'wxid-friend-a',
+    });
+    t.after(async () => {
+      handle.child.kill('SIGTERM');
+      await handle.waitExited();
+    });
+    await initialize(handle);
+
+    const result = await callTool(handle, 'wechat_push', {
+      action: 'send',
+      target: 'wxid-not-allowed',
+      text: 'should not go out',
+    });
+    assert.equal(result.isError, true, 'non-allowlisted target must fail');
+    const payload = parsePayload(result);
+    const error = payload['error'] as { code: string } | undefined;
+    assert.equal(error?.code, 'invalid_target');
+    assert.equal(daemon.requests.filter((request) => request.method === 'POST').length, 0, 'no POST may reach the daemon');
+  });
+});
+
+test('stdio e2e: wechat_push without account and list action', async (t) => {
+  await withDaemon(TOKEN, async (daemon) => {
+    // No AGENT_WECHAT_ACCOUNT: push send must fail with no_account.
+    const handle = await spawnServer(daemon.url, TOKEN, { allow: 'wxid-friend-a' });
+    t.after(async () => {
+      handle.child.kill('SIGTERM');
+      await handle.waitExited();
+    });
+    await initialize(handle);
+
+    const send = await callTool(handle, 'wechat_push', { action: 'send', target: 'wxid-friend-a', text: 'x' });
+    assert.equal(send.isError, true, 'push without account must fail');
+    const sendPayload = parsePayload(send);
+    const sendError = sendPayload['error'] as { code: string } | undefined;
+    assert.equal(sendError?.code, 'no_account');
+
+    // list works regardless of account and reports push config.
+    const list = await callTool(handle, 'wechat_push', { action: 'list' });
+    assert.notEqual(list.isError, true, `push list failed: ${JSON.stringify(list)}`);
+    const listPayload = parsePayload(list);
+    assert.deepEqual(listPayload['allows'], ['wxid-friend-a']);
+    assert.equal(listPayload['pushEnabled'], true);
+    assert.equal(listPayload['account'], null);
   });
 });

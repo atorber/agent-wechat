@@ -24,6 +24,8 @@ async function main(): Promise<void> {
       version: VERSION,
       client,
       account: config.account,
+      allows: config.allows,
+      readbackTimeoutMs: config.readbackTimeoutMs,
       onExit: () => process.exit(0),
     });
   } catch (error) {

@@ -13,12 +13,18 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import type { DaemonClient } from './daemon/client.ts';
 import { DaemonError } from './daemon/errors.ts';
+import { PushKeyError } from './delivery.ts';
 import { runStatusTool, statusToolDefinition, type McpToolResult } from './tools/status.ts';
+import { pushToolDefinition, runPushTool } from './tools/push.ts';
 
 export interface WechatMcpServerDeps {
   readonly version: string;
   readonly client: DaemonClient;
   readonly account: string | undefined;
+  /** Push allowlist (exact target ids); empty = push disabled. */
+  readonly allows: readonly string[];
+  /** Send readback budget for wechat_push. */
+  readonly readbackTimeoutMs: number;
   /** Called after the transport closes so the host can exit cleanly. */
   readonly onExit?: (() => void) | undefined;
 }
@@ -48,13 +54,28 @@ export async function runWechatMcpServer(deps: WechatMcpServerDeps): Promise<voi
       ...statusToolDefinition,
       run: () => runStatusTool({ client: deps.client, account: deps.account }),
     },
+    {
+      ...pushToolDefinition,
+      run: (args) =>
+        runPushTool(
+          {
+            client: deps.client,
+            account: deps.account,
+            allows: deps.allows,
+            readbackTimeoutMs: deps.readbackTimeoutMs,
+          },
+          args,
+        ),
+    },
   ];
   const server = new Server(
     { name: 'agent-wechat', version: deps.version },
     {
       instructions:
         'Tools in this server talk to the local agent-wechat daemon (HTTP API v1). '
-        + 'wechat_status is read-only. One configured WeChat account set is shared by every client of the daemon.',
+        + 'wechat_status is read-only. wechat_push delivers one-way notifications only to allowlisted targets '
+        + '(at-most-once, idempotency-key protected) and can look up previous sends. '
+        + 'One configured WeChat account set is shared by every client of the daemon.',
       capabilities: { tools: {} },
     },
   );
@@ -70,6 +91,9 @@ export async function runWechatMcpServer(deps: WechatMcpServerDeps): Promise<voi
       return (await tool.run(request.params.arguments ?? {})) as unknown as CallToolResult;
     } catch (error) {
       if (error instanceof DaemonError) {
+        return errorResult(error.code, error.message) as unknown as CallToolResult;
+      }
+      if (error instanceof PushKeyError) {
         return errorResult(error.code, error.message) as unknown as CallToolResult;
       }
       return errorResult(
