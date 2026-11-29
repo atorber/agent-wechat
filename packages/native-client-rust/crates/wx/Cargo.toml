@@ -18,7 +18,8 @@ call-audio = []
 [dependencies]
 wechat-platform = { path = "../wechat-platform" }
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["string"] }
+clap_complete = "4"
 tokio = { workspace = true, features = ["io-std", "io-util"] }
 axum.workspace = true
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
@@ -33,6 +34,7 @@ wechat-media = { path = "../wechat-media" }
 wechat-profile = { path = "../wechat-profile" }
 wechat-calls = { path = "../wechat-calls", features = ["native-opus"] }
 wechat-audio = { path = "../wechat-audio", features = ["native-audio"] }
+wechat-call-client = { path = "../wechat-call-client" }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
 futures-util = "0.3"
@@ -43,7 +45,7 @@ fs2.workspace = true
 tempfile.workspace = true
 sha2.workspace = true
 toml = "0.8"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]

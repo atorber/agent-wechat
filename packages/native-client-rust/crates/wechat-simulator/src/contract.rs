@@ -89,6 +89,10 @@ pub enum Request {
         session: Session,
         request: wechat_protocol::GroupRpc,
     },
+    ContactMutation {
+        session: Session,
+        request: wechat_protocol::ContactRpc,
+    },
     GroupDetail {
         session: Session,
         room: String,
@@ -97,6 +101,32 @@ pub enum Request {
         session: Session,
         room: String,
     },
+}
+impl Request {
+    /// The request's `op` tag, for counting what the hub asked for.
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::StartLogin { .. } => "start_login",
+            Self::PollLogin { .. } => "poll_login",
+            Self::CompleteLogin { .. } => "complete_login",
+            Self::RefreshLogin { .. } => "refresh_login",
+            Self::Logout { .. } => "logout",
+            Self::Heartbeat { .. } => "heartbeat",
+            Self::Sync { .. } => "sync",
+            Self::SendText { .. } => "send_text",
+            Self::SendTextWithSource { .. } => "send_text_with_source",
+            Self::SendQuote { .. } => "send_quote",
+            Self::Poll { .. } => "poll",
+            Self::Media { .. } => "media",
+            Self::Read { .. } => "read",
+            Self::Contacts { .. } => "contacts",
+            Self::Avatar { .. } => "avatar",
+            Self::GroupMutation { .. } => "group_mutation",
+            Self::ContactMutation { .. } => "contact_mutation",
+            Self::GroupDetail { .. } => "group_detail",
+            Self::Room { .. } => "room",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,6 +191,24 @@ pub enum SendFault {
     LostAcknowledgment,
 }
 
+/// Error code the scenario service returns for a refused saved-device sign-in.
+/// Its response also carries the refusal's `serviceCode`.
+pub const SAVED_LOGIN_REFUSED: &str = "saved_device_login_refused";
+
+/// The scenario refused a saved-device sign-in with this service code, as
+/// set by [`Control::SavedLoginFault`]. The adapter turns it back into the
+/// typed saved-device refusal the native client reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedLoginRefused(pub i32);
+
+impl std::fmt::Display for SavedLoginRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SAVED_LOGIN_REFUSED)
+    }
+}
+
+impl std::error::Error for SavedLoginRefused {}
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupFault {
@@ -168,6 +216,24 @@ pub enum GroupFault {
     Reject,
     PartialMembers,
     LostAcknowledgment,
+}
+
+/// Metadata lookups that [`Control::MetadataFault`] can fail.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataKind {
+    Contacts,
+    Room,
+    GroupDetail,
+}
+impl MetadataKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Contacts => "contacts",
+            Self::Room => "room",
+            Self::GroupDetail => "group_detail",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -197,9 +263,41 @@ pub enum Control {
         account: String,
         fault: GroupFault,
     },
+    /// Another member changed a joined group. Its name or announcement is
+    /// updated, its member and detail versions advance, and the group's contact
+    /// record is delivered through sync, so the hub refreshes it.
+    GroupChange {
+        account: String,
+        room: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        announcement: Option<String>,
+    },
+    /// Seed synthetic joined groups with versioned contact records in the
+    /// account's sync stream so the hub must fetch their member lists after
+    /// login.
+    SeedGroups {
+        account: String,
+        count: u32,
+    },
+    /// The account's next `count` valid lookups of one metadata kind, for any
+    /// group or contact, fail as if the network dropped them. `count` 0 clears
+    /// the fault. The state reports what remains.
+    MetadataFault {
+        account: String,
+        kind: MetadataKind,
+        count: u32,
+    },
     SendFault {
         account: String,
         fault: SendFault,
+    },
+    /// Refuses the account's saved-device sign-ins with `code` until cleared
+    /// with `null`. QR sign-ins are unaffected.
+    SavedLoginFault {
+        account: String,
+        code: Option<i32>,
     },
     Revoke {
         account: String,

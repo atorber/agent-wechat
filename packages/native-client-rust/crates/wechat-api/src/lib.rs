@@ -4,6 +4,7 @@ mod actions;
 mod calls;
 #[cfg(test)]
 mod calls_interface_tests;
+mod contact_requests;
 pub mod contracts;
 mod groups;
 #[cfg(test)]
@@ -93,6 +94,7 @@ pub fn version() -> Version {
 struct App {
     core: Arc<Core>,
     token_hash: [u8; 32],
+    call_tickets: calls::CallSocketTickets,
 }
 #[derive(Clone)]
 struct Claims {
@@ -135,6 +137,23 @@ impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
         let message = error.to_string();
         for (code, status) in [
+            ("stale_contact_request", StatusCode::PRECONDITION_FAILED),
+            ("stale_contact_privacy", StatusCode::PRECONDITION_FAILED),
+            ("contact_privacy_unresolved", StatusCode::CONFLICT),
+            ("contact_privacy_pending", StatusCode::CONFLICT),
+            ("contact_flags_unresolved", StatusCode::CONFLICT),
+            ("stale_recipient_reference", StatusCode::CONFLICT),
+            ("contact_request_not_actionable", StatusCode::CONFLICT),
+            ("invalid_contact_input", StatusCode::BAD_REQUEST),
+            ("one_contact_change_per_request", StatusCode::BAD_REQUEST),
+            ("no_contact_change", StatusCode::BAD_REQUEST),
+            ("contact_snapshot_incomplete", StatusCode::CONFLICT),
+            ("contact_identity_mismatch", StatusCode::CONFLICT),
+            ("invalid_contact_snapshot", StatusCode::CONFLICT),
+            ("contact_discovery_rejected", StatusCode::BAD_GATEWAY),
+            ("invalid_recipient_reference", StatusCode::BAD_REQUEST),
+            ("invalid_contact_request_id", StatusCode::BAD_REQUEST),
+            ("invalid_contact_idempotency_key", StatusCode::BAD_REQUEST),
             ("sticker_preparation_not_found", StatusCode::NOT_FOUND),
             ("custom_sticker_not_found", StatusCode::NOT_FOUND),
             ("sticker_revision_mismatch", StatusCode::PRECONDITION_FAILED),
@@ -225,6 +244,7 @@ impl From<anyhow::Error> for ApiError {
             "media_key_missing",
             "sticker_metadata_invalid",
             "sticker_source_not_allowed",
+            "tp_media_source_not_allowed",
         ] {
             if error.chain().any(|cause| cause.to_string() == code) {
                 return Self(StatusCode::CONFLICT, code);
@@ -418,6 +438,12 @@ impl From<anyhow::Error> for ApiError {
                 "idempotency_conflict",
             ),
             (
+                "idempotency_key_expired",
+                StatusCode::CONFLICT,
+                "idempotency_key_expired",
+            ),
+            ("operation_expired", StatusCode::GONE, "operation_expired"),
+            (
                 "read_state_conflict",
                 StatusCode::CONFLICT,
                 "read_state_conflict",
@@ -437,6 +463,18 @@ impl From<anyhow::Error> for ApiError {
                 StatusCode::NOT_FOUND,
                 "login_challenge_unavailable",
             ),
+            (
+                "media_job_not_retryable",
+                StatusCode::CONFLICT,
+                "media_job_not_retryable",
+            ),
+            (
+                "media_queue_full",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "media_queue_full",
+            ),
+            ("voice_cancelled", StatusCode::GONE, "voice_cancelled"),
+            ("media_cancelled", StatusCode::GONE, "media_cancelled"),
             ("unsupported", StatusCode::CONFLICT, "unsupported_profile"),
             ("not supported", StatusCode::CONFLICT, "unsupported_profile"),
             ("invalid", StatusCode::BAD_REQUEST, "invalid_request"),
@@ -448,39 +486,104 @@ impl From<anyhow::Error> for ApiError {
         Self(StatusCode::INTERNAL_SERVER_ERROR, "operation_failed")
     }
 }
+fn parse_call_socket_ticket_route(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+) -> Option<(
+    String,
+    wechat_core::call_types::CallTicketSocket,
+    Option<String>,
+    String,
+)> {
+    if method != axum::http::Method::GET {
+        return None;
+    }
+    let rest = uri.path().strip_prefix("/v1/accounts/")?;
+    let (account, tail) = rest.split_once('/')?;
+    if account.is_empty() {
+        return None;
+    }
+    let (socket, call_id) = if tail == "calls/socket" {
+        (wechat_core::call_types::CallTicketSocket::Control, None)
+    } else if let Some(mid) = tail
+        .strip_prefix("calls/")
+        .and_then(|s| s.strip_suffix("/media"))
+    {
+        if mid.is_empty()
+            || mid.len() > 200
+            || !mid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        {
+            return None;
+        }
+        (
+            wechat_core::call_types::CallTicketSocket::Media,
+            Some(mid.to_owned()),
+        )
+    } else {
+        return None;
+    };
+    let query = uri.query()?;
+    let mut found = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "ticket" {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v.to_owned());
+            }
+        }
+    }
+    let ticket = found?;
+    Some((account.to_owned(), socket, call_id, ticket))
+}
+
 async fn authorize(State(app): State<App>, mut request: Request, next: Next) -> Response {
     if request.method() == axum::http::Method::GET && request.uri().path() == "/health" {
         return next.run(request).await;
     }
-    let Some(token) = request
+    let claims = if let Some(token) = request
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-    else {
-        return ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    };
-    if token.len() > 1024 {
-        return ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
-    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    let claims = if bool::from(digest.ct_eq(&app.token_hash)) {
-        Some(Claims { grant: None })
-    } else {
-        let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
-        app.core
-            .store
-            .access_tokens()
-            .ok()
-            .and_then(|tokens| {
-                tokens.into_iter().find(|t| {
-                    !t.revoked
-                        && t.expires_at
-                            .is_none_or(|e| e > wechat_store::unix_seconds())
-                        && bool::from(t.digest.as_bytes().ct_eq(hash.as_bytes()))
+    {
+        if token.len() > 1024 {
+            return ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        }
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if bool::from(digest.ct_eq(&app.token_hash)) {
+            Some(Claims { grant: None })
+        } else {
+            let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+            app.core
+                .store
+                .access_tokens()
+                .ok()
+                .and_then(|tokens| {
+                    tokens.into_iter().find(|t| {
+                        !t.revoked
+                            && t.expires_at
+                                .is_none_or(|e| e > wechat_store::unix_seconds())
+                            && bool::from(t.digest.as_bytes().ct_eq(hash.as_bytes()))
+                    })
                 })
-            })
-            .map(|grant| Claims { grant: Some(grant) })
+                .map(|grant| Claims { grant: Some(grant) })
+        }
+    } else if request.headers().get("authorization").is_none() {
+        parse_call_socket_ticket_route(request.method(), request.uri()).and_then(
+            |(account, socket, call_id, ticket)| {
+                let canonical = app.core.store.resolve_account(&account).unwrap_or(account);
+                let claims =
+                    app.call_tickets
+                        .consume(&ticket, &canonical, socket, call_id.as_deref())?;
+                claims.valid(&app.core.store).then_some(claims)
+            },
+        )
+    } else {
+        None
     };
     let Some(claims) = claims else {
         return ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
@@ -786,6 +889,8 @@ struct PageQuery {
     search: Option<String>,
     /// Only list chats of this kind: `direct`, `group` or `system`.
     kind: Option<String>,
+    /// Contact lists only: friend (default), non_contact, unknown, or all cached people.
+    relation: Option<String>,
 }
 impl PageQuery {
     fn catalog(&self) -> ApiResult<wechat_core::CatalogQuery> {
@@ -802,6 +907,7 @@ impl PageQuery {
             cursor: self.cursor.clone(),
             search: self.search.clone(),
             thread_kind: self.kind.clone(),
+            relation: self.relation.clone(),
         })
     }
     fn profile(&self) -> ApiResult<wechat_profile::ListQuery> {
@@ -1035,14 +1141,8 @@ async fn recover_projection(
     Path(a): Path<String>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "admin")?;
-    let guard = app.core.lock_account(&a).await?;
-    Ok(Json(
-        work(move || {
-            let _guard = guard;
-            app.core.recover_projection(&a)
-        })
-        .await?,
-    ))
+    // Core serializes recovery with background replay of the same journal.
+    Ok(Json(app.core.recover_projection_online(&a).await?))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1098,11 +1198,26 @@ async fn read_state(
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EventQuery {
-    /// Return events after this cursor, a decimal string. Defaults to 0, the start.
+    /// Return events after this cursor, a decimal string. Defaults to 0, which returns
+    /// `event_cursor_expired` once older events have been dropped; use `newest` to start at the end.
     #[serde(default)]
     after: Option<String>,
     /// Events per JSON page. Defaults to 100. The stream ignores it.
     limit: Option<usize>,
+    /// True to start at the end of the log instead of a cursor: a JSON page holds the most recent
+    /// events, oldest first, and its `nextCursor` is the newest event's cursor; the stream sends
+    /// only events added after it connects, unless a `Last-Event-ID` header resumes it. Cannot be
+    /// combined with `after`.
+    #[serde(default)]
+    newest: bool,
+}
+impl EventQuery {
+    fn checked(&self) -> ApiResult<()> {
+        if self.newest && self.after.is_some() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+        }
+        Ok(())
+    }
 }
 fn decimal(value: Option<&str>) -> ApiResult<i64> {
     let v = value.unwrap_or("0");
@@ -1130,8 +1245,14 @@ async fn events(
         return stream(State(app), Extension(c), Path(a), headers, Query(q)).await;
     }
     c.require(Some(&a), "read")?;
+    q.checked()?;
     let after = decimal(q.after.as_deref())?;
-    let items = app.core.store.events(&a, after, q.limit.unwrap_or(100))?;
+    let limit = q.limit.unwrap_or(100);
+    let items = if q.newest {
+        app.core.store.newest_events(&a, limit)?
+    } else {
+        app.core.store.events(&a, after, limit)?
+    };
     Ok(Json(
         json!({"items":items,"nextCursor":items.last().map(|v|v.cursor.clone()).unwrap_or_else(||after.to_string())}),
     ).into_response())
@@ -1144,8 +1265,18 @@ async fn stream(
     Query(q): Query<EventQuery>,
 ) -> ApiResult<Response> {
     c.require(Some(&a), "read")?;
+    q.checked()?;
     let last = headers.get("last-event-id").and_then(|v| v.to_str().ok());
-    let mut after = decimal(q.after.as_deref().or(last))?;
+    // A reconnecting EventSource sends Last-Event-ID, which outranks `newest`.
+    let mut after = match q.after.as_deref().or(last) {
+        None if q.newest => app
+            .core
+            .store
+            .event_boundary(&a)?
+            .parse()
+            .context("event boundary unreadable")?,
+        cursor => decimal(cursor)?,
+    };
     app.core.store.events(&a, after, 1)?;
     let events = async_stream::stream! {
         yield Ok::<_,std::convert::Infallible>(Event::default().comment("connected"));
@@ -1268,6 +1399,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
     let app = App {
         core,
         token_hash: Sha256::digest(token.as_bytes()).into(),
+        call_tickets: calls::CallSocketTickets::default(),
     };
     let routes = Router::new()
         .api_route("/health", get(|| async { Json(json!({"status":"ok"})) }))
@@ -1328,6 +1460,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .merge(stickers::routes())
         .merge(actions::routes())
         .merge(groups::routes())
+        .merge(contact_requests::routes())
         .merge(call_routes())
         .with_state(app.clone());
     // Resolve aliases before route matching so scope checks and vault AAD always
@@ -1492,6 +1625,7 @@ mod tests {
             "media_key_missing",
             "sticker_metadata_invalid",
             "sticker_source_not_allowed",
+            "tp_media_source_not_allowed",
         ] {
             let ApiError(status, actual) =
                 ApiError::from(anyhow::anyhow!("{code}").context("bounded media discovery"));
@@ -1572,6 +1706,63 @@ mod tests {
             .unwrap();
         assert_eq!(frame.into_data().unwrap().as_ref(), b": connected\n\n");
         assert!(core.store.events("one", 0, 10).unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn newest_events_start_at_the_end_of_the_log() {
+        let (_temp, core, app) = setup();
+        let get = |path: &'static str| call(app.clone(), "GET", path, Some(OWNER), None);
+        let empty = get("/v1/accounts/one/events?newest=true&limit=1").await;
+        assert_eq!(empty.0, StatusCode::OK);
+        assert_eq!(empty.1, json!({"items":[],"nextCursor":"0"}));
+        for n in 1..=3 {
+            core.store
+                .append_event("one", "account.push", &json!({"n":n}))
+                .unwrap();
+        }
+        let (status, page) = get("/v1/accounts/one/events?newest=true&limit=2").await;
+        assert_eq!(status, StatusCode::OK);
+        let cursors: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["cursor"].as_str().unwrap())
+            .collect();
+        assert_eq!(cursors, ["2", "3"]);
+        assert_eq!(page["nextCursor"], "3");
+        for path in [
+            "/v1/accounts/one/events?newest=true&after=0",
+            "/v1/accounts/one/events/stream?newest=true&after=0",
+        ] {
+            assert_eq!(get(path).await.0, StatusCode::BAD_REQUEST, "{path}");
+        }
+        // The stream skips events that existed when it connected.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/accounts/one/events/stream?newest=true")
+                    .header("authorization", format!("Bearer {OWNER}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        core.store
+            .append_event("one", "account.push", &json!({"n":4}))
+            .unwrap();
+        let mut body = response.into_body();
+        let mut text = String::new();
+        while !(text.contains("id: ") && text.ends_with("\n\n")) {
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            text.push_str(std::str::from_utf8(&frame.into_data().unwrap()).unwrap());
+        }
+        assert!(text.contains("id: 4\n"), "{text}");
+        assert!(!text.contains("id: 3\n"), "{text}");
     }
     #[tokio::test]
     async fn media_lookup_batch_requires_media_scope_and_rejects_unbounded_inputs() {
@@ -2829,5 +3020,42 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(provision_token(&p, true).is_err());
         assert_eq!(fs::read_to_string(p).unwrap().trim(), first);
+    }
+    #[test]
+    fn media_retry_errors_map_to_expected_http_statuses() {
+        let not_retryable = ApiError::from(anyhow::anyhow!("media_job_not_retryable"));
+        assert_eq!(not_retryable.0, StatusCode::CONFLICT);
+        assert_eq!(not_retryable.1, "media_job_not_retryable");
+        let queue_full = ApiError::from(anyhow::anyhow!("media_queue_full"));
+        assert_eq!(queue_full.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(queue_full.1, "media_queue_full");
+    }
+    #[tokio::test]
+    async fn account_storage_route_reports_usage_and_enforces_read_scope() {
+        let (_t, core, app) = setup();
+        let (status, usage) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/storage",
+            Some(OWNER),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(usage["fileBytes"].as_i64().unwrap() > 0);
+        assert_eq!(usage["unresolved"]["syncBatchesBlocked"], 0);
+        assert_eq!(usage["unresolved"]["sendsNeedReview"], 0);
+
+        let token = "send-only-token-0123456789abcdef01234567";
+        let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+        core.store
+            .issue_token("send only", &hash, &["one".into()], &["send".into()], None)
+            .unwrap();
+        assert_eq!(
+            call(app, "GET", "/v1/accounts/one/storage", Some(token), None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
     }
 }

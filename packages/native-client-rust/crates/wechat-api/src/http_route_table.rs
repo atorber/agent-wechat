@@ -74,6 +74,16 @@ pub(crate) struct Route {
 }
 
 pub(crate) const ROUTES: &[Route] = &[
+    Route {method:"POST",path:"/v1/accounts/{a}/search/contacts",id:"searchContacts",tag:"contacts",scope:Scope::One("read"),idempotency:Idempotency::No,request:Body::Type("NativeContactSearchRequest"),query:Body::None,response:Body::Type("NativeContactSearch"),status:200,sdk:&[("response","NativeContactSearch")],summary:"Discover a person on WeChat and return an opaque send reference."},
+    Route {method:"GET",path:"/v1/accounts/{a}/contact-requests",id:"contactRequests",tag:"contacts",scope:Scope::One("read"),idempotency:Idempotency::No,request:Body::None,query:Body::Type("NativeContactRequestQuery"),response:Body::Type("NativeContactRequestPage"),status:200,sdk:&[("response","NativeContactRequestPage")],summary:"List saved incoming and outgoing request conversations."},
+    Route {method:"GET",path:"/v1/accounts/{a}/contact-requests/{id}",id:"contactRequest",tag:"contacts",scope:Scope::One("read"),idempotency:Idempotency::No,request:Body::None,query:Body::None,response:Body::Type("NativeContactRequest"),status:200,sdk:&[("response","NativeContactRequest")],summary:"Read a request conversation and its current version."},
+    Route {method:"POST",path:"/v1/accounts/{a}/contact-requests",id:"sendContactRequest",tag:"contacts",scope:Scope::One("admin"),idempotency:Idempotency::Required,request:Body::Type("NativeContactRequestSend"),query:Body::None,response:Body::Type("NativeOperation"),status:202,sdk:&[("response","NativeOperation")],summary:"Send one friend request with an account-bound discovery reference."},
+    Route {method:"POST",path:"/v1/accounts/{a}/contact-requests/{id}/accept",id:"acceptContactRequest",tag:"contacts",scope:Scope::One("admin"),idempotency:Idempotency::Required,request:Body::Type("NativeContactRequestAccept"),query:Body::None,response:Body::Type("NativeOperation"),status:202,sdk:&[("response","NativeOperation")],summary:"Accept the exact inspected incoming request."},
+    Route {method:"DELETE",path:"/v1/accounts/{a}/contact-requests/{id}",id:"deleteContactRequest",tag:"contacts",scope:Scope::One("admin"),idempotency:Idempotency::Required,request:Body::Type("NativeContactRequestVersion"),query:Body::None,response:Body::Type("NativeOperation"),status:202,sdk:&[("response","NativeOperation")],summary:"Delete local request history; does not reject or cancel on the server."},
+    Route {method:"DELETE",path:"/v1/accounts/{a}/contacts/{id}",id:"removeContact",tag:"contacts",scope:Scope::One("admin"),idempotency:Idempotency::Required,request:Body::None,query:Body::None,response:Body::Type("NativeOperation"),status:202,sdk:&[("response","NativeOperation")],summary:"Remove this account contact relationship, preserving chat history."},
+    Route {method:"PATCH",path:"/v1/accounts/{a}/contacts/{id}",id:"updateContact",tag:"contacts",scope:Scope::One("admin"),idempotency:Idempotency::Required,request:Body::Type("NativeContactUpdate"),query:Body::None,response:Body::Type("NativeOperation"),status:202,sdk:&[("response","NativeOperation")],summary:"Change relationship privacy or the remark against the inspected version."},
+    Route {method:"GET",path:"/v1/accounts/{a}/contact-mutations/by-idempotency-key",id:"contactMutationByKey",tag:"contacts",scope:Scope::One("admin"),idempotency:Idempotency::No,request:Body::None,query:Body::Type("ContactMutationKeyQuery"),response:Body::Type("NativeOperation"),status:200,sdk:&[("response","NativeOperation")],summary:"Inspect a contact operation using its original idempotency key."},
+
     Route {method:"PUT",path:"/v1/accounts/{a}/sticker-packs/{id}/membership",id:"addStickerPack",tag:"stickers",scope:Scope::One("send"),idempotency:Idempotency::Required,request:Body::Type("StickerPackMembershipRequest"),query:Body::None,response:Body::Type("MediaJob"),status:202,sdk:&[("response","MediaJob")],summary:"Establish eligible-free pack membership, independently of content acquisition."},
     Route {method:"DELETE",path:"/v1/accounts/{a}/sticker-packs/{id}/membership",id:"removeStickerPack",tag:"stickers",scope:Scope::One("send"),idempotency:Idempotency::Required,request:Body::None,query:Body::None,response:Body::Type("MediaJob"),status:202,sdk:&[("response","MediaJob")],summary:"Remove account membership and reconcile canonical pack storage asynchronously."},
 
@@ -367,6 +377,20 @@ pub(crate) const ROUTES: &[Route] = &[
         summary: "Describe the layout of the account's saved WeChat profile.",
     },
     Route {
+        method: "GET",
+        path: "/v1/accounts/{a}/storage",
+        id: "getAccountStorage",
+        tag: "accounts",
+        scope: Scope::One("read"),
+        idempotency: Idempotency::No,
+        request: Body::None,
+        query: Body::None,
+        response: Body::Type("StorageUsage"),
+        status: 200,
+        sdk: &[],
+        summary: "Report the size of the account's control database and counts of pending, blocked or needs-review work.",
+    },
+    Route {
         method: "POST",
         path: "/v1/accounts/{a}/projection/recover",
         id: "recoverProjection",
@@ -532,7 +556,7 @@ pub(crate) const ROUTES: &[Route] = &[
         response: Body::Type("NativeContactPage"),
         status: 200,
         sdk: &[("response", "NativePage<NativeContact>")],
-        summary: "List the saved contacts.",
+        summary: "List contacts and their relationship privacy when available.",
     },
     Route {
         method: "GET",
@@ -1288,7 +1312,7 @@ pub(crate) const ROUTES: &[Route] = &[
         response: Body::Type("NativeContact"),
         status: 200,
         sdk: &[("response", "NativeContact")],
-        summary: "Show one saved contact.",
+        summary: "Show one contact and its relationship privacy when available.",
     },
     Route {
         method: "GET",
@@ -1316,7 +1340,7 @@ pub(crate) const ROUTES: &[Route] = &[
         response: Body::Untyped,
         status: 202,
         sdk: &[("response", "NativeOperation")],
-        summary: "Ask WeChat for the latest details of one contact. Poll the returned operation.",
+        summary: "Ask WeChat for the latest contact details and privacy. Poll the returned operation.",
     },
     Route {
         method: "POST",
@@ -1403,6 +1427,23 @@ pub(crate) const ROUTES: &[Route] = &[
         summary: "Show whether the account is in a call, the incoming offer and the available call features.",
     },
     Route {
+        method: "POST",
+        path: "/v1/accounts/{a}/calls/tickets",
+        id: "createCallSocketTicket",
+        tag: "calls",
+        scope: Scope::One("calls"),
+        idempotency: Idempotency::No,
+        request: Body::Type("CallTicketRequest"),
+        query: Body::None,
+        response: Body::Type("CallTicketResponse"),
+        status: 200,
+        sdk: &[
+            ("request", "CallTicketRequest"),
+            ("response", "CallTicketResponse"),
+        ],
+        summary: "Issue a short-lived single-use ticket for opening a call WebSocket from a browser.",
+    },
+    Route {
         method: "GET",
         path: "/v1/accounts/{a}/calls/socket",
         id: "openCallControlSocket",
@@ -1428,6 +1469,6 @@ pub(crate) const ROUTES: &[Route] = &[
         response: Body::Upgrade("media"),
         status: 200,
         sdk: &[],
-        summary: "Open the call media WebSocket that carries audio for a call you own. See calls-websocket.txt.",
+        summary: "Open the call media WebSocket that carries binary audio and video for a call you own. See calls-websocket.txt.",
     },
 ];

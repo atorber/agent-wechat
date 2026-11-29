@@ -1,5 +1,180 @@
 # @agent-wechat/client-ui
 
+## 0.7.3
+
+### Patch Changes
+
+- [#748](https://github.com/thisnick/agent-wechat/pull/748) [`4f821a4`](https://github.com/thisnick/agent-wechat/commit/4f821a44c264e92bfcebf1ad5adf5981dfb48720) Thanks [@teest114514](https://github.com/teest114514)! - Stream desktop HTTP proxy uploads as raw binary Tauri IPC chunks instead of JSON byte arrays, and stream responses as binary frames instead of base64 strings.
+
+- [#747](https://github.com/thisnick/agent-wechat/pull/747) [`18f18dc`](https://github.com/thisnick/agent-wechat/commit/18f18dcbd87f896106d7371ff0d65374a01dd84f) Thanks [@teest114514](https://github.com/teest114514)! - Keep cached media and avatar recency metadata separate from their file bytes so opening a cached image, video, or avatar does not write its contents back to disk or load full payloads for cache stats and eviction. Local cache storage is upgraded to a new schema version (waiting up to 3 seconds if another open tab holds the previous version); installing an earlier version afterwards turns off local cache persistence (including reading saved drafts and pending-send receipts) until app data is cleared or you upgrade again.
+
+## 0.7.2
+
+### Patch Changes
+
+- [#707](https://github.com/thisnick/agent-wechat/pull/707) [`7889f30`](https://github.com/thisnick/agent-wechat/commit/7889f30a981f0625a1858b0e7fc3566374349769) Thanks [@thisnick](https://github.com/thisnick)! - Fix the voice note player in Safari and the macOS app, where the overflow (»)
+  button could be drawn on top of the play button. WebKit doesn't always lay out
+  its native media controls again after the media loads or after the page returns
+  from the background, so the voice player now makes WebKit redo that layout. Removes
+  the font override from the previous attempt, which had no visible effect.
+
+## 0.7.1
+
+### Patch Changes
+
+- [#696](https://github.com/thisnick/agent-wechat/pull/696) [`e30326b`](https://github.com/thisnick/agent-wechat/commit/e30326b94aa3cc4589fa1cbfa3d7c9b764a02ade) Thanks [@thisnick](https://github.com/thisnick)! - Fix the voice message player's layout in the macOS app and Safari, where the time labels overlapped the progress bar and the play button rendered incorrectly.
+
+## 0.7.0
+
+### Minor Changes
+
+- [#644](https://github.com/thisnick/agent-wechat/pull/644) [`2169084`](https://github.com/thisnick/agent-wechat/commit/2169084b5938fc04e7b667135ed0ac80aff3c10d) Thanks [@thisnick](https://github.com/thisnick)! - Add direct and group voice and video calling to the browser client UI. Conversations now expose voice and video call triggers in the chat header and details panel, an anchored pre-call camera preview popover, a group member call picker, an in-chat active conference join bar, a non-blocking incoming call toast with a looping synthesized ringtone, a docked voice strip, draggable picture-in-picture, and a Theater and full-screen video stage with an in-call chat and participant drawer. Also adds ticket-authenticated WebSocket upgrade proxying in the preview launcher (`connect.mjs`) and visual review scenes covering the calling screens. Desktop keeps calling disabled until the native Tauri bridge lands.
+
+- [#659](https://github.com/thisnick/agent-wechat/pull/659) [`7e7e3ba`](https://github.com/thisnick/agent-wechat/commit/7e7e3bab2f4b4921cd5e7c32bb4b4ee7c8fd84e4) Thanks [@thisnick](https://github.com/thisnick)! - Add a non-intrusive two-step feedback and GitHub star prompt in the client UI after 3 distinct active days and 15 sent messages once the window is idle, along with permanent Star on GitHub and Report an issue links in Settings. The issue link opens the bug report template pre-filled with the app version and platform only.
+
+### Patch Changes
+
+- [#653](https://github.com/thisnick/agent-wechat/pull/653) [`e70b27a`](https://github.com/thisnick/agent-wechat/commit/e70b27ae1286fcdae13a79cce1b54908e8acacf1) Thanks [@thisnick](https://github.com/thisnick)! - Expand oversized merged-forward chat history cards arriving as app message subtype `40` (`49:40`) in place, and show an explicit unavailable fallback when expansion cannot complete.
+
+  - Add CGI `221` (`downloadappattach`) chunked download support to `wechat-protocol` (`AppAttachRequest`, `AppAttachChunk`, `download_app_attach_chunk`, `Service::AppAttachment`) and in-place subtype-`40` expansion updates to `wechat-profile` (`AppMessageExpansion`, `apply_app_message_expansion`).
+  - Automatically download and expand incoming `49:40` messages in `wechat-core`, rewriting the official `Msg_*` row to its inner subtype (such as `49:19`) and emitting `message.updated` if a later retry succeeds after an initial failure.
+  - Render unexpanded `49:40` forwarded cards with an explicit `[Chat History unavailable]` fallback instead of `body: null` across the daemon API, OpenClaw extension, and browser client UI, and allow quoting expanded `49:19` cards up to the 1 MiB forwarded-XML limit.
+
+- [#648](https://github.com/thisnick/agent-wechat/pull/648) [`3c7803d`](https://github.com/thisnick/agent-wechat/commit/3c7803d82c7f0c5156543c358b370c5f1aedbe7f) Thanks [@thisnick](https://github.com/thisnick)! - Add native Desktop voice and video calling backed by `wechat-call-client`, `wechat-audio`, and the bundled `ffmpeg` binary, including Tauri IPC media channels, live camera preview and self-view, bundled `AgentWechatSoftRing.wav` ringtone, macOS camera/microphone entitlements and usage descriptions, and passive OS incoming-call and group-call notification coordination. Also fail closed on macOS when no camera is reported by FFmpeg instead of falling back to AVFoundation index `0` (which can be a screen capture device), and suppress Windows console windows for FFmpeg subprocesses in both Desktop and `wx`.
+
+- [#654](https://github.com/thisnick/agent-wechat/pull/654) [`cb66b2f`](https://github.com/thisnick/agent-wechat/commit/cb66b2f41cc87b195d3b0a5266c8f30a7fa3668e) Thanks [@thisnick](https://github.com/thisnick)! - Match the gap between the voice and video call buttons in the chat header to the rest of the header toolbar across desktop, narrow, and compact layouts. Also drain all ready nonblocking PulseAudio mainloop events per audio poll on Linux so multiplexed capture and playback do not stall into playback queue overflows.
+
+- [#656](https://github.com/thisnick/agent-wechat/pull/656) [`69b4718`](https://github.com/thisnick/agent-wechat/commit/69b47185d9980ef1a9fb40c722727a2d11048ef0) Thanks [@thisnick](https://github.com/thisnick)! - Chinese: use state wording (`麦克风已开`, `摄像头已开`, `摄像头已关`, `扬声器已关`) for call device toggles and status labels instead of action verbs (`开启…`/`关闭…`), and translate the contact/search `Message` action button as `发消息`.
+
+- [#677](https://github.com/thisnick/agent-wechat/pull/677) [`a579b45`](https://github.com/thisnick/agent-wechat/commit/a579b45aaff49667423eba8d5a3ddd7ce9b41df3) Thanks [@thisnick](https://github.com/thisnick)! - Show the full uncropped local camera frame in pre-call video previews, in-call self-view overlays, and conference self tiles (`object-fit: contain`) and adapt preview and self-view container proportions for portrait cameras (such as macOS Center Stage cameras capturing 9:16 portrait video) so the preview matches what is transmitted.
+
+- [#661](https://github.com/thisnick/agent-wechat/pull/661) [`c38356d`](https://github.com/thisnick/agent-wechat/commit/c38356da36129e6dc5fc8323d1afc5c81575d00c) Thanks [@thisnick](https://github.com/thisnick)! - Fix video calling orientation, conference join/create reliability, local preview smoothness, incoming CLI/transcoded video recovery, and OpenClaw call-end media teardown:
+
+  - Pre-rotate outgoing call video 90° CCW across native capture (`LocalVideoCapture`), browser WebCodecs H.264, and daemon TX transcoding while signaling wire `orientation = 1` (+90° CW) in both `EncFecHeader` and `workMode = 3` virtual-frame metadata packets (`pkg_seq = 0`, `hdr[12] = 0x07`, `hdr[15] = 0x00`, `VideoPktExtHeader` fields `1..=9` and `16` with `f2 = 0`), with desktop `SelfViewDecoder` undoing the rotation for upright local self-view so outgoing video displays upright on Android, iOS/iPadOS, Official Linux, and native clients.
+  - Fix conference media mutex starvation by releasing the conference roster lock before media encoding/decoding and UDP reads, allow `connected()` to race ahead of `Admitted` without regressing state, accept initial `sequence = 0` and proto3-omitted zero values in `AVMemberList`, preserve conference `video_flags = 100`, add periodic UDP relay check-in retransmits and bounded `SubscribeVideo` retries, and hide the desktop self-view corner tile until the call is connected.
+  - Reduce desktop camera preview and in-call self-view lag with event-driven drop-oldest MJPEG capture (`480x360 @ 24 fps`, `-fflags nobuffer -flags low_delay`), low-latency single-threaded `SelfViewDecoder` without `fps=10` rate-conversion buffering, and single-in-flight `createImageBitmap` canvas coalescing.
+  - Prevent incoming transcoded video (`wx calls monitor` / JPEG clients) from stalling on `Waiting for video...` by caching codec parameter sets (`VPS`/`SPS`/`PPS`), requiring parameter sets before latching the keyframe gate, resetting exited or stalled FFmpeg transcoders, upgrading `wechat-calls` JPEG extraction to segment-aware marker scanning, tracking the peer's observed `stream_id` for `IRequest`, and sending bounded initial keyframe requests.
+  - Avoid spurious `needs_review` escalation in OpenClaw `CallsService` when `media_closed` races slightly ahead of a concurrent `call.state(ended)` control event.
+
+- [#663](https://github.com/thisnick/agent-wechat/pull/663) [`a36a58f`](https://github.com/thisnick/agent-wechat/commit/a36a58fbc79e51ca3c54320c0e557294a2b86aef) Thanks [@thisnick](https://github.com/thisnick)! - Improve native video calling across desktop UI, `wx calls`, and daemon transcoding:
+
+  - Render local self-capture directly inside the local participant's conference grid tile (with local speaking, mute, and camera indicators), hide the redundant corner self-view overlay when the self tile is visible, avoid duplicating the local participant in the conference roster drawer, and raise desktop self-view resolution to 640x480 without `-fflags nobuffer` IDR drops.
+  - Fix incoming transcoded MJPEG video stalling on `Waiting for video...` under FFmpeg 7.1/8.0 (such as Homebrew FFmpeg on macOS) by explicitly converting MJPEG encoder frames to full-range YUV (`out_range=full`, `-strict unofficial -pix_fmt yuv420p -color_range pc`), forwarding control-socket track events into `wx calls` video reception, and using per-track latest-frame decoding. Also normalize WebSocket close teardown errors so `wx calls` does not print raw `Sending after closing is not allowed` errors.
+  - Reduce desktop video lag, choppiness, and macroblocking by dropping unreferenced P-frames after packet/queue loss until the next IDR keyframe (including carrying eviction drop flags across multi-packet RSM reassembly), replacing the 16-frame FIFO JPEG transcoder buffer with a latest-frame slot and AUD frame flushing, keeping receive queues shallow for independent JPEG frames (2) while preserving deeper bursts for inter-frame H.264/H.265 tracks (16), skipping SQLite `spawn_blocking` grant lookups for owner bearer tokens on media frames, pacing desktop WebView JPEG IPC with `requestAnimationFrame` acknowledgements, and deduplicating steady-state audio level updates.
+
+- Updated dependencies [[`e70b27a`](https://github.com/thisnick/agent-wechat/commit/e70b27ae1286fcdae13a79cce1b54908e8acacf1), [`d74e89f`](https://github.com/thisnick/agent-wechat/commit/d74e89f2f5ed5258eba62aa2288059a911edf0d7)]:
+  - @agent-wechat/shared@3.0.0
+
+## 0.7.0-beta.3
+
+### Patch Changes
+
+- [#677](https://github.com/thisnick/agent-wechat/pull/677) [`a579b45`](https://github.com/thisnick/agent-wechat/commit/a579b45aaff49667423eba8d5a3ddd7ce9b41df3) Thanks [@thisnick](https://github.com/thisnick)! - Show the full uncropped local camera frame in pre-call video previews, in-call self-view overlays, and conference self tiles (`object-fit: contain`) and adapt preview and self-view container proportions for portrait cameras (such as macOS Center Stage cameras capturing 9:16 portrait video) so the preview matches what is transmitted.
+
+## 0.7.0-beta.2
+
+### Patch Changes
+
+- [#663](https://github.com/thisnick/agent-wechat/pull/663) [`a36a58f`](https://github.com/thisnick/agent-wechat/commit/a36a58fbc79e51ca3c54320c0e557294a2b86aef) Thanks [@thisnick](https://github.com/thisnick)! - Improve native video calling across desktop UI, `wx calls`, and daemon transcoding:
+
+  - Render local self-capture directly inside the local participant's conference grid tile (with local speaking, mute, and camera indicators), hide the redundant corner self-view overlay when the self tile is visible, avoid duplicating the local participant in the conference roster drawer, and raise desktop self-view resolution to 640x480 without `-fflags nobuffer` IDR drops.
+  - Fix incoming transcoded MJPEG video stalling on `Waiting for video...` under FFmpeg 7.1/8.0 (such as Homebrew FFmpeg on macOS) by explicitly converting MJPEG encoder frames to full-range YUV (`out_range=full`, `-strict unofficial -pix_fmt yuv420p -color_range pc`), forwarding control-socket track events into `wx calls` video reception, and using per-track latest-frame decoding. Also normalize WebSocket close teardown errors so `wx calls` does not print raw `Sending after closing is not allowed` errors.
+  - Reduce desktop video lag, choppiness, and macroblocking by dropping unreferenced P-frames after packet/queue loss until the next IDR keyframe (including carrying eviction drop flags across multi-packet RSM reassembly), replacing the 16-frame FIFO JPEG transcoder buffer with a latest-frame slot and AUD frame flushing, keeping receive queues shallow for independent JPEG frames (2) while preserving deeper bursts for inter-frame H.264/H.265 tracks (16), skipping SQLite `spawn_blocking` grant lookups for owner bearer tokens on media frames, pacing desktop WebView JPEG IPC with `requestAnimationFrame` acknowledgements, and deduplicating steady-state audio level updates.
+
+## 0.7.0-beta.1
+
+### Minor Changes
+
+- [#659](https://github.com/thisnick/agent-wechat/pull/659) [`7e7e3ba`](https://github.com/thisnick/agent-wechat/commit/7e7e3bab2f4b4921cd5e7c32bb4b4ee7c8fd84e4) Thanks [@thisnick](https://github.com/thisnick)! - Add a non-intrusive two-step feedback and GitHub star prompt in the client UI after 3 distinct active days and 15 sent messages once the window is idle, along with permanent Star on GitHub and Report an issue links in Settings. The issue link opens the bug report template pre-filled with the app version and platform only.
+
+### Patch Changes
+
+- [#653](https://github.com/thisnick/agent-wechat/pull/653) [`e70b27a`](https://github.com/thisnick/agent-wechat/commit/e70b27ae1286fcdae13a79cce1b54908e8acacf1) Thanks [@thisnick](https://github.com/thisnick)! - Expand oversized merged-forward chat history cards arriving as app message subtype `40` (`49:40`) in place, and show an explicit unavailable fallback when expansion cannot complete.
+
+  - Add CGI `221` (`downloadappattach`) chunked download support to `wechat-protocol` (`AppAttachRequest`, `AppAttachChunk`, `download_app_attach_chunk`, `Service::AppAttachment`) and in-place subtype-`40` expansion updates to `wechat-profile` (`AppMessageExpansion`, `apply_app_message_expansion`).
+  - Automatically download and expand incoming `49:40` messages in `wechat-core`, rewriting the official `Msg_*` row to its inner subtype (such as `49:19`) and emitting `message.updated` if a later retry succeeds after an initial failure.
+  - Render unexpanded `49:40` forwarded cards with an explicit `[Chat History unavailable]` fallback instead of `body: null` across the daemon API, OpenClaw extension, and browser client UI, and allow quoting expanded `49:19` cards up to the 1 MiB forwarded-XML limit.
+
+- [#654](https://github.com/thisnick/agent-wechat/pull/654) [`cb66b2f`](https://github.com/thisnick/agent-wechat/commit/cb66b2f41cc87b195d3b0a5266c8f30a7fa3668e) Thanks [@thisnick](https://github.com/thisnick)! - Match the gap between the voice and video call buttons in the chat header to the rest of the header toolbar across desktop, narrow, and compact layouts. Also drain all ready nonblocking PulseAudio mainloop events per audio poll on Linux so multiplexed capture and playback do not stall into playback queue overflows.
+
+- [#656](https://github.com/thisnick/agent-wechat/pull/656) [`69b4718`](https://github.com/thisnick/agent-wechat/commit/69b47185d9980ef1a9fb40c722727a2d11048ef0) Thanks [@thisnick](https://github.com/thisnick)! - Chinese: use state wording (`麦克风已开`, `摄像头已开`, `摄像头已关`, `扬声器已关`) for call device toggles and status labels instead of action verbs (`开启…`/`关闭…`), and translate the contact/search `Message` action button as `发消息`.
+
+- [#661](https://github.com/thisnick/agent-wechat/pull/661) [`c38356d`](https://github.com/thisnick/agent-wechat/commit/c38356da36129e6dc5fc8323d1afc5c81575d00c) Thanks [@thisnick](https://github.com/thisnick)! - Fix video calling orientation, conference join/create reliability, local preview smoothness, incoming CLI/transcoded video recovery, and OpenClaw call-end media teardown:
+
+  - Pre-rotate outgoing call video 90° CCW across native capture (`LocalVideoCapture`), browser WebCodecs H.264, and daemon TX transcoding while signaling wire `orientation = 1` (+90° CW) in both `EncFecHeader` and `workMode = 3` virtual-frame metadata packets (`pkg_seq = 0`, `hdr[12] = 0x07`, `hdr[15] = 0x00`, `VideoPktExtHeader` fields `1..=9` and `16` with `f2 = 0`), with desktop `SelfViewDecoder` undoing the rotation for upright local self-view so outgoing video displays upright on Android, iOS/iPadOS, Official Linux, and native clients.
+  - Fix conference media mutex starvation by releasing the conference roster lock before media encoding/decoding and UDP reads, allow `connected()` to race ahead of `Admitted` without regressing state, accept initial `sequence = 0` and proto3-omitted zero values in `AVMemberList`, preserve conference `video_flags = 100`, add periodic UDP relay check-in retransmits and bounded `SubscribeVideo` retries, and hide the desktop self-view corner tile until the call is connected.
+  - Reduce desktop camera preview and in-call self-view lag with event-driven drop-oldest MJPEG capture (`480x360 @ 24 fps`, `-fflags nobuffer -flags low_delay`), low-latency single-threaded `SelfViewDecoder` without `fps=10` rate-conversion buffering, and single-in-flight `createImageBitmap` canvas coalescing.
+  - Prevent incoming transcoded video (`wx calls monitor` / JPEG clients) from stalling on `Waiting for video...` by caching codec parameter sets (`VPS`/`SPS`/`PPS`), requiring parameter sets before latching the keyframe gate, resetting exited or stalled FFmpeg transcoders, upgrading `wechat-calls` JPEG extraction to segment-aware marker scanning, tracking the peer's observed `stream_id` for `IRequest`, and sending bounded initial keyframe requests.
+  - Avoid spurious `needs_review` escalation in OpenClaw `CallsService` when `media_closed` races slightly ahead of a concurrent `call.state(ended)` control event.
+
+- Updated dependencies [[`e70b27a`](https://github.com/thisnick/agent-wechat/commit/e70b27ae1286fcdae13a79cce1b54908e8acacf1)]:
+  - @agent-wechat/shared@3.0.0-beta.1
+
+## 0.7.0-beta.0
+
+### Minor Changes
+
+- [#644](https://github.com/thisnick/agent-wechat/pull/644) [`2169084`](https://github.com/thisnick/agent-wechat/commit/2169084b5938fc04e7b667135ed0ac80aff3c10d) Thanks [@thisnick](https://github.com/thisnick)! - Add direct and group voice and video calling to the browser client UI. Conversations now expose voice and video call triggers in the chat header and details panel, an anchored pre-call camera preview popover, a group member call picker, an in-chat active conference join bar, a non-blocking incoming call toast with a looping synthesized ringtone, a docked voice strip, draggable picture-in-picture, and a Theater and full-screen video stage with an in-call chat and participant drawer. Also adds ticket-authenticated WebSocket upgrade proxying in the preview launcher (`connect.mjs`) and visual review scenes covering the calling screens. Desktop keeps calling disabled until the native Tauri bridge lands.
+
+### Patch Changes
+
+- [#648](https://github.com/thisnick/agent-wechat/pull/648) [`3c7803d`](https://github.com/thisnick/agent-wechat/commit/3c7803d82c7f0c5156543c358b370c5f1aedbe7f) Thanks [@thisnick](https://github.com/thisnick)! - Add native Desktop voice and video calling backed by `wechat-call-client`, `wechat-audio`, and the bundled `ffmpeg` binary, including Tauri IPC media channels, live camera preview and self-view, bundled `AgentWechatSoftRing.wav` ringtone, macOS camera/microphone entitlements and usage descriptions, and passive OS incoming-call and group-call notification coordination. Also fail closed on macOS when no camera is reported by FFmpeg instead of falling back to AVFoundation index `0` (which can be a screen capture device), and suppress Windows console windows for FFmpeg subprocesses in both Desktop and `wx`.
+
+- Updated dependencies [[`d74e89f`](https://github.com/thisnick/agent-wechat/commit/d74e89f2f5ed5258eba62aa2288059a911edf0d7)]:
+  - @agent-wechat/shared@3.0.0-beta.0
+
+## 0.6.1
+
+### Patch Changes
+
+- [#621](https://github.com/thisnick/agent-wechat/pull/621) [`7adb228`](https://github.com/thisnick/agent-wechat/commit/7adb228e5fbafd7c55220f260a5b5a18fa586e08) Thanks [@thisnick](https://github.com/thisnick)! - The app no longer signs in again on its own after WeChat signs an account out. When that happens while the account's chats are open, the sign-in screen now waits with **Sign in** and **Sign in with a QR code instead**. Before, it started a sign-in at once, which on a trusted computer can finish without the phone, even if you had just signed in somewhere else on purpose. Opening the account from the account list still signs in right away.
+
+  The sign-in screen also no longer stops on "This profile has an operation in progress" right after a sign-in succeeds. The hub refuses a new sign-in for a few seconds while the account's first sync runs. The screen now says the account is still finishing other work, tries again on its own, and opens the chats as soon as the account is signed in.
+
+- [#612](https://github.com/thisnick/agent-wechat/pull/612) [`309f731`](https://github.com/thisnick/agent-wechat/commit/309f73192979ddf6f90eb870d34509b9cf617e59) Thanks [@thisnick](https://github.com/thisnick)! - When signing in to an existing account fails, or its phone prompt goes unanswered or is declined, without showing a QR code, the sign-in screen now offers **Sign in with a QR code instead** under **Try again**. It skips the saved sign-in and shows a QR code for the same account, so the account keeps its chats, like `wx auth login --force-qr`. Before, **Try again** only repeated the saved sign-in, and **Add WeChat account** created a new, empty account.
+
+  A failed sign-in's result now names the step WeChat refused and the code it returned, in `service` and `serviceCode`, when WeChat returned one. The sign-in screen shows them on a **Details** line.
+
+## 0.6.0
+
+### Minor Changes
+
+- [#602](https://github.com/thisnick/agent-wechat/pull/602) [`2b26e58`](https://github.com/thisnick/agent-wechat/commit/2b26e582f77af1f95fd3868bf449f5c4acaffd85) Thanks [@thisnick](https://github.com/thisnick)! - Contact cards show and edit your remark for a friend. The card names the contact by the remark, with their nickname and WeChat ID below it. Friend edits now save on their own: privacy right after a change, the remark once you stop typing or leave the field. Several changes in a row save one after another without Save buttons. Each field shows its own state beside its heading (saving, syncing with WeChat, saved, not saved with Retry, or not confirmed with Check) instead of a banner at the bottom of the card. The remark and privacy explanations open from info buttons. Editing needs account administrator access.
+
+### Patch Changes
+
+- [#607](https://github.com/thisnick/agent-wechat/pull/607) [`24ce64b`](https://github.com/thisnick/agent-wechat/commit/24ce64b39f00b681084fea8a949741480ec07054) Thanks [@thisnick](https://github.com/thisnick)! - The contact card keeps contact data and remark and privacy saves in TanStack Query. Behavior is unchanged: a reloading contact stays on screen, edits save one after another, and a save whose outcome is unknown is checked before it is retried.
+
+- [#598](https://github.com/thisnick/agent-wechat/pull/598) [`eabe990`](https://github.com/thisnick/agent-wechat/commit/eabe990b84a677d7c2faab7aa6aac30a710b8ec9) Thanks [@thisnick](https://github.com/thisnick)! - Read relationship privacy with contact details and lists using account read access. Open contact cards using those settings, refresh details and privacy together, and preserve unsaved changes when a newer saved version arrives. Privacy edits still require account administrator access.
+
+- Updated dependencies [[`eabe990`](https://github.com/thisnick/agent-wechat/commit/eabe990b84a677d7c2faab7aa6aac30a710b8ec9)]:
+  - @agent-wechat/shared@2.2.0
+
+## 0.5.0
+
+### Minor Changes
+
+- [#562](https://github.com/thisnick/agent-wechat/pull/562) [`cc1f5f1`](https://github.com/thisnick/agent-wechat/commit/cc1f5f1b51e04547cb4e2652ee9189fd3432c998) Thanks [@thisnick](https://github.com/thisnick)! - Add relationship privacy reads and versioned contact updates, optional initial privacy for friend requests, and a shared contact detail card with privacy and contact removal. Add CLI contact updates that preserve omitted fields and retain the original merged input for recovery.
+
+- [#562](https://github.com/thisnick/agent-wechat/pull/562) [`8208b47`](https://github.com/thisnick/agent-wechat/commit/8208b474e2794561f74dafd9d58088c120adedb0) Thanks [@thisnick](https://github.com/thisnick)! - Add account-bound contact discovery and friend request history, sending, acceptance, local history deletion and contact removal through the Rust libraries, HTTP API and CLI. Add optional private-owner OpenClaw contact tools and unified contact, group and message search in the client UI.
+
+### Patch Changes
+
+- [#562](https://github.com/thisnick/agent-wechat/pull/562) [`6de620e`](https://github.com/thisnick/agent-wechat/commit/6de620ee73cc3fad4d2e974f8cb448e4facbe509) Thanks [@thisnick](https://github.com/thisnick)! - Show contact, group and message search results as each source responds, default Contacts search to its contact scope, and simplify the shared contact card with icon details actions, collapsed history and a single contextual footer.
+
+  Report stored contact membership evidence in the existing relation field. Keep unknown people out of the saved-contact list and offer a separate lookup and friend-request review from their contact cards.
+
+  Contact lists now default to confirmed saved friends across the API and CLI. Use the API relation filter or `wx contacts list --all` for other cached people. Exact reads and server discovery are unchanged.
+
+  Local contact search defaults to saved friends. When a query is entered, show other cached people in a separate Other people section. Show server discovery separately under Add someone on WeChat, label friends Contact and confirmed non-contacts Not friends yet, and omit a relationship label when membership is unknown.
+
+  Separate Friends and Other people search tabs, route Contacts + to Other people, page each section independently, and show original dates and times on message matches.
+
+  Limit message-search snippets to two lines while keeping the conversation name, original timestamp and View action visible.
+
+- Updated dependencies [[`cc1f5f1`](https://github.com/thisnick/agent-wechat/commit/cc1f5f1b51e04547cb4e2652ee9189fd3432c998), [`6de620e`](https://github.com/thisnick/agent-wechat/commit/6de620ee73cc3fad4d2e974f8cb448e4facbe509), [`8208b47`](https://github.com/thisnick/agent-wechat/commit/8208b474e2794561f74dafd9d58088c120adedb0)]:
+  - @agent-wechat/shared@2.1.0
+
 ## 0.4.3
 
 ### Patch Changes

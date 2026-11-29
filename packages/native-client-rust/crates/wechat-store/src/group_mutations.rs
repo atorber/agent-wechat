@@ -42,11 +42,7 @@ fn write(tx: &rusqlite::Transaction<'_>, op: &Operation) -> Result<()> {
             op.updated_at
         ],
     )?;
-    let seq = tx.last_insert_rowid();
-    tx.execute(
-        "DELETE FROM events WHERE sequence<=?1",
-        [seq.saturating_sub(10_000)],
-    )?;
+    crate::trim_events(tx)?;
     Ok(())
 }
 fn key_hash(key: &str) -> Result<String> {
@@ -56,9 +52,13 @@ fn key_hash(key: &str) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(key.as_bytes())))
 }
 impl Store {
+    /// Queued group refresh jobs, oldest first, without starving behind backoff
+    /// jobs. A job key is the prefix and one hash. Earlier releases also saved
+    /// superseded copies under this prefix with a `:superseded:` suffix; those
+    /// are not jobs, and retention removes them (#722).
     pub fn incoming_group_refreshes(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
         self.control(account,|db| {
-            let mut q=db.prepare("SELECT key,value FROM runtime WHERE key GLOB 'incoming-group-pending:*' ORDER BY rowid LIMIT 4")?;
+            let mut q=db.prepare("SELECT key,value FROM runtime WHERE key GLOB 'incoming-group-pending:*' AND key NOT GLOB 'incoming-group-pending:*:*' ORDER BY rowid LIMIT 1000")?;
             let rows=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -77,11 +77,12 @@ impl Store {
             let row: Option<(String, String)> = db
                 .query_row(
                     "SELECT operation_id,request_hash FROM group_mutations WHERE key_hash=?1",
-                    [key],
+                    [&key],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
             let Some((id, saved)) = row else {
+                crate::retention::ensure_key_live(db, crate::retention::GROUP_KEY, &key)?;
                 return Ok(None);
             };
             if hash.is_some_and(|hash| hash != saved) {
@@ -122,6 +123,7 @@ impl Store {
                 }
                 return Ok((read(&tx, &op.account_id, &id)?.operation, false));
             }
+            crate::retention::ensure_key_live(&tx, crate::retention::GROUP_KEY, &key)?;
             tx.execute(
                 "INSERT INTO operations VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
@@ -270,7 +272,7 @@ impl Store {
         self.control(account, |db| {
             let ids = {
                 let mut q = db
-                .prepare("SELECT operation_id FROM group_mutations WHERE phase='needs_review' OR (phase IN ('projecting','cancelled','failed','succeeded') AND json_extract((SELECT result_json FROM operations WHERE id=operation_id),'$.profileProjection')='pending')")?;
+                .prepare("SELECT operation_id FROM group_mutations WHERE (phase='needs_review' AND length(encrypted_request)>0) OR (phase IN ('projecting','cancelled','failed','succeeded') AND json_extract((SELECT result_json FROM operations WHERE id=operation_id),'$.profileProjection')='pending')")?;
                 let rows = q.query_map([], |r| r.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };

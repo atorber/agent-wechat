@@ -41,15 +41,23 @@ impl Core {
         expected: &[u8],
         fence: &SessionFence,
     ) -> Result<()> {
-        self.push_state(account, fence)?;
+        let current = self.push_state(account, fence)?;
         self.check_state_profile(account, state)?;
         if let Some(accepted) = self.persisted_native_state(account, state)? {
             let _ = self.project_saved_login(account, &accepted);
             return Ok(());
         }
-        let sealed = self
-            .vault
-            .seal(account, "account-state", &serde_json::to_vec(state)?)?;
+        // Concurrent requests may reseal identical credentials with a new nonce.
+        // Preserve that stored record when the returned state already matches it.
+        // A changed cookie or credential still requires the original CAS below.
+        let current_bytes = zeroize::Zeroizing::new(serde_json::to_vec(&current)?);
+        let returned_bytes = zeroize::Zeroizing::new(serde_json::to_vec(state)?);
+        if current_bytes.as_slice() == returned_bytes.as_slice()
+            && self.store.runtime(account, "account-state")?.as_deref() != Some(expected)
+        {
+            return Ok(());
+        }
+        let sealed = self.vault.seal(account, "account-state", &returned_bytes)?;
         self.store.save_push_authorization(
             account,
             &sealed,
@@ -140,6 +148,9 @@ impl Core {
             .await?;
         self.drain_contact_sync(account, &fence).await?;
         ready.store(true, Ordering::Release);
+        // Exit any longer polling sleep so push-connected housekeeping and
+        // backed-off background work resume on the shorter push cadence.
+        self.wake_account(account);
         // The official client sends sticker pieces on the long link while it is
         // connected. This session runs them between polls until it ends.
         let long_link = connection
@@ -214,7 +225,7 @@ impl Core {
             }
         }
     }
-    async fn drain_push_sync(
+    pub(super) async fn drain_push_sync(
         self: &Arc<Self>,
         account: &str,
         mut connection: Box<dyn crate::upstream::PushConnection>,
@@ -223,12 +234,14 @@ impl Core {
         trigger: &str,
     ) -> Result<Box<dyn crate::upstream::PushConnection>> {
         for _ in 0..8 {
+            let replay = self.lock_sync_replay(account).await?;
             let guard = self.lock_account(account).await?;
             let core = self.clone();
             let owned = account.to_owned();
             let active = fence.clone();
             let trigger = trigger.to_owned();
             let (next, continuation) = blocking(move || {
+                let _replay = replay;
                 let mut permit = crate::account_network::AccountNetworkPermit {
                     guard: Some(guard),
                     runtime: tokio::runtime::Handle::current(),
@@ -244,7 +257,19 @@ impl Core {
                 })?;
                 core.save_push_state(&owned, &state, &expected, &active)?;
                 let continuation = batch.continuation;
-                core.commit_sync_batch(&owned, batch, "longlink", &trigger)?;
+                let replay_fence = core.session_fence(&owned)?;
+                core.commit_sync_batch_with_yield(
+                    &owned,
+                    batch,
+                    "longlink",
+                    &trigger,
+                    Some(&mut || {
+                        permit.transfer(&core, &owned, || Ok(()))?;
+                        // A long link also needs validation by the current daemon
+                        // owner after a yield, even if its credentials still match.
+                        core.push_state(&owned, &replay_fence).map(|_| ())
+                    }),
+                )?;
                 Ok((connection, continuation))
             })
             .await?;
@@ -257,12 +282,25 @@ impl Core {
         // fallback/reconnect resumes from the already durable received cursor.
         bail!("Native push sync page limit")
     }
+    #[cfg(test)]
     pub(crate) fn commit_sync_batch(
         self: &Arc<Self>,
         account: &str,
         batch: SyncBatch,
         transport: &str,
         trigger: &str,
+    ) -> Result<Value> {
+        self.commit_sync_batch_with_yield(account, batch, transport, trigger, None)
+    }
+
+    /// Journal the whole response and received cursor before applying it in chunks.
+    pub(super) fn commit_sync_batch_with_yield(
+        self: &Arc<Self>,
+        account: &str,
+        batch: SyncBatch,
+        transport: &str,
+        trigger: &str,
+        yield_writer: Option<&mut dyn FnMut() -> Result<()>>,
     ) -> Result<Value> {
         let origin = if self.store.runtime(account, "history-caught-up")?.is_some() {
             "live"
@@ -283,14 +321,17 @@ impl Core {
 
             crate::calls::notifications::after_sync_staged(self, account, &id, &batch, origin);
         }
-        let projection = self.project_pending_with_media(account, true)?;
+        let continuation = batch.continuation;
+        let command_count = batch.commands.len();
+        drop(batch);
+        let projection = self.project_pending_with_yield(account, true, yield_writer)?;
         let _ = self.schedule_sticker_reconciliation(account);
-        if !batch.continuation {
+        if !continuation {
             self.store.put_runtime(account, "history-caught-up", b"1")?;
         }
-        self.store.append_event(account,"sync.received",&json!({"batchId":id,"commandCount":batch.commands.len(),"profileProjection":"pending","continuation":batch.continuation,"transport":transport,"trigger":trigger}))?;
+        self.store.append_event(account,"sync.received",&json!({"batchId":id,"commandCount":command_count,"profileProjection":"pending","continuation":continuation,"transport":transport,"trigger":trigger}))?;
         Ok(
-            json!({"batchId":id,"commandCount":batch.commands.len(),"continuation":batch.continuation,"projection":projection,"profileProjection":if self.store.pending_sync_count(account)?==0{"complete"}else{"pending"},"checkpointProjection":if self.store.pending_cursor_projection(account)?{"pending"}else{"complete"}}),
+            json!({"batchId":id,"commandCount":command_count,"continuation":continuation,"projection":projection,"profileProjection":if self.store.pending_sync_count(account)?==0{"complete"}else{"pending"},"checkpointProjection":if self.store.pending_cursor_projection(account)?{"pending"}else{"complete"}}),
         )
     }
 }
@@ -384,5 +425,37 @@ mod tests {
             }),
             Duration::from_secs(149)
         );
+    }
+    #[test]
+    fn save_push_state_preserves_concurrent_identical_reseal_but_rejects_stale_cookie_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&tmp.path().join("data")).unwrap());
+        store.create_account("one").unwrap();
+        let core = Core::new(store.clone(), None).unwrap();
+        let state = super::super::tests::state();
+        core.save_state("one", &state).unwrap();
+        store.put_runtime("one", "desired", b"connected").unwrap();
+        store
+            .mark_validated_if_active("one", &core.ownership_generation)
+            .unwrap();
+        let fence = SessionFence {
+            authorization: authorization(&state).unwrap(),
+            logout_epoch: None,
+        };
+        let expected = store.runtime("one", "account-state").unwrap().unwrap();
+        // Reseal the exact same credentials with a fresh nonce, as another
+        // concurrent request may do while push I/O is in flight.
+        core.save_state("one", &state).unwrap();
+        let resealed = store.runtime("one", "account-state").unwrap().unwrap();
+        assert_ne!(resealed, expected);
+        assert!(core
+            .save_push_state("one", &state, &expected, &fence)
+            .is_ok());
+        // A mutated cookie still requires the original CAS and fails against a stale expected record.
+        let mut rotated = state.clone();
+        rotated.cookie = vec![9, 8, 7];
+        assert!(core
+            .save_push_state("one", &rotated, &expected, &fence)
+            .is_err());
     }
 }

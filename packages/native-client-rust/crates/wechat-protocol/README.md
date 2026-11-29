@@ -1,10 +1,12 @@
 # wechat-protocol
 
 Native protocol library for the Linux 4.1.13.26 profile. This is Rust
-protocol code using OpenSSL primitives; it does not execute Node or load an
-official WeChat executable/library. Account-owned requests use async methods
-backed by blocking transport workers. Login bootstrap
-and remaining low-level operations require a blocking worker in async applications.
+protocol code using vendored OpenSSL primitives by default (`openssl-crypto`)
+or an opt-in pure-Rust backend (`pure-rust-crypto`); it does not execute Node or load an
+official WeChat executable/library. On native targets,
+`ProtocolTransport::native()` runs login and every account request
+asynchronously on Tokio. The blocking APIs are deprecated since 3.2 and are
+removed in 4.0.
 
 ## Start with NativeClient
 
@@ -14,14 +16,15 @@ The crate-level Functions list mainly contains helper functions.
 
 | Task | API |
 | --- | --- |
-| Login | `start_qr_login`, `poll_login`, `complete_login` |
-| Receive | `sync`, `sync_scene`, `heartbeat`, `open_push_connection_blocking` |
+| Login | `start_qr_login_async`, `poll_login_async` / `poll_login_guarded_async`, `complete_login_async` with `with_transport(options, ProtocolTransport::native()?)` |
+| Receive | `sync`, `sync_scene`, `heartbeat`, `open_push_connection` |
 | Send | `send_text`, `send_share`, `send_quote`, `send_file`, `send_image`, `send_video`, `send_voice` |
-| Contacts | `lookup_contacts`, `lookup_room`, `init_contacts` |
-| Lower-level operations | `wire`, `media`, group request builders and response decoders |
+| Contacts | `lookup_contacts`, `lookup_openim_contact`, `lookup_room`, `init_contacts` |
+| Lower-level operations | `transport`, `wire`, `media`, group request builders and response decoders |
 
 After login, move the accepted `AccountState` into
-`NativeClient::from_account(state, options)`. Cloned handles share that account
+`NativeClient::from_account_with_transport(state, options, transport)`, with
+`ProtocolTransport::native()?` or your own transport. Cloned handles share that account
 owner. Async sync, text and call requests take temporary request snapshots and
 adopt accepted cookie updates without holding a state lock over network waits.
 Explicit renewal fences older credential generations. `shutdown().await` stops
@@ -31,17 +34,89 @@ does not transfer ownership. Ordinary operations no longer accept a separate
 mutable `AccountState`. The daemon shares this same owner and stores accepted
 updates through its encrypted persistence callback.
 
-Embedders that already use blocking workers can use `request_blocking` for one
-scoped operation, or `open_push_connection_blocking` for persistent notifications.
-Both share the same credentials, shutdown and response-ordering checks as async
-methods. `account_lease()` supplies a credential-free generation check for media
-workers; it does not replace a request's final submission guard.
+### Pluggable async transport and WebAssembly
 
-`logout_blocking`, `shutdown_blocking`, `PendingLogout::submit_blocking` and
-`PendingLogout::submit_guarded_blocking` do the same work as their async
-counterparts on the caller's worker, without a Tokio runtime. Logout is still
-submitted at most once. Do not call them from inside an account request: they
-wait for every earlier request to finish.
+Use the `transport` module (`StreamTransport`, `AsyncByteStream`,
+`HttpTransport`, `HttpOverStream`, `Clock`, `TaskSpawner`, and
+`ProtocolTransport`) to supply your own async sockets, HTTP client and clock
+instead of OS sockets and `reqwest`. Hosts with only raw TCP streams (such as a
+browser Isolated Web App using Direct Sockets) can build a bundle with
+`ProtocolTransport::from_streams(streams, clock)`, which layers strict plaintext
+HTTP/1.1 (`HttpOverStream`) over the byte stream for MMTLS short-link exchanges.
+On native Tokio runtimes, submitted account exchanges detach automatically so
+dropping an outer future still holds the shutdown barrier and adopts verified
+replies; on `wasm32` or non-Tokio executors, attach a host spawner with
+`ProtocolTransport::with_spawner` (for example `wasm_bindgen_futures::spawn_local`)
+if callers may cancel in-flight account RPC futures.
+
+On native targets, `ProtocolTransport::native()` is the default bundle:
+`TokioStreamTransport` for MMTLS long links, `NativeHttpTransport` with
+`DestinationPolicy::System` for short links, and `SystemClock`. Call it from a
+Tokio runtime. `NativeHttpTransport` pools HTTP/1.1 keep-alive connections,
+never uses a proxy or follows redirects, and enforces each request's deadline
+and receive budget while the body streams in, so share one instance per
+destination class. Give the standalone media downloaders
+`NativeHttpTransport::new(DestinationPolicy::PublicOnly)`: it connects only to
+checked public addresses (every resolved address, and any literal IP in the
+URL) and otherwise fails with `TransportError::DestinationNotAllowed`, which
+the downloaders report as their existing codes (`*_dns_not_public`, or
+`channels_download_failed` for Channels videos). `HttpTransport::send_streaming`
+delivers a body in pieces to an `HttpBodySink` (the default buffers through
+`send`); `NativeHttpTransport` streams, so long Channels downloads report
+progress and can stop early. A connection that fails after it was made is
+`TransportError::Interrupted`, which CDN transfers retry on the same address.
+Use
+`media::FileUploadSource` (or `PreparedAsyncUpload::from_file`) to stream an
+upload from a file, and a `tokio::fs::File` as an `AsyncDownloadSink`.
+
+Bind the transport with `NativeClient::with_transport` for async login bootstrap
+(`start_qr_login_async`, `start_saved_device_login_async`, `poll_login_async`,
+`complete_login_async`, `refresh_qr_login_async`) and
+`NativeClient::from_account_with_transport` /
+`from_account_with_transport_and_persistence` for authenticated RPCs and
+`open_push_connection` (`AsyncPushConnection`). For media transfers, use the
+async methods on `media::CdnClient` (`download_async`,
+`download_to_with_progress_async`, `download_storage_with_progress_async`,
+`download_voice_with_progress_async`,
+`upload_async`, `upload_source_with_progress_async`, `upload_image_async`,
+`upload_video_async`, `upload_large_file_with_progress_async`,
+`upload_large_file_from_source_with_progress_async`,
+`upload_video_original_with_progress_async`) together with `AsyncDownloadSink`
+and `PreparedAsyncUpload` (`AsyncUploadSource`) for streaming large downloads
+and uploads without full-file buffering, and the async standalone downloaders
+(`download_advertised_avatar_async`,
+`fetch_sticker_async`, `fetch_sticker_original_async`,
+`fetch_link_thumbnail_async`, `fetch_tp_media_async`,
+`fetch_tp_media_to_async`, `fetch_channels_video_async`).
+
+On `wasm32-unknown-unknown`, blocking OS-socket methods and `reqwest` are
+omitted automatically (`cfg(not(target_arch = "wasm32"))`) with no extra Cargo
+features. Build with `default-features = false, features = ["pure-rust-crypto"]`
+and select a `getrandom` 0.4 backend in the application crate (for browser/IWA
+targets, add `getrandom = { version = "0.4", features = ["wasm_js"] }` and
+`RUSTFLAGS='--cfg getrandom_backend="wasm_js"'`; for custom runtimes, use
+`RUSTFLAGS='--cfg getrandom_backend="custom"'`).
+
+`request(async |request| ...)` runs one scoped operation (an
+`AsyncAccountRequest`) on the configured transport. Whatever the operation
+returned is visible inside the closure before the account update commits, so a
+verified reply survives a later commit failure such as `AccountPersistenceFailed`
+or a logout fence. With Tokio or a configured spawner, a submitted operation
+still completes after its future is dropped, and its verified cookie is
+committed. Without one (for example on wasm32 or a custom transport with no
+spawner), the operation runs inline: don't drop it after submission.
+
+The blocking APIs (`request_blocking`, `open_push_connection_blocking`, the
+`*_blocking` logout and shutdown forms, the blocking login methods, the
+blocking `CdnClient` methods, `PreparedFileUpload`, the blocking downloaders,
+and `NativeClient::new` / `from_account` without a transport) are deprecated
+since 3.2 and are removed in 4.0. Each deprecation note names its async
+replacement.
+
+`account_lease()` supplies a credential-free generation check for media
+workers; it does not replace a request's final submission guard. Logout is
+submitted at most once. Don't call `logout` or `shutdown` from inside an
+account request: they wait for every earlier request to finish.
 
 ### Typed errors
 
@@ -82,7 +157,7 @@ cargo run --manifest-path packages/native-client-rust/Cargo.toml -p wechat-proto
 cargo run --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --example sync_once
 ```
 
-Each requests a fresh QR login for a test account, prints a private temporary
+Each uses `ProtocolTransport::native()`, requests a fresh QR login for a test account, prints a private temporary
 PNG path to open and waits for phone approval. The QR is removed after login;
 credentials stay in memory. `send_text` submits once and prints the receipt;
 `sync_once` summarizes one page without saving history or a cursor. These are
@@ -124,9 +199,22 @@ known contact and group lookups, contact bootstrap pages, avatar bytes and voice
 download chunks. The CDN module implements authenticated routing bootstrap,
 encrypted range downloads, ordinary-file uploads with an initial 32 MiB plaintext
 ceiling, supplied JPEG image variants and MP4/thumbnail uploads. Metadata finalizers cover
-files, images, videos and bounded SILK voice notes. The bundled portable SILK SDK
-encodes fresh mono 16 kHz audio and decodes incoming voice bytes without loading
-an official client codec. A separate core layer owns resizing, input conversion,
+files, images, videos and bounded SILK voice notes. Cargo features control the
+bundled native dependencies: `voice-silk` (default) compiles the bundled
+portable SILK C SDK for `silk::encode` and `silk::decode` without loading an
+official client codec; `openssl-crypto` (default) uses vendored OpenSSL; and
+`pure-rust-crypto` uses pure-Rust cryptographic primitives without OpenSSL.
+Disabling default features requires selecting at least one crypto backend
+(`openssl-crypto` or `pure-rust-crypto`). If both crypto features are enabled
+via Cargo feature unification (for example, when default features remain enabled
+or another crate in the dependency graph enables `openssl-crypto`),
+`openssl-crypto` takes precedence. Omitting `voice-silk` skips the C
+SILK build while keeping `silk::validate_framing`, `silk::wav`, voice bounds,
+and all protocol codecs. Portable callers can use `crypto::Curve`,
+`Ecdh::generate_for`, `Ecdh::from_private_for`, `crypto::cbc_encrypt`, and
+`crypto::cbc_decrypt`; the OpenSSL-typed `Ecdh::generate`,
+`Ecdh::from_private`, and `crypto::cbc` wrappers remain available under
+`openssl-crypto`. A separate core layer owns resizing, input conversion,
 durable jobs, upload readback and uncertain-send handling. Sticker retrieval is
 restricted to the verified original-byte CDN host, with pinned public DNS,
 redirect refusal, MD5 validation and bounded full image decoding.

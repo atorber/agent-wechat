@@ -72,12 +72,15 @@ Representative JSON control bodies:
 {"op":"status_notification","account":"personal","operation_id":11}
 {"op":"send_fault","account":"personal","fault":"reject"}
 {"op":"send_fault","account":"personal","fault":"lost_acknowledgment"}
+{"op":"saved_login_fault","account":"personal","code":-999}
+{"op":"saved_login_fault","account":"personal","code":null}
 {"op":"advance","seconds":121}
 {"op":"revoke","account":"personal"}
 {"op":"unknown_sync","account":"personal"}
 {"op":"advertise_image","account":"personal","peer":"sim_mei"}
 {"op":"receive_media","account":"personal","peer":"sim_mei","kind":"sticker"}
 {"op":"receive_media","account":"personal","peer":"<group room ID>","sender":"sim_daniel","kind":"image"}
+{"op":"seed_groups","account":"personal","count":100}
 ```
 
 Account IDs contain lowercase ASCII letters, digits, underscores or hyphens, up
@@ -88,6 +91,14 @@ message takes none.
 The service seeds the account's contacts and initial conversation on first login.
 Each account has independent sessions, changes, notification positions and send
 receipts. `GET /state` returns a bounded scenario summary with no credentials.
+
+`saved_login_fault` makes the account's saved-device sign-ins fail with the
+given service code, reported to the hub as a saved-device refusal; `null`
+clears it, and QR sign-ins are unaffected. The hub falls back to a QR code for
+`-13` and `-2017` and ends the attempt as `login_failed` for other codes. To
+reach the saved-device path, sign the account in, then sign it out with
+`auth/logout-local`, which keeps its saved credentials. The codes are
+synthetic and say nothing about which code WeChat sends.
 
 `advance` controls upstream challenge expiry and synthetic incoming timestamps.
 Hub deadlines, worker scheduling and SSE polling still use their normal clocks.
@@ -128,11 +139,13 @@ a bot-command feature. `local_send` identifies hub-originated messages, without
 identifying which connected UI or agent initiated the send. The existing
 OpenClaw dispatch gate already requires `incoming` plus `live`.
 
-`status_notification` injects currently unhandled type-51 operation 2 or 11.
-These remain staged with projection diagnostics and block publication of a
-complete official cursor. Later normal messages still commit and become
-readable. Clients should keep such diagnostics separate from the message feed;
-phone read-state synchronization for these controls is not implemented here.
+`status_notification` injects a type-51 operation 2 or 11 in a form the daemon
+has no supported effect for, and `unknown_sync` an unknown sync command. The
+daemon skips both as handled: it keeps their raw bytes, emits
+`account.control_observed` with `projection: "skipped"` and a label of their
+kind, and lets their batches finish. Later normal messages commit as usual.
+Clients should keep such diagnostics separate from the message feed; phone
+read-state synchronization for these controls is not implemented here.
 
 ## Isolation and current limits
 

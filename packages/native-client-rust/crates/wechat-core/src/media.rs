@@ -13,8 +13,8 @@ use std::{
 use wechat_protocol::{
     file_upload::FileUploadReservation,
     media::{
-        CdnClient, LargeCdnRoute, MediaDescriptor, MediaQuality, PreparedFileUpload,
-        PreparedImageUpload, PreparedVideoUpload, StickerDescriptor, UploadedImage, UploadedMedia,
+        LargeCdnRoute, MediaDescriptor, MediaQuality, PreparedAsyncUpload, PreparedImageUpload,
+        PreparedVideoUpload, StickerDescriptor, TpMediaDescriptor, UploadedImage, UploadedMedia,
         UploadedVideo,
     },
 };
@@ -29,6 +29,8 @@ mod content;
 pub(crate) use content::VerifiedContent;
 #[path = "media_identity.rs"]
 mod identity;
+#[path = "media_plan_compaction.rs"]
+mod plan_compaction;
 #[path = "sticker_catalog.rs"]
 mod sticker_catalog;
 #[path = "sticker_jobs.rs"]
@@ -53,6 +55,8 @@ mod sticker_sync;
 mod storage;
 #[path = "media_video.rs"]
 mod video;
+#[path = "media_voice.rs"]
+pub(crate) mod voice;
 
 use crate::account_network::AccountNetworkPermit as MediaAccountPermit;
 
@@ -124,6 +128,10 @@ enum DownloadPlan {
     Cdn {
         descriptor: MediaDescriptor,
     },
+    /// Enterprise WeChat (WeCom) encrypted HTTP media (`tpurl`/`tphdurl`/`tpthumburl`/`tpvideourl`).
+    TpHttp {
+        descriptor: TpMediaDescriptor,
+    },
     /// A Channels post's video. Only the post identity is kept; playback material is resolved
     /// fresh for each transfer and never stored.
     Channels {
@@ -142,6 +150,10 @@ enum DownloadPlan {
         length: u32,
         inline: Option<Vec<u8>>,
         as_wav: bool,
+        #[serde(default)]
+        voice_format: Option<u32>,
+        #[serde(default)]
+        cdn: Option<wechat_protocol::media::VoiceCdnDescriptor>,
     },
     CachedOnly,
 }
@@ -1059,29 +1071,22 @@ impl Core {
             // Embedded subtype belongs to the quote, not the outer reply.
             quoted.local_type = kind.to_string();
             discover(&quoted, content)?
+        } else if msg.message_type == 34 && self.streaming_voice_active(account, message_id)? {
+            // In-progress streaming voice note (endflag="0") within its bounded settle
+            // window: wait for endflag="1" (or fallback settlement) before creating assets.
+            vec![]
         } else {
             discover(&msg, content)?
         };
         if msg.message_type == 34 {
             if let Some(server) = &msg.server_message_id {
-                let cached = msg.peer.as_ref().and_then(|chat| {
-                    let shards = reader
-                        .schemas()
-                        .iter()
-                        .filter(|schema| schema.database.rsplit('/').next() == Some("media_0.db"))
-                        .collect::<Vec<_>>();
-                    if shards.len() == 1 {
-                        reader
-                            .cached_voice(&shards[0].database, chat, &msg.id.local_id, Some(server))
-                            .ok()
-                            .map(|cached| cached.bytes)
-                    } else {
-                        None
-                    }
-                });
-                let inline = match cached {
-                    Some(bytes) => Some(bytes),
-                    None => self.native_inline(account, &msg)?,
+                // A plan keeps encoded audio only from a retained sync batch,
+                // which the profile does not hold yet. When the profile holds
+                // the note, a download reads that copy instead.
+                let inline = if plan_compaction::profile_voice(reader, &msg).is_some() {
+                    None
+                } else {
+                    self.native_inline(account, &msg)?
                 };
                 for (_, _, plan, _) in &mut plans {
                     if let DownloadPlan::Voice {
@@ -1112,10 +1117,18 @@ impl Core {
             let id = format!("asset_{}", &identity[..40]);
             let expires = match &plan {
                 DownloadPlan::Cdn { descriptor } => descriptor.expires_at,
+                DownloadPlan::TpHttp { descriptor } => descriptor.expires_at,
                 DownloadPlan::Sticker { descriptor } => descriptor.expires_at,
                 _ => None,
             };
-            let mut asset = if let Ok(existing) = self.store.media_asset(account, &id) {
+            // Listing restarts retention's idle clock for the row. A row
+            // retention removed in between is recreated below with the same ID.
+            let existing = self
+                .store
+                .media_asset(account, &id)
+                .ok()
+                .filter(|_| self.store.touch_media_asset(account, &id).unwrap_or(false));
+            let mut asset = if let Some(existing) = existing {
                 serde_json::from_value(existing.metadata)?
             } else {
                 let asset = MediaAsset {
@@ -1204,49 +1217,52 @@ impl Core {
                 }
             }
             if asset.state != "available" && matches!(kind, MediaKind::File | MediaKind::Video) {
-                if let DownloadPlan::Cdn { descriptor } = &plan {
-                    if let Some(md5) = descriptor.expected_md5.as_deref() {
-                        let cache_kind = if kind == MediaKind::File {
-                            wechat_profile::HardlinkKind::File
-                        } else {
-                            wechat_profile::HardlinkKind::Video
-                        };
-                        if variant == MediaVariant::Thumbnail {
-                            // A video thumbnail is a small JPEG, checked in memory.
-                            if let Ok(cached) = reader.cached_hardlink_file(cache_kind, md5) {
-                                if let Ok((mime, frames)) =
-                                    validate_asset_bytes(kind, variant, &cached.bytes)
-                                {
-                                    asset = self.cache_asset(
-                                        account,
-                                        &id,
-                                        &cached.bytes,
-                                        &mime,
-                                        Some(variant),
-                                        frames,
-                                    )?;
-                                }
-                            }
-                        } else if let Ok(cached) = reader.verified_hardlink_file(cache_kind, md5) {
-                            // The profile already holds these bytes, for example after
-                            // the same file was sent or received before. They are
-                            // checked and sealed from the profile file in steps.
-                            let file = PlainFile::existing(
-                                cached.path,
-                                cached.byte_length,
-                                cached.md5,
-                                cached.sha256,
-                            );
-                            if let Ok((mime, frames)) = validate_asset_file(kind, &file) {
-                                asset = self.cache_asset_payload(
+                let expected_md5 = match &plan {
+                    DownloadPlan::Cdn { descriptor } => descriptor.expected_md5.as_deref(),
+                    DownloadPlan::TpHttp { descriptor } => descriptor.expected_md5.as_deref(),
+                    _ => None,
+                };
+                if let Some(md5) = expected_md5 {
+                    let cache_kind = if kind == MediaKind::File {
+                        wechat_profile::HardlinkKind::File
+                    } else {
+                        wechat_profile::HardlinkKind::Video
+                    };
+                    if variant == MediaVariant::Thumbnail {
+                        // A video thumbnail is a small JPEG, checked in memory.
+                        if let Ok(cached) = reader.cached_hardlink_file(cache_kind, md5) {
+                            if let Ok((mime, frames)) =
+                                validate_asset_bytes(kind, variant, &cached.bytes)
+                            {
+                                asset = self.cache_asset(
                                     account,
                                     &id,
-                                    Payload::File(&file),
+                                    &cached.bytes,
                                     &mime,
                                     Some(variant),
                                     frames,
                                 )?;
                             }
+                        }
+                    } else if let Ok(cached) = reader.verified_hardlink_file(cache_kind, md5) {
+                        // The profile already holds these bytes, for example after
+                        // the same file was sent or received before. They are
+                        // checked and sealed from the profile file in steps.
+                        let file = PlainFile::existing(
+                            cached.path,
+                            cached.byte_length,
+                            cached.md5,
+                            cached.sha256,
+                        );
+                        if let Ok((mime, frames)) = validate_asset_file(kind, &file) {
+                            asset = self.cache_asset_payload(
+                                account,
+                                &id,
+                                Payload::File(&file),
+                                &mime,
+                                Some(variant),
+                                frames,
+                            )?;
                         }
                     }
                 }
@@ -1302,6 +1318,15 @@ impl Core {
                     && m.created_at as i64 == msg.create_time
                     && !m.inline_data.is_empty()
                 {
+                    if m.message_type == 34 {
+                        let incomplete = std::str::from_utf8(&m.content)
+                            .ok()
+                            .and_then(|text| voice::parse_voice_xml(text, Some(&m.peer)))
+                            .is_some_and(|v| v.end_flag == Some(0) || v.cancel_flag == Some(1));
+                        if incomplete {
+                            continue;
+                        }
+                    }
                     return Ok(Some(m.inline_data));
                 }
             }
@@ -1352,7 +1377,8 @@ impl Core {
         }
         let mut asset = asset;
         let mut key = format!("download:{}", asset.id);
-        if self.channels_asset(account, &asset.id)? {
+        let is_channels = self.channels_asset(account, &asset.id)?;
+        if is_channels {
             // A Channels video is renewable: when its cached file is gone, or its last transfer
             // failed, an explicit new request resolves fresh material in one new job. Nothing
             // retries automatically; each new job comes from a separate request.
@@ -1372,11 +1398,21 @@ impl Core {
                     None,
                 )?;
             }
+        }
+        if is_channels || matches!(asset.kind, MediaKind::Voice | MediaKind::Image) {
             while let Ok(previous) = self.store.media_job_by_key(account, &key) {
-                let renewable = match previous.state.as_str() {
-                    "available" => asset.state != "available",
-                    "failed" | "cancelled" | "expired" => true,
-                    _ => false,
+                let renewable = if is_channels {
+                    match previous.state.as_str() {
+                        "available" => asset.state != "available",
+                        "failed" | "cancelled" | "expired" => true,
+                        _ => false,
+                    }
+                } else {
+                    // Explicit voice or image re-download starts a fresh job when the prior
+                    // attempt failed (e.g. after upgrading past a strict HEIC original failure
+                    // or transient server drift), while keeping cancelled jobs respected so
+                    // automatic downloads do not restart them.
+                    previous.state == "failed"
                 };
                 if !renewable {
                     break;
@@ -1405,6 +1441,9 @@ impl Core {
         }
         if created {
             let mut metadata = asset;
+            metadata.state = "pending".into();
+            metadata.reason = None;
+            metadata.retryable = false;
             metadata.job_id = Some(row.id.clone());
             self.store.save_media_asset(
                 account,
@@ -1632,7 +1671,7 @@ impl Core {
             ),
         })
     }
-    fn media_network_suspended(&self, account: &str) -> Result<bool> {
+    pub(super) fn media_network_suspended(&self, account: &str) -> Result<bool> {
         let disconnected =
             self.store.runtime(account, "desired")?.as_deref() == Some(b"disconnected");
         let auto_disabled = self.store.runtime(account, "auto-connect")?.as_deref() == Some(b"0")
@@ -1720,7 +1759,14 @@ impl Core {
         let service = service_diagnostic(error);
         let cdn = cdn_download_failure(error);
         let channels = channels_download_failure(error);
-        if service.is_none() && cdn.is_none() && channels.is_none() {
+        let voice = voice::voice_download_failure(error);
+        let upload = cdn_upload_failure(error);
+        if service.is_none()
+            && cdn.is_none()
+            && channels.is_none()
+            && voice.is_none()
+            && upload.is_none()
+        {
             return Ok(());
         }
         let mut row = self.store.media_job(account, id)?;
@@ -1734,13 +1780,26 @@ impl Core {
         if let Some(detail) = channels {
             row.data["result"]["channelsDownloadFailure"] = detail;
         }
+        if let Some(detail) = voice {
+            row.data["result"]["voiceDownloadFailure"] = detail;
+        }
+        if let Some(detail) = upload {
+            row.data["result"]["cdnUploadFailure"] = detail;
+        }
         self.store.save_media_job(account, &row)?;
         Ok(())
     }
     fn progress_media(&self, account: &str, id: &str, done: u64, total: Option<u64>) -> Result<()> {
         let mut row = self.active_media_job(account, id)?;
-        row.data["completedBytes"] = done.into();
-        row.data["totalBytes"] = total.into();
+        let completed = serde_json::Value::from(done);
+        let total_value = serde_json::Value::from(total);
+        if row.data.get("completedBytes") == Some(&completed)
+            && row.data.get("totalBytes") == Some(&total_value)
+        {
+            return Ok(());
+        }
+        row.data["completedBytes"] = completed;
+        row.data["totalBytes"] = total_value;
         self.store.save_media_job(account, &row)?;
         Ok(())
     }
@@ -1835,7 +1894,7 @@ impl Core {
                 ));
         row.state = if uncertain {
             "needs_review"
-        } else if code == "media_cancelled" {
+        } else if matches!(code, "media_cancelled" | "voice_cancelled") {
             "cancelled"
         } else if code == "media_expired" {
             "expired"
@@ -1931,9 +1990,14 @@ impl Core {
                 source: crate::links::LinkThumbnail::Cdn(mut descriptor),
             } => {
                 // Persisted plans from older releases also marked normal videos
-                // strict. The transport still verifies a selected representation
-                // against the CDN response digest before returning any bytes.
-                if asset.kind == MediaKind::Video && asset.variant == MediaVariant::Normal {
+                // and CDN original images strict. Normal videos still verify a
+                // selected representation against the CDN response digest; CDN
+                // image originals still keep expected_md5 for non-transcoded
+                // images and only allow size/digest divergence for verified
+                // transcoded JPEGs (rsppicformat=1, substituteftype=1).
+                if (asset.kind == MediaKind::Video && asset.variant == MediaVariant::Normal)
+                    || (asset.kind == MediaKind::Image && asset.variant == MediaVariant::Original)
+                {
                     descriptor.strict_size = false;
                 }
                 let mut state = self.account_state(account)?;
@@ -2004,8 +2068,14 @@ impl Core {
                         "link_thumbnail_size_limit"
                     );
                 }
+                let transcoded_image_original = asset.kind == MediaKind::Image
+                    && asset.variant == MediaVariant::Original
+                    && mime == "image/jpeg"
+                    && media.picture_format == Some(1)
+                    && media.substituted_filetype == Some(1);
                 ensure!(
                     asset.variant != MediaVariant::Original
+                        || transcoded_image_original
                         || (media.advertised_size_matches != Some(false)
                             && descriptor
                                 .expected_md5
@@ -2031,6 +2101,80 @@ impl Core {
                 };
                 (payload, mime, actual, frames)
             }
+            DownloadPlan::TpHttp { descriptor } => {
+                let unlocked = permit.is_some();
+                let fence = unlocked
+                    .then(|| self.media_authorization_fence(account))
+                    .transpose()?;
+                let streamed = matches!(asset.kind, MediaKind::File | MediaKind::Video)
+                    && asset.variant != MediaVariant::Thumbnail;
+                let (payload, media, mime, frames) = cdn_transfer(
+                    if unlocked {
+                        permit.as_deref_mut()
+                    } else {
+                        None
+                    },
+                    self,
+                    account,
+                    || {
+                        if streamed {
+                            let mut receipt = None;
+                            let file = PlainFile::write_with("wechat-media-download-", |output| {
+                                receipt = Some(self.upstream.download_tp_media_to(
+                                    &descriptor,
+                                    &progress,
+                                    output,
+                                )?);
+                                Ok(())
+                            })?;
+                            let receipt = receipt.context("media_integrity_failed")?;
+                            ensure!(
+                                file.byte_length == receipt.byte_length
+                                    && file.sha256 == receipt.sha256,
+                                "media_integrity_failed"
+                            );
+                            let (mime, frames) = validate_asset_file(asset.kind, &file)?;
+                            return Ok((OwnedPayload::File(file), receipt, mime, frames));
+                        }
+                        let (bytes, receipt) = self
+                            .upstream
+                            .download_tp_media(&descriptor, &progress)?
+                            .into_parts();
+                        let (mime, frames) =
+                            validate_asset_bytes(asset.kind, asset.variant, &bytes)?;
+                        if mime == "image/x-wxgf" {
+                            self.cache_wxgf_preview(account, asset_id, &bytes)?;
+                        }
+                        Ok((OwnedPayload::Bytes(bytes), receipt, mime, frames))
+                    },
+                )?;
+                if let Some(fence) = fence {
+                    self.resume_media_state(account, id, &fence)?;
+                }
+                ensure!(
+                    asset.variant != MediaVariant::Original
+                        || (media.advertised_size_matches != Some(false)
+                            && descriptor
+                                .expected_md5
+                                .as_ref()
+                                .is_none_or(|v| v.eq_ignore_ascii_case(&media.md5))),
+                    "unsupported_media_variant"
+                );
+                official_writeback = if asset.official_writeback == "unsupported" {
+                    None
+                } else {
+                    match (asset.kind, payload.as_payload()) {
+                        (MediaKind::Image, Payload::Bytes(bytes)) => {
+                            Some(self.project_received_image(account, id, &asset, bytes))
+                        }
+                        (MediaKind::File | MediaKind::Video, payload) => Some(
+                            self.project_received_hardlink_payload(account, id, &asset, payload),
+                        ),
+                        _ => None,
+                    }
+                };
+                (payload, mime, Some(asset.variant), frames)
+            }
             DownloadPlan::LinkThumbnail {
                 source: crate::links::LinkThumbnail::Http(url),
             } => {
@@ -2039,8 +2183,11 @@ impl Core {
                     .as_ref()
                     .map(|_| self.media_authorization_fence(account))
                     .transpose()?;
+                let http = crate::upstream::public_media_http(&*self.upstream)?;
                 let bytes = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                    wechat_protocol::media::fetch_link_thumbnail(&url, progress)
+                    crate::async_bridge::block_on(
+                        wechat_protocol::media::fetch_link_thumbnail_async(&url, &*http, progress),
+                    )
                 })?;
                 if let Some(fence) = fence {
                     self.resume_media_state(account, id, &fence)?;
@@ -2126,9 +2273,14 @@ impl Core {
             }
             DownloadPlan::SavedSticker { id: sticker, url } => {
                 let fence = self.media_authorization_fence(account)?;
+                let http = crate::upstream::public_media_http(&*self.upstream)?;
                 let (bytes, inspection) =
                     cdn_transfer(permit.as_deref_mut(), self, account, || {
-                        wechat_protocol::media::fetch_sticker_original(&url, &sticker, &progress)
+                        crate::async_bridge::block_on(
+                            wechat_protocol::media::fetch_sticker_original_async(
+                                &url, &sticker, &*http, &progress,
+                            ),
+                        )
                     })?;
                 self.resume_media_state(account, id, &fence)?;
                 self.write_saved_cache(account, id, &sticker, &bytes)?;
@@ -2146,14 +2298,112 @@ impl Core {
                 length,
                 inline,
                 as_wav,
+                voice_format,
+                cdn,
             } => {
+                // The profile's copy first: plans no longer keep audio the
+                // profile holds. Both official clients accept inline/profile
+                // voice bytes even when their byte length differs from XML.
+                let mut from_profile = false;
                 let mut bytes = inline
-                    .filter(|v| v.len() == length as usize)
+                    .filter(|v| voice::is_usable_inline_voice(v, length, voice_format))
+                    .or_else(|| {
+                        self.profile_voice_for(account, &asset)
+                            .filter(|v| v.len() > 1 && v.len() <= 16 * 1024 * 1024)
+                            .inspect(|_| from_profile = true)
+                    })
                     .unwrap_or_default();
+                let mut transport: &'static str = if bytes.is_empty() { "cgi" } else { "inline" };
+                let mut cdn_fallback = false;
+                let mut chunk_count = 0usize;
+                let mut offset_mismatch = false;
+                let mut early_eof = false;
+
                 if bytes.is_empty() {
+                    // Official Linux and Android clients try CDN (filetype=15) first
+                    // when `voiceurl` and `aeskey` are present, falling back to CGI 128
+                    // on non-fatal transfer failures.
+                    if let Some(descriptor) = cdn {
+                        let cdn_attempt = (|| -> Result<Vec<u8>> {
+                            let mut state = self.account_state(account)?;
+                            let client = self
+                                .account_upstream(account)?
+                                .media_transport_route(&mut state, None)?;
+                            self.save_state(account, &state)?;
+                            let unlocked = permit.is_some();
+                            let fence = unlocked
+                                .then(|| self.media_authorization_fence(account))
+                                .transpose()?;
+                            let reply = cdn_transfer(
+                                if unlocked {
+                                    permit.as_deref_mut()
+                                } else {
+                                    None
+                                },
+                                self,
+                                account,
+                                || client.download_voice_cdn(&descriptor, &progress),
+                            );
+                            if let Some(fence) = fence {
+                                self.resume_media_state(account, id, &fence)?;
+                            }
+                            let downloaded = reply?;
+                            ensure!(!downloaded.is_empty(), "empty_cdn_voice");
+                            ensure!(
+                                downloaded.len() <= wechat_protocol::media::MAX_VOICE_CDN_BYTES,
+                                "unsupported_voice_size"
+                            );
+                            Ok(downloaded)
+                        })();
+                        match cdn_attempt {
+                            Ok(downloaded) => {
+                                bytes = downloaded;
+                                transport = "cdn";
+                            }
+                            Err(error) => {
+                                let fatal = is_media_auth_rejected(&error)
+                                    || error.chain().any(|cause| {
+                                        matches!(
+                                            cause.to_string().as_str(),
+                                            "media_cancelled"
+                                                | "media_worker_stopping"
+                                                | "media_disconnected"
+                                                | "auth_required"
+                                                | "media_authorization_changed"
+                                        )
+                                    });
+                                if fatal {
+                                    return Err(error);
+                                }
+                                cdn_fallback = true;
+                            }
+                        }
+                    }
+                }
+
+                if bytes.is_empty() {
+                    transport = "cgi";
                     let mut state = self.account_state(account)?;
                     let mut renewed = false;
+                    let mut consecutive_empty = 0u8;
+                    const MAX_VOICE_CHUNKS: usize = 512;
                     while bytes.len() < length as usize {
+                        ensure!(
+                            chunk_count < MAX_VOICE_CHUNKS,
+                            voice::VoiceDownloadFailure {
+                                stage: "cgi_chunk_limit",
+                                transport,
+                                cdn_fallback,
+                                advertised_bytes: length,
+                                received_bytes: bytes.len(),
+                                chunk_count,
+                                offset_mismatch,
+                                voice_format,
+                                detected_format: voice::detect_voice_format(&bytes, voice_format)
+                                    .as_str(),
+                                reason: "media_processing_failed".into(),
+                            }
+                        );
                         progress(bytes.len() as u64, Some(length as u64))?;
                         let fence = permit
                             .as_ref()
@@ -2186,26 +2436,150 @@ impl Core {
                                 renewed = true;
                                 continue;
                             }
-                            Err(error) => return Err(error),
+                            Err(error) => {
+                                let already_classified = service_diagnostic(&error).is_some()
+                                    || error.chain().any(|cause| {
+                                        matches!(
+                                            cause.to_string().as_str(),
+                                            "media_cancelled"
+                                                | "media_worker_stopping"
+                                                | "media_disconnected"
+                                                | "auth_required"
+                                                | "media_authorization_changed"
+                                        )
+                                    });
+                                if already_classified {
+                                    return Err(error);
+                                }
+                                let reason = classify_error(&error);
+                                return Err(error.context(voice::VoiceDownloadFailure {
+                                    stage: "cgi_chunk",
+                                    transport,
+                                    cdn_fallback,
+                                    advertised_bytes: length,
+                                    received_bytes: bytes.len(),
+                                    chunk_count,
+                                    offset_mismatch,
+                                    voice_format,
+                                    detected_format: voice::detect_voice_format(
+                                        &bytes,
+                                        voice_format,
+                                    )
+                                    .as_str(),
+                                    reason,
+                                }));
+                            }
                         };
-                        ensure!(chunk.offset_matches, "media_integrity_failed");
+                        chunk_count += 1;
+                        if !chunk.offset_matches {
+                            offset_mismatch = true;
+                        }
+                        if chunk.bytes.is_empty() {
+                            consecutive_empty = consecutive_empty.saturating_add(1);
+                            if consecutive_empty >= 3 {
+                                if !bytes.is_empty() {
+                                    // Match Android VoiceDownloadTask: treat repeated empty
+                                    // trailing chunks (e.g. shorter transcoded stream) as EOF.
+                                    early_eof = true;
+                                    break;
+                                }
+                                return Err(anyhow::Error::new(voice::VoiceDownloadFailure {
+                                    stage: "cgi_empty",
+                                    transport,
+                                    cdn_fallback,
+                                    advertised_bytes: length,
+                                    received_bytes: 0,
+                                    chunk_count,
+                                    offset_mismatch,
+                                    voice_format,
+                                    detected_format: "unknown",
+                                    reason: "media_processing_failed".into(),
+                                }));
+                            }
+                            continue;
+                        }
+                        consecutive_empty = 0;
                         bytes.extend(chunk.bytes);
+                        ensure!(bytes.len() <= 16 * 1024 * 1024, "unsupported_voice_size");
+                        progress(
+                            bytes.len() as u64,
+                            Some((length as u64).max(bytes.len() as u64)),
+                        )?;
                     }
                     self.save_state(account, &state)?;
                 }
-                let pcm = wechat_protocol::silk::decode(&bytes)?;
-                official_writeback = Some(self.project_received_voice(account, id, &asset, &bytes));
+
+                let bytes = if from_profile {
+                    bytes
+                } else {
+                    voice::normalize_encoded_voice(bytes, voice_format)
+                };
+                let detected = voice::detect_voice_format(&bytes, voice_format);
+                // Validate known container framing and reject early-EOF unknown payloads
+                // before decoding or persisting into write-once `VoiceInfo` on both the
+                // Normal (WAV) and Encoded paths.
+                voice::validate_encoded_voice(&bytes, voice_format, early_eof, from_profile)
+                    .map_err(|error| {
+                        let reason = classify_error(&error);
+                        error.context(voice::VoiceDownloadFailure {
+                            stage: "validate",
+                            transport,
+                            cdn_fallback,
+                            advertised_bytes: length,
+                            received_bytes: bytes.len(),
+                            chunk_count,
+                            offset_mismatch,
+                            voice_format,
+                            detected_format: detected.as_str(),
+                            reason,
+                        })
+                    })?;
                 if as_wav {
+                    let wav = voice::decode_voice_to_wav(&bytes, voice_format, || {
+                        self.active_media_job(account, id)?;
+                        Ok(())
+                    })
+                    .map_err(|error| {
+                        let classified = classify_error(&error);
+                        let reason = match classified.as_str() {
+                            "voice_duration_limit"
+                            | "media_encoder_unavailable"
+                            | "media_cancelled"
+                            | "media_disconnected"
+                            | "auth_required"
+                            | "media_worker_stopping" => classified,
+                            "unsupported_media" => "unsupported_voice_codec".into(),
+                            _ => "voice_decode_failed".into(),
+                        };
+                        error.context(voice::VoiceDownloadFailure {
+                            stage: "decode",
+                            transport,
+                            cdn_fallback,
+                            advertised_bytes: length,
+                            received_bytes: bytes.len(),
+                            chunk_count,
+                            offset_mismatch,
+                            voice_format,
+                            detected_format: detected.as_str(),
+                            reason,
+                        })
+                    })?;
+                    official_writeback =
+                        Some(self.project_received_voice(account, id, &asset, &bytes));
                     (
-                        OwnedPayload::Bytes(wechat_protocol::silk::wav(&pcm)?),
+                        OwnedPayload::Bytes(wav),
                         "audio/wav".into(),
                         Some(MediaVariant::Normal),
                         None,
                     )
                 } else {
+                    // Match official clients: store raw encoded voice bytes without
+                    // requiring SILK decoding on `--quality encoded`.
+                    official_writeback =
+                        Some(self.project_received_voice(account, id, &asset, &bytes));
                     (
                         OwnedPayload::Bytes(bytes),
-                        "audio/silk".into(),
+                        detected.content_type().into(),
                         Some(MediaVariant::Encoded),
                         None,
                     )
@@ -2353,8 +2727,13 @@ impl Core {
                             .native_inline(account, &message)?
                             .context("media_encoded_voice_missing")?,
                     };
-                    let wav =
-                        wechat_protocol::silk::wav(&wechat_protocol::silk::decode(&encoded)?)?;
+                    let voice_format = message
+                        .content
+                        .text
+                        .as_deref()
+                        .and_then(|t| voice::parse_voice_xml(t, message.peer.as_deref()))
+                        .and_then(|v| v.voice_format);
+                    let wav = voice::decode_voice_to_wav(&encoded, voice_format, || Ok(()))?;
                     ensure!(wav.as_slice() == bytes.as_slice(), "media_integrity_failed");
                     Ok(encoded)
                 })();
@@ -2578,6 +2957,18 @@ fn cdn_download_failure(error: &anyhow::Error) -> Option<serde_json::Value> {
         }
     })
 }
+/// Where a large-file CDN upload stopped: request, block, attempts, server
+/// retries and a fixed cause. No server text, addresses, keys or file data.
+fn cdn_upload_failure(error: &anyhow::Error) -> Option<serde_json::Value> {
+    let failure = wechat_protocol::media::LargeFileUploadFailure::find(error)?;
+    Some(json!({
+        "phase": failure.phase,
+        "block": failure.block,
+        "attempts": failure.attempts,
+        "serverRetries": failure.server_retries,
+        "cause": failure.cause.as_str(),
+    }))
+}
 fn video_representation_mismatch(
     error: &anyhow::Error,
 ) -> Option<&wechat_protocol::media::VideoRepresentationMismatch> {
@@ -2590,6 +2981,7 @@ fn service_diagnostic(error: &anyhow::Error) -> Option<(&'static str, i32)> {
             Service::CdnBootstrap => Some("bootstrap"),
             Service::CdnDownload => Some("download"),
             Service::CdnUpload => Some("upload"),
+            Service::LargeFileUpload => Some("large_file_upload"),
             Service::AccountAuthentication | Service::AutomaticAuthentication => {
                 Some("authentication")
             }
@@ -2637,7 +3029,7 @@ pub(crate) fn classify_error(error: &anyhow::Error) -> String {
         if is_media_auth_rejected(error) {
             return "auth_required".into();
         }
-        if stage == "http" && (500..600).contains(&code) {
+        if stage == "http" && matches!(code, 408 | 429 | 500..=599) {
             return "transport_unavailable".into();
         }
         if stage.starts_with("channels") {
@@ -2727,12 +3119,14 @@ pub(crate) fn classify_error(error: &anyhow::Error) -> String {
         "message_recalled",
         "media_identity_unavailable",
         "media_source_changed",
+        "voice_cancelled",
         "media_cancelled",
         "media_disconnected",
         "auth_required",
         "media_expired",
         "media_worker_stopping",
         "media_integrity_failed",
+        "media_metadata_invalid",
         "source_integrity_failed",
         "unsupported_media_transport",
         "voice_duration_limit",
@@ -2744,6 +3138,10 @@ pub(crate) fn classify_error(error: &anyhow::Error) -> String {
         "link_thumbnail_size_limit",
         "link_thumbnail_encoding_refused",
         "link_source_not_allowed",
+        "tp_media_source_not_allowed",
+        "tp_media_dns_not_public",
+        "tp_media_size_limit",
+        "tp_media_encoding_refused",
     ] {
         if message.contains(code) {
             return code.into();
@@ -2788,8 +3186,9 @@ fn validate_destination(value: &str) -> Result<()> {
     Ok(())
 }
 /// Downloads have passed the transport's integrity checks. A returned video
-/// representation 9 can satisfy a normal-video request; original requests keep
-/// their descriptor's exact identity and representation checks.
+/// representation 9 can satisfy a normal-video request; other requests require
+/// either no substitution or the requested filetype (preventing a Standard
+/// downgrade from satisfying an Original request).
 fn received_video_variant(
     kind: MediaKind,
     variant: MediaVariant,
@@ -2873,8 +3272,13 @@ fn validate_media_bytes(kind: MediaKind, bytes: &[u8]) -> Result<(String, Option
         }
         MediaKind::File => Ok(("application/octet-stream".into(), None)),
         MediaKind::Voice => {
-            wechat_protocol::silk::decode(bytes)?;
-            Ok(("audio/silk".into(), None))
+            ensure!(!bytes.is_empty(), "empty_voice_payload");
+            Ok((
+                voice::detect_voice_format(bytes, None)
+                    .content_type()
+                    .into(),
+                None,
+            ))
         }
     }
 }
@@ -2883,7 +3287,12 @@ type DiscoveredMedia = (MediaKind, MediaVariant, DownloadPlan, Option<String>);
 fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<DiscoveredMedia>> {
     ensure!(content.len() <= 1024 * 1024, "media_metadata_limit");
     let mut xml = content.trim_start();
-    if !xml.starts_with('<') && msg.peer.as_ref().is_some_and(|p| p.ends_with("@chatroom")) {
+    if !xml.starts_with('<')
+        && msg
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.ends_with("@chatroom") || p.ends_with("@im.chatroom"))
+    {
         if let Some((prefix, rest)) = xml.split_once(":\n") {
             ensure!(
                 !prefix.is_empty()
@@ -2924,18 +3333,33 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
         ensure!(k.len() == 16, "media_metadata_invalid");
         Ok(k)
     };
+    let md5_attr = |v: Option<&str>| -> Result<Option<String>> {
+        match v.filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(s) => {
+                ensure!(
+                    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "media_metadata_invalid"
+                );
+                Ok(Some(s.to_string()))
+            }
+        }
+    };
     let mut out = vec![];
     match msg.message_type {
         3 => {
             let n = element("img")?;
             let expiry =
                 number(n.attribute("expiretime")).or_else(|| number(n.attribute("expire")));
-            for (variant, url, aes, size, quality) in [
+            for (variant, cdn_url, cdn_aes, cdn_size, tp_url, tp_aes, tp_size, quality) in [
                 (
                     MediaVariant::Original,
                     "cdnbigimgurl",
                     "aeskey",
                     "hdlength",
+                    "tphdurl",
+                    "aeskey",
+                    "tphdlength",
                     MediaQuality::Original,
                 ),
                 (
@@ -2943,6 +3367,9 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                     "cdnmidimgurl",
                     "aeskey",
                     "length",
+                    "tpurl",
+                    "aeskey",
+                    "tplength",
                     MediaQuality::Standard,
                 ),
                 (
@@ -2950,26 +3377,76 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                     "cdnthumburl",
                     "cdnthumbaeskey",
                     "cdnthumblength",
+                    "tpthumburl",
+                    "tpthumbaeskey",
+                    "tpthumblength",
                     MediaQuality::Thumbnail,
                 ),
             ] {
-                if let Some(file_id) = n.attribute(url).filter(|v| !v.is_empty()) {
-                    let bytes = number(n.attribute(size));
+                if let Some(file_id) = n.attribute(cdn_url).filter(|v| !v.is_empty()) {
+                    let bytes = number(n.attribute(cdn_size));
                     if bytes == Some(0) {
                         continue;
                     }
                     let md5 = if variant == MediaVariant::Original {
-                        n.attribute("md5").map(str::to_string)
+                        n.attribute("md5")
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string)
                     } else {
                         None
                     };
+                    // CDN image downloads with downpicformat=1 may transcode
+                    // non-JPEG originals (such as HEIC photos) into a larger
+                    // JPEG whose size and MD5 differ from the XML attributes.
+                    // Keep expected_bytes and expected_md5 so non-transcoded
+                    // originals stay verified while DownloadState and Core
+                    // accept verified transcoded JPEGs (rsppicformat=1,
+                    // substituteftype=1).
                     out.push((
                         MediaKind::Image,
                         variant,
                         DownloadPlan::Cdn {
                             descriptor: MediaDescriptor {
                                 file_id: file_id.into(),
-                                aes_key: key(n.attribute(aes))?,
+                                aes_key: key(n.attribute(cdn_aes))?,
+                                quality,
+                                expected_bytes: bytes,
+                                expected_md5: md5,
+                                strict_size: false,
+                                expires_at: expiry,
+                            },
+                        },
+                        None,
+                    ));
+                } else if let Some(url) = n.attribute(tp_url).filter(|v| !v.is_empty()) {
+                    let bytes = number(n.attribute(tp_size));
+                    if bytes == Some(0) {
+                        continue;
+                    }
+                    wechat_protocol::media::validate_tp_media_url(url)?;
+                    let auth_key = n
+                        .attribute("tpauthkey")
+                        .filter(|v| !v.is_empty())
+                        .context("media_metadata_invalid")?;
+                    wechat_protocol::media::validate_tp_auth_key(auth_key)?;
+                    let aes_attr = n.attribute(tp_aes).filter(|v| !v.is_empty()).or_else(|| {
+                        (tp_aes == "tpthumbaeskey")
+                            .then(|| n.attribute("aeskey").filter(|v| !v.is_empty()))
+                            .flatten()
+                    });
+                    let md5 = if variant == MediaVariant::Original {
+                        md5_attr(n.attribute("md5"))?
+                    } else {
+                        None
+                    };
+                    out.push((
+                        MediaKind::Image,
+                        variant,
+                        DownloadPlan::TpHttp {
+                            descriptor: TpMediaDescriptor {
+                                url: url.into(),
+                                auth_key: auth_key.into(),
+                                aes_key: key(aes_attr)?,
                                 quality,
                                 expected_bytes: bytes,
                                 expected_md5: md5,
@@ -2984,13 +3461,29 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
         }
         43 => {
             let n = element("videomsg")?;
-            for (variant, url, aes, size, md5, quality) in [
+            let expiry = number(n.attribute("expiretime"));
+            for (
+                variant,
+                cdn_url,
+                cdn_aes,
+                cdn_size,
+                cdn_md5,
+                tp_url,
+                tp_aes,
+                tp_size,
+                tp_md5,
+                quality,
+            ) in [
                 (
                     MediaVariant::Normal,
                     "cdnvideourl",
                     "aeskey",
                     "length",
                     "md5",
+                    Some("tpvideourl"),
+                    "aeskey",
+                    "length",
+                    Some("md5"),
                     MediaQuality::Video,
                 ),
                 (
@@ -2999,6 +3492,10 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                     "cdnrawvideoaeskey",
                     "rawlength",
                     "rawmd5",
+                    None,
+                    "",
+                    "",
+                    None,
                     MediaQuality::Video,
                 ),
                 (
@@ -3007,34 +3504,77 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                     "cdnthumbaeskey",
                     "cdnthumblength",
                     "cdnthumbmd5",
+                    Some("tpthumburl"),
+                    "tpthumbaeskey",
+                    "tpthumblength",
+                    None,
                     MediaQuality::Thumbnail,
                 ),
             ] {
-                if let Some(id) = n.attribute(url).filter(|s| !s.is_empty()) {
+                let filename = Some(
+                    if variant == MediaVariant::Original {
+                        "original.mp4"
+                    } else if variant == MediaVariant::Thumbnail {
+                        "video-thumbnail.jpg"
+                    } else {
+                        "video.mp4"
+                    }
+                    .into(),
+                );
+                if let Some(id) = n.attribute(cdn_url).filter(|s| !s.is_empty()) {
                     out.push((
                         MediaKind::Video,
                         variant,
                         DownloadPlan::Cdn {
                             descriptor: MediaDescriptor {
                                 file_id: id.into(),
-                                aes_key: key(n.attribute(aes))?,
+                                aes_key: key(n.attribute(cdn_aes))?,
                                 quality,
-                                expected_bytes: number(n.attribute(size)),
-                                expected_md5: n.attribute(md5).map(str::to_string),
+                                expected_bytes: number(n.attribute(cdn_size)),
+                                expected_md5: n
+                                    .attribute(cdn_md5)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
                                 strict_size: true,
-                                expires_at: number(n.attribute("expiretime")),
+                                expires_at: expiry,
                             },
                         },
-                        Some(
-                            if variant == MediaVariant::Original {
-                                "original.mp4"
-                            } else if variant == MediaVariant::Thumbnail {
-                                "video-thumbnail.jpg"
-                            } else {
-                                "video.mp4"
-                            }
-                            .into(),
-                        ),
+                        filename,
+                    ));
+                } else if let Some(url) =
+                    tp_url.and_then(|attr| n.attribute(attr).filter(|s| !s.is_empty()))
+                {
+                    let bytes = number(n.attribute(tp_size));
+                    if bytes == Some(0) {
+                        continue;
+                    }
+                    wechat_protocol::media::validate_tp_media_url(url)?;
+                    let auth_key = n
+                        .attribute("tpauthkey")
+                        .filter(|v| !v.is_empty())
+                        .context("media_metadata_invalid")?;
+                    wechat_protocol::media::validate_tp_auth_key(auth_key)?;
+                    let aes_attr = n.attribute(tp_aes).filter(|v| !v.is_empty()).or_else(|| {
+                        (tp_aes == "tpthumbaeskey")
+                            .then(|| n.attribute("aeskey").filter(|v| !v.is_empty()))
+                            .flatten()
+                    });
+                    out.push((
+                        MediaKind::Video,
+                        variant,
+                        DownloadPlan::TpHttp {
+                            descriptor: TpMediaDescriptor {
+                                url: url.into(),
+                                auth_key: auth_key.into(),
+                                aes_key: key(aes_attr)?,
+                                quality,
+                                expected_bytes: bytes,
+                                expected_md5: md5_attr(tp_md5.and_then(|attr| n.attribute(attr)))?,
+                                strict_size: true,
+                                expires_at: expiry,
+                            },
+                        },
+                        filename,
                     ));
                 }
             }
@@ -3076,6 +3616,7 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                     .children()
                     .find(|n| n.is_element() && n.tag_name().name() == name)
                     .and_then(|n| n.text())
+                    .filter(|s| !s.is_empty())
             };
             let encryption = match attach
                 .children()
@@ -3096,29 +3637,59 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                     s.len() <= 255 && !s.contains(['/', '\\']) && !s.chars().any(|c| c.is_control())
                 })
                 .map(str::to_string);
-            out.push((
-                MediaKind::File,
-                MediaVariant::Original,
+            let expected_bytes = number(value("totallen"));
+            let quality = file_upload_quality(usize::try_from(expected_bytes.unwrap_or(0))?);
+            let expected_md5 = child("md5")
+                .and_then(|n| n.text())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let expires_at = number(value("expiretime"));
+            let plan = if let Some(file_id) = value("cdnattachurl") {
                 DownloadPlan::Cdn {
                     descriptor: MediaDescriptor {
-                        file_id: value("cdnattachurl")
-                            .context("unsupported_attachment_transport")?
-                            .into(),
+                        file_id: file_id.into(),
                         aes_key: key(value("aeskey"))?,
-                        quality: file_upload_quality(usize::try_from(
-                            number(value("totallen")).unwrap_or(0),
-                        )?),
-                        expected_bytes: number(value("totallen")),
-                        expected_md5: child("md5").and_then(|n| n.text()).map(str::to_string),
+                        quality,
+                        expected_bytes,
+                        expected_md5,
                         strict_size: true,
-                        expires_at: number(value("expiretime")),
+                        expires_at,
                     },
-                },
-                filename,
-            ));
+                }
+            } else if let Some(url) = value("tpurl") {
+                wechat_protocol::media::validate_tp_media_url(url)?;
+                let auth_key = value("tpauthkey").context("unsupported_attachment_transport")?;
+                wechat_protocol::media::validate_tp_auth_key(auth_key)?;
+                let expected_md5 = md5_attr(expected_md5.as_deref())?;
+                DownloadPlan::TpHttp {
+                    descriptor: TpMediaDescriptor {
+                        url: url.into(),
+                        auth_key: auth_key.into(),
+                        aes_key: key(value("aeskey"))?,
+                        quality,
+                        expected_bytes,
+                        expected_md5,
+                        strict_size: true,
+                        expires_at,
+                    },
+                }
+            } else {
+                bail!("unsupported_attachment_transport");
+            };
+            out.push((MediaKind::File, MediaVariant::Original, plan, filename));
         }
         34 => {
             let n = element("voicemsg")?;
+            if number(n.attribute("cancelflag")) == Some(1) {
+                // Cancelled recordings have no downloadable audio.
+                return Ok(vec![]);
+            }
+            if number(n.attribute("endflag")) == Some(0)
+                && number(n.attribute("length")).unwrap_or(0) == 0
+            {
+                // A zero-length streaming stub has no downloadable bytes yet.
+                return Ok(vec![]);
+            }
             let length = u32::try_from(
                 number(n.attribute("length")).context("media_voice_length_missing")?,
             )?;
@@ -3126,6 +3697,24 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                 length > 0 && length <= 16 * 1024 * 1024,
                 "unsupported_voice_size"
             );
+            let voice_format =
+                number(n.attribute("voiceformat")).and_then(|v| u32::try_from(v).ok());
+            let cdn = n
+                .attribute("voiceurl")
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() <= 8192 && !v.chars().any(char::is_control))
+                .and_then(|file_id| {
+                    let aes_key = key(n
+                        .attribute("aeskey")
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty()))
+                    .ok()?;
+                    Some(wechat_protocol::media::VoiceCdnDescriptor {
+                        file_id: file_id.into(),
+                        aes_key,
+                        expected_bytes: Some(u64::from(length)),
+                    })
+                });
             let server_id = msg
                 .server_message_id
                 .as_ref()
@@ -3141,6 +3730,8 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                         length,
                         inline: None,
                         as_wav,
+                        voice_format,
+                        cdn: cdn.clone(),
                     },
                     None,
                 ));
@@ -3149,23 +3740,58 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
         47 => {
             let n = element("emoji")?;
             let length = number(n.attribute("len")).context("media_metadata_invalid")?;
-            let url = n
-                .attribute("cdnurl")
-                .context("unsupported_sticker_source")?;
-            wechat_protocol::media::validate_sticker_url(url)?;
-            out.push((
-                MediaKind::Sticker,
-                MediaVariant::Original,
-                DownloadPlan::Sticker {
-                    descriptor: StickerDescriptor {
-                        url: url.into(),
-                        expected_bytes: length,
-                        expected_md5: n.attribute("md5").context("media_metadata_invalid")?.into(),
-                        expires_at: number(n.attribute("expiretime")),
+            let md5 = n
+                .attribute("md5")
+                .filter(|v| !v.is_empty())
+                .context("media_metadata_invalid")?;
+            let expires_at = number(n.attribute("expiretime"));
+            if let Some(url) = n.attribute("cdnurl").filter(|v| !v.is_empty()) {
+                wechat_protocol::media::validate_sticker_url(url)?;
+                out.push((
+                    MediaKind::Sticker,
+                    MediaVariant::Original,
+                    DownloadPlan::Sticker {
+                        descriptor: StickerDescriptor {
+                            url: url.into(),
+                            expected_bytes: length,
+                            expected_md5: md5.into(),
+                            expires_at,
+                        },
                     },
-                },
-                None,
-            ));
+                    None,
+                ));
+            } else if let Some(url) = n.attribute("tpurl").filter(|v| !v.is_empty()) {
+                ensure!(
+                    length > 0 && length <= 16 * 1024 * 1024,
+                    "media_metadata_invalid"
+                );
+                let md5 = md5_attr(Some(md5))?.context("media_metadata_invalid")?;
+                wechat_protocol::media::validate_tp_media_url(url)?;
+                let auth_key = n
+                    .attribute("tpauthkey")
+                    .filter(|v| !v.is_empty())
+                    .context("media_metadata_invalid")?;
+                wechat_protocol::media::validate_tp_auth_key(auth_key)?;
+                out.push((
+                    MediaKind::Sticker,
+                    MediaVariant::Original,
+                    DownloadPlan::TpHttp {
+                        descriptor: TpMediaDescriptor {
+                            url: url.into(),
+                            auth_key: auth_key.into(),
+                            aes_key: key(n.attribute("aeskey").filter(|v| !v.is_empty()))?,
+                            quality: MediaQuality::Thumbnail,
+                            expected_bytes: Some(length),
+                            expected_md5: Some(md5),
+                            strict_size: true,
+                            expires_at,
+                        },
+                    },
+                    None,
+                ));
+            } else {
+                bail!("unsupported_sticker_source");
+            }
         }
         _ => bail!("unsupported_media"),
     };
@@ -3327,20 +3953,23 @@ impl Core {
                 (&source, &source_md5),
                 |uploaded, state| {
                     let conf = if uploaded.descriptor.quality == MediaQuality::LargeFile {
-                        self.native_request(account, state, |request| {
-                            request.large_cdn_config(LargeCdnRoute::Download)
+                        self.native_request(account, state, async |request| {
+                            request.large_cdn_config(LargeCdnRoute::Download).await
                         })?
                     } else {
-                        self.native_request(account, state, |request| request.cdn_config())?
+                        self.native_request(account, state, async |request| {
+                            request.cdn_config().await
+                        })?
                     };
                     self.save_state(account, state)?;
-                    let cdn = CdnClient::new(conf, Duration::from_secs(25))?;
+                    let cdn = self.native_media_transport(conf)?;
                     let fence = self.media_authorization_fence(account)?;
                     // Readback only needs the digest, so nothing is kept.
                     let downloaded = cdn_transfer(permit, self, account, || {
-                        cdn.download_to_with_progress(
+                        crate::upstream::media::MediaTransport::download_to(
+                            &cdn,
                             &uploaded.descriptor,
-                            |n, t| self.progress_media(account, id, n, t),
+                            &|n, t| self.progress_media(account, id, n, t),
                             &mut std::io::sink(),
                         )
                     })?;
@@ -3348,14 +3977,16 @@ impl Core {
                     Ok(downloaded.sha256)
                 },
                 |plan, state| {
-                    self.native_request(account, state, |request| {
-                        request.send_file(
-                            &plan.request.thread_id,
-                            &plan.client_id,
-                            plan.created_at,
-                            plan.uploaded_file.as_ref().unwrap(),
-                            plan.reservation.as_ref(),
-                        )
+                    self.native_request(account, state, async |request| {
+                        request
+                            .send_file(
+                                &plan.request.thread_id,
+                                &plan.client_id,
+                                plan.created_at,
+                                plan.uploaded_file.as_ref().unwrap(),
+                                plan.reservation.as_ref(),
+                            )
+                            .await
                     })
                 },
             );
@@ -3498,16 +4129,18 @@ impl Core {
         let destination = plan.request.thread_id.clone();
         let progress_id = plan.file_upload_progress_id.clone();
         if self.reserve_media_file_upload(account, id, &mut plan, source_len, || {
-            self.native_request(account, &mut state, |request| {
-                request.reserve_file_upload(
-                    &destination,
-                    progress_id
-                        .as_deref()
-                        .context("file_reservation_needs_review")?,
-                    &source.name,
-                    source_len,
-                    &source_file.md5,
-                )
+            self.native_request(account, &mut state, async |request| {
+                request
+                    .reserve_file_upload(
+                        &destination,
+                        progress_id
+                            .as_deref()
+                            .context("file_reservation_needs_review")?,
+                        &source.name,
+                        source_len,
+                        &source_file.md5,
+                    )
+                    .await
             })
         })? {
             self.save_state(account, &state)?;
@@ -3517,7 +4150,7 @@ impl Core {
         match plan.request.kind {
             MediaKind::File => {
                 if plan.uploaded_file.is_none() {
-                    let prepared = PreparedFileUpload::new(
+                    let prepared = PreparedAsyncUpload::from_file(
                         source_file.open()?,
                         source_file.byte_length,
                         &source_file.md5,
@@ -3535,11 +4168,7 @@ impl Core {
                         .transpose()?;
                     let uploaded = cdn_transfer(permit.as_deref_mut(), self, account, || {
                         if modern_file {
-                            cdn.native()?.upload_large_file_from_file_with_progress(
-                                &prepared,
-                                material.task_id,
-                                callback,
-                            )
+                            cdn.upload_large_file(&prepared, material.task_id, &callback)
                         } else {
                             cdn.upload_file(&prepared, &callback)
                         }
@@ -3679,7 +4308,7 @@ impl Core {
                         .original_video_material
                         .as_ref()
                         .context("video_preparation_missing")?;
-                    let prepared = PreparedFileUpload::new(
+                    let prepared = PreparedAsyncUpload::from_file(
                         source_file.open()?,
                         source_file.byte_length,
                         &source_file.md5,
@@ -4720,6 +5349,9 @@ fn video_thumbnail_file(
 #[cfg(test)]
 #[path = "media_concurrency_tests.rs"]
 mod concurrency_tests;
+#[cfg(test)]
+#[path = "media_plan_compaction_tests.rs"]
+mod plan_compaction_tests;
 #[cfg(test)]
 #[path = "media_storage_tests.rs"]
 mod storage_tests;
@@ -5891,6 +6523,39 @@ mod tests {
         }
     }
     #[test]
+    fn progress_media_skips_redundant_writes_while_enforcing_fences() {
+        let (_dir, core) = test_core();
+        let mut plan = file_plan();
+        initialize_file_upload_ids(&mut plan, MAX_SOURCE_BYTES).unwrap();
+        let id = "progress-dedupe";
+        plan_job(&core, id, &plan);
+
+        core.progress_media("one", id, 65_536, Some(131_072))
+            .unwrap();
+        let first = core.store.media_job("one", id).unwrap();
+        assert_eq!(first.data["completedBytes"], 65_536);
+        assert_eq!(first.data["totalBytes"], 131_072);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        core.progress_media("one", id, 65_536, Some(131_072))
+            .unwrap();
+        let unchanged = core.store.media_job("one", id).unwrap();
+        assert_eq!(unchanged.updated_at, first.updated_at);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        core.progress_media("one", id, 131_072, Some(131_072))
+            .unwrap();
+        let advanced = core.store.media_job("one", id).unwrap();
+        assert_eq!(advanced.data["completedBytes"], 131_072);
+        assert_ne!(advanced.updated_at, first.updated_at);
+
+        core.store.cancel_media_job("one", id).unwrap();
+        let err = core
+            .progress_media("one", id, 131_072, Some(131_072))
+            .unwrap_err();
+        assert!(err.to_string().contains("media_cancelled"), "{err:#}");
+    }
+    #[test]
     fn logout_during_reservation_retains_receipt_and_blocks_transfer() {
         let (_dir, core) = test_core();
         let mut plan = file_plan();
@@ -7054,10 +7719,12 @@ mod tests {
         assert_eq!(classify_error(&expired_auth), "auth_required");
         let denied = anyhow::anyhow!("CDN HTTP status 403");
         assert_eq!(classify_error(&denied), "media_service_rejected");
-        assert_eq!(
-            classify_error(&anyhow::anyhow!("CDN HTTP status 503")),
-            "transport_unavailable"
-        );
+        for status in [408, 429, 503] {
+            assert_eq!(
+                classify_error(&anyhow::anyhow!("CDN HTTP status {status}")),
+                "transport_unavailable"
+            );
+        }
         // Message text alone is not a service diagnostic.
         assert!(service_diagnostic(&anyhow::anyhow!("CDN bootstrap returned -13")).is_none());
         assert!(service_diagnostic(&anyhow::anyhow!(
@@ -7069,6 +7736,51 @@ mod tests {
             None,
             "boundaries outside media have no media stage"
         );
+        // A large-file CDN rejection names its stage and code instead of falling
+        // through to media_processing_failed (#706).
+        let large_file =
+            anyhow::Error::new(ServiceRejected::new(Service::LargeFileUpload, -5103015))
+                .context("uploading");
+        assert_eq!(
+            service_diagnostic(&large_file),
+            Some(("large_file_upload", -5103015))
+        );
+        assert_eq!(classify_error(&large_file), "media_service_rejected");
+        let stopped = anyhow::Error::new(ServiceRejected::new(Service::LargeFileUpload, -5103015))
+            .context(wechat_protocol::media::LargeFileUploadFailure {
+                phase: "uploadblock",
+                block: Some(2),
+                attempts: 1,
+                server_retries: 3,
+                cause: wechat_protocol::media::LargeFileUploadCause::ServiceRejected,
+            });
+        assert_eq!(
+            service_diagnostic(&stopped),
+            Some(("large_file_upload", -5103015))
+        );
+        assert_eq!(classify_error(&stopped), "media_service_rejected");
+        assert_eq!(
+            cdn_upload_failure(&stopped),
+            Some(json!({
+                "phase": "uploadblock",
+                "block": 2,
+                "attempts": 1,
+                "serverRetries": 3,
+                "cause": "service_rejected",
+            }))
+        );
+        // A tag on a transport failure keeps its retryable classification.
+        let dropped = anyhow::anyhow!("connection closed before message completed").context(
+            wechat_protocol::media::LargeFileUploadFailure {
+                phase: "uploadblock",
+                block: Some(7),
+                attempts: 5,
+                server_retries: 0,
+                cause: wechat_protocol::media::LargeFileUploadCause::Transport,
+            },
+        );
+        assert_eq!(classify_error(&dropped), "transport_unavailable");
+        assert!(cdn_upload_failure(&anyhow::anyhow!("other")).is_none());
         let nested = anyhow::anyhow!("connection closed before message completed")
             .context("opaque request wrapper");
         assert_eq!(classify_error(&nested), "transport_unavailable");
@@ -7172,6 +7884,1105 @@ mod tests {
         ] {
             let pcm = audio_pcm(&source, || Ok(())).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert!(pcm.len().abs_diff(16000) <= 800, "{name}: {}", pcm.len());
+        }
+    }
+
+    #[test]
+    fn wecom_tp_media_discovery_supports_images_files_videos_stickers_and_im_chatroom() {
+        let mut msg = message(3);
+        msg.peer = Some("100001@im.chatroom".into());
+        msg.sender = Some("200001@openim".into());
+        let image_xml = concat!(
+            "200001@openim:\n",
+            "<msg><img aeskey=\"01010101010101010101010101010101\" encryver=\"0\" ",
+            "cdnthumbaeskey=\"\" cdnthumburl=\"\" cdnthumblength=\"0\" cdnmidimgurl=\"\" length=\"0\" ",
+            "tphdurl=\"https://wwfile.work.weixin.qq.com/cgi-bin/download?f=hd&amp;t=tok&amp;p=1\" tphdlength=\"500\" ",
+            "tpurl=\"https://wwfile.work.weixin.qq.com/cgi-bin/download?f=std&amp;t=tok&amp;p=2\" tplength=\"300\" ",
+            "tpthumburl=\"https://wwfile.work.weixin.qq.com/cgi-bin/download?f=th&amp;t=tok&amp;p=3\" tpthumblength=\"100\" ",
+            "tpthumbaeskey=\"02020202020202020202020202020202\" ",
+            "tpauthkey=\"3044020100043d\" md5=\"0123456789abcdef0123456789abcdef\"/></msg>"
+        );
+        let plans = discover(&msg, image_xml).unwrap();
+        assert_eq!(plans.len(), 3);
+        for (
+            (kind, variant, plan, _),
+            expected_variant,
+            expected_len,
+            expected_key,
+            expected_strict,
+            expected_md5,
+        ) in plans
+            .into_iter()
+            .zip([
+                (
+                    MediaVariant::Original,
+                    500,
+                    1u8,
+                    true,
+                    Some("0123456789abcdef0123456789abcdef"),
+                ),
+                (MediaVariant::Standard, 300, 1u8, false, None),
+                (MediaVariant::Thumbnail, 100, 2u8, false, None),
+            ])
+            .map(|(p, (v, l, k, s, m))| (p, v, l, k, s, m))
+        {
+            assert_eq!(kind, MediaKind::Image);
+            assert_eq!(variant, expected_variant);
+            let DownloadPlan::TpHttp { descriptor } = plan else {
+                panic!("expected TpHttp plan");
+            };
+            assert_eq!(descriptor.expected_bytes, Some(expected_len));
+            assert_eq!(descriptor.aes_key, vec![expected_key; 16]);
+            assert_eq!(descriptor.auth_key, "3044020100043d");
+            assert_eq!(descriptor.strict_size, expected_strict);
+            assert_eq!(descriptor.expected_md5.as_deref(), expected_md5);
+            assert_eq!(
+                automatic::advertised_length(&DownloadPlan::TpHttp { descriptor }),
+                Some(expected_len)
+            );
+        }
+
+        // Empty tpthumbaeskey falls back to aeskey.
+        let fallback_thumb = image_xml.replace("02020202020202020202020202020202", "");
+        let plans = discover(&msg, &fallback_thumb).unwrap();
+        let DownloadPlan::TpHttp { descriptor } = &plans[2].2 else {
+            panic!("expected TpHttp thumbnail");
+        };
+        assert_eq!(descriptor.aes_key, vec![1u8; 16]);
+
+        // WeCom file (type 49 subtype 6) with empty cdnattachurl + tpurl + tpauthkey + encryver=0.
+        let mut file_msg = message(49);
+        file_msg.peer = Some("100001@im.chatroom".into());
+        file_msg.sender = Some("200001@openim".into());
+        let file_xml = concat!(
+            "200001@openim:\n",
+            "<msg><appmsg><title><![CDATA[report.xlsx]]></title><type>6</type>",
+            "<md5><![CDATA[0123456789abcdef0123456789abcdef]]></md5>",
+            "<appattach><totallen><![CDATA[65124]]></totallen><attachid /><fileext><![CDATA[xlsx]]></fileext>",
+            "<cdnattachurl /><aeskey><![CDATA[03030303030303030303030303030303]]></aeskey><encryver>0</encryver>",
+            "<tpurl><![CDATA[https://wwfile.work.weixin.qq.com/cgi-bin/download?f=doc&t=tok&p=5]]></tpurl>",
+            "<tpauthkey><![CDATA[3044020100043d]]></tpauthkey></appattach></appmsg></msg>"
+        );
+        let plans = discover(&file_msg, file_xml).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].0, MediaKind::File);
+        assert_eq!(plans[0].1, MediaVariant::Original);
+        assert_eq!(plans[0].3.as_deref(), Some("report.xlsx"));
+        let DownloadPlan::TpHttp { descriptor } = &plans[0].2 else {
+            panic!("expected TpHttp file plan");
+        };
+        assert_eq!(descriptor.quality, MediaQuality::File);
+        assert_eq!(descriptor.expected_bytes, Some(65124));
+        assert_eq!(descriptor.aes_key, vec![3u8; 16]);
+        assert_eq!(
+            descriptor.expected_md5.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert!(descriptor.strict_size);
+
+        // Large WeCom file selects LargeFile quality.
+        let big_len = wechat_protocol::media::MAX_CDN_TRANSFER_BYTES + 1;
+        let big_file_xml = file_xml.replace("65124", &big_len.to_string());
+        let big_plans = discover(&file_msg, &big_file_xml).unwrap();
+        let DownloadPlan::TpHttp { descriptor } = &big_plans[0].2 else {
+            panic!("expected TpHttp large file plan");
+        };
+        assert_eq!(descriptor.quality, MediaQuality::LargeFile);
+
+        // Untrusted host or missing tpauthkey fails closed.
+        let bad_host = file_xml.replace("wwfile.work.weixin.qq.com", "127.0.0.1");
+        assert_eq!(
+            discover(&file_msg, &bad_host).err().unwrap().to_string(),
+            "tp_media_source_not_allowed"
+        );
+        let no_auth = file_xml.replace("<tpauthkey><![CDATA[3044020100043d]]></tpauthkey>", "");
+        assert_eq!(
+            discover(&file_msg, &no_auth).err().unwrap().to_string(),
+            "unsupported_attachment_transport"
+        );
+
+        // WeCom video (type 43).
+        let video_xml = concat!(
+            "<msg><videomsg length=\"4096\" md5=\"0123456789abcdef0123456789abcdef\" ",
+            "aeskey=\"04040404040404040404040404040404\" ",
+            "tpvideourl=\"https://wwfile.work.weixin.qq.com/cgi-bin/download?f=v&amp;t=tok&amp;p=4\" ",
+            "tpthumburl=\"https://wwfile.work.weixin.qq.com/cgi-bin/download?f=vt&amp;t=tok&amp;p=3\" ",
+            "tpthumblength=\"512\" tpthumbaeskey=\"05050505050505050505050505050505\" ",
+            "tpauthkey=\"3044020100043d\"/></msg>"
+        );
+        let vplans = discover(&message(43), video_xml).unwrap();
+        assert_eq!(vplans.len(), 2);
+        assert_eq!(vplans[0].1, MediaVariant::Normal);
+        assert_eq!(vplans[1].1, MediaVariant::Thumbnail);
+
+        // WeCom sticker (type 47).
+        let sticker_xml = concat!(
+            "<msg><emoji len=\"1024\" md5=\"0123456789abcdef0123456789abcdef\" ",
+            "aeskey=\"06060606060606060606060606060606\" ",
+            "tpurl=\"https://wwfile.work.weixin.qq.com/cgi-bin/download?f=e&amp;t=tok&amp;p=19\" ",
+            "tpauthkey=\"3044020100043d\"/></msg>"
+        );
+        let splans = discover(&message(47), sticker_xml).unwrap();
+        assert_eq!(splans.len(), 1);
+        assert_eq!(splans[0].0, MediaKind::Sticker);
+    }
+
+    #[test]
+    fn wecom_tp_download_writes_back_to_official_profile_and_redacts_secrets() {
+        use md5::Digest;
+        use std::collections::BTreeMap;
+
+        struct MockTpUpstream {
+            payloads: BTreeMap<String, Result<Vec<u8>, String>>,
+        }
+        impl crate::upstream::Upstream for MockTpUpstream {
+            fn kind(&self) -> crate::upstream::UpstreamKind {
+                crate::upstream::UpstreamKind::Native
+            }
+            fn download_tp_media(
+                &self,
+                descriptor: &TpMediaDescriptor,
+                _progress: crate::upstream::media::Progress<'_>,
+            ) -> Result<wechat_protocol::media::DownloadedMedia> {
+                let bytes = match self
+                    .payloads
+                    .get(&descriptor.url)
+                    .context("missing_mock_payload")?
+                {
+                    Ok(bytes) => bytes.clone(),
+                    Err(err) => bail!("{err}"),
+                };
+                if let Some(expected) = descriptor.expected_md5.as_deref() {
+                    let actual = format!("{:x}", md5::Md5::digest(&bytes));
+                    ensure!(
+                        actual.eq_ignore_ascii_case(expected),
+                        "Advertised media checksum mismatch"
+                    );
+                }
+                let md5 = format!("{:x}", md5::Md5::digest(&bytes));
+                let sha256 = digest(&bytes);
+                let size_matches = descriptor.expected_bytes.map(|n| n == bytes.len() as u64);
+                Ok(wechat_protocol::media::DownloadedMedia {
+                    bytes,
+                    requested_quality: descriptor.quality,
+                    substituted_filetype: None,
+                    picture_format: None,
+                    md5,
+                    sha256,
+                    advertised_size_matches: size_matches,
+                })
+            }
+            fn download_tp_media_to(
+                &self,
+                descriptor: &TpMediaDescriptor,
+                progress: crate::upstream::media::Progress<'_>,
+                sink: &mut (dyn std::io::Write + Send),
+            ) -> Result<wechat_protocol::media::DownloadReceipt> {
+                let (bytes, receipt) = self.download_tp_media(descriptor, progress)?.into_parts();
+                sink.write_all(&bytes)?;
+                Ok(receipt)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(wechat_store::Store::open(&temp.path().join("data")).unwrap());
+        store.create_account("a").unwrap();
+
+        let make_jpeg = |dim: u32, salt: u32| {
+            let mut jpeg = std::io::Cursor::new(Vec::new());
+            let img = image::RgbImage::from_fn(dim, dim, |x, y| {
+                image::Rgb([
+                    ((x * 3 + salt) & 0xff) as u8,
+                    ((y * 5 + salt) & 0xff) as u8,
+                    (((x ^ y) * 7 + salt) & 0xff) as u8,
+                ])
+            });
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+                .unwrap();
+            jpeg.into_inner()
+        };
+        let make_mp4 = |payload: &[u8]| {
+            let atom = |kind: &[u8; 4], data: &[u8]| {
+                let mut b = ((data.len() + 8) as u32).to_be_bytes().to_vec();
+                b.extend_from_slice(kind);
+                b.extend_from_slice(data);
+                b
+            };
+            let mut out = Vec::new();
+            out.extend(atom(b"ftyp", b"isom\0\0\0\0"));
+            out.extend(atom(b"moov", &[0; 8]));
+            out.extend(atom(b"mdat", payload));
+            out
+        };
+        let orig_jpeg = make_jpeg(128, 1);
+        let std_jpeg = make_jpeg(96, 2);
+        let thumb_jpeg = make_jpeg(64, 3);
+        let orig_md5 = format!("{:x}", md5::Md5::digest(&orig_jpeg));
+        let file_bytes = b"synthetic-xlsx-payload-bytes".to_vec();
+        let file_md5 = format!("{:x}", md5::Md5::digest(&file_bytes));
+        let video_bytes = make_mp4(b"synthetic-wecom-video-stream");
+        let video_md5 = format!("{:x}", md5::Md5::digest(&video_bytes));
+        let vthumb_bytes = make_jpeg(48, 4);
+        let sticker_bytes = make_jpeg(64, 5);
+        let sticker_md5 = format!("{:x}", md5::Md5::digest(&sticker_bytes));
+
+        let orig_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=img_hd&t=secret&p=1";
+        let img_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=img&t=secret&p=2";
+        let thumb_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=img_th&t=secret&p=3";
+        let file_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=doc&t=secret&p=5";
+        let video_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=vid&t=secret&p=4";
+        let vthumb_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=vth&t=secret&p=4";
+        let sticker_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=stk&t=secret&p=2";
+        let forbidden_url = "https://wwfile.work.weixin.qq.com/cgi-bin/download?f=403&t=secret&p=5";
+        let room = "490001@im.chatroom";
+        let sender = "250001@openim";
+
+        let mut payloads = BTreeMap::new();
+        payloads.insert(orig_url.to_string(), Ok(orig_jpeg.clone()));
+        payloads.insert(img_url.to_string(), Ok(std_jpeg.clone()));
+        payloads.insert(thumb_url.to_string(), Ok(thumb_jpeg.clone()));
+        payloads.insert(file_url.to_string(), Ok(file_bytes.clone()));
+        payloads.insert(video_url.to_string(), Ok(video_bytes.clone()));
+        payloads.insert(vthumb_url.to_string(), Ok(vthumb_bytes.clone()));
+        payloads.insert(sticker_url.to_string(), Ok(sticker_bytes.clone()));
+        payloads.insert(forbidden_url.to_string(), Err("CDN HTTP status 403".into()));
+        let core = Core::with_upstream(store.clone(), None, Arc::new(MockTpUpstream { payloads }))
+            .unwrap();
+
+        let password = [42u8; 32];
+        let state = wechat_protocol::AccountState {
+            schema: 1,
+            device: wechat_protocol::DeviceProfile {
+                device_id: vec![b'A'; 16],
+                device_type: "UnifiedPCLinux x86_64".into(),
+                client_version: -227271398,
+            },
+            uin: 7,
+            own_username: "synthetic_self".into(),
+            cookie: vec![1; 15],
+            session_key: vec![1; 16],
+            request_key: vec![2; 24],
+            response_key: vec![3; 24],
+            auto_auth_key: wechat_protocol::protobuf::message(&[
+                wechat_protocol::protobuf::bytes(
+                    1,
+                    &wechat_protocol::protobuf::buffer(b"synthetic-a"),
+                ),
+                wechat_protocol::protobuf::bytes(
+                    2,
+                    &wechat_protocol::protobuf::buffer(b"synthetic-b"),
+                ),
+            ])
+            .unwrap(),
+            key_info: vec![4; 180],
+            database_password: password.to_vec(),
+            auth_snapshot: Default::default(),
+            long_host: "long.weixin.qq.com".into(),
+            short_host: "short.weixin.qq.com".into(),
+        };
+        core.test_managed_profile("a", &state).unwrap();
+
+        let img_xml = format!(
+            "{sender}:\n<msg><img aeskey=\"01010101010101010101010101010101\" encryver=\"0\" cdnmidimgurl=\"\" length=\"0\" tphdurl=\"{}\" tphdlength=\"{}\" tpurl=\"{}\" tplength=\"{}\" tpthumburl=\"{}\" tpthumblength=\"{}\" tpauthkey=\"3044020100043d\" md5=\"{orig_md5}\"/></msg>",
+            orig_url.replace('&', "&amp;"),
+            orig_jpeg.len(),
+            img_url.replace('&', "&amp;"),
+            std_jpeg.len(),
+            thumb_url.replace('&', "&amp;"),
+            thumb_jpeg.len(),
+        );
+        let file_xml = format!(
+            "{sender}:\n<msg><appmsg><title><![CDATA[summary.xlsx]]></title><type>6</type><md5><![CDATA[{file_md5}]]></md5><appattach><totallen><![CDATA[{}]]></totallen><fileext><![CDATA[xlsx]]></fileext><cdnattachurl /><aeskey><![CDATA[02020202020202020202020202020202]]></aeskey><encryver>0</encryver><tpurl><![CDATA[{file_url}]]></tpurl><tpauthkey><![CDATA[3044020100043d]]></tpauthkey></appattach></appmsg></msg>",
+            file_bytes.len()
+        );
+        let video_xml = format!(
+            "{sender}:\n<msg><videomsg aeskey=\"03030303030303030303030303030303\" length=\"{}\" md5=\"{video_md5}\" cdnthumblength=\"0\" tpvideourl=\"{}\" tpthumburl=\"{}\" tpthumblength=\"{}\" tpauthkey=\"3044020100043d\"/></msg>",
+            video_bytes.len(),
+            video_url.replace('&', "&amp;"),
+            vthumb_url.replace('&', "&amp;"),
+            vthumb_bytes.len(),
+        );
+        let sticker_inner = format!(
+            "<msg><emoji len=\"{}\" md5=\"{sticker_md5}\" aeskey=\"04040404040404040404040404040404\" tpurl=\"{}\" tpauthkey=\"3044020100043d\"/></msg>",
+            sticker_bytes.len(),
+            sticker_url.replace('&', "&amp;"),
+        );
+        let sticker_xml = format!("{sender}:\n{sticker_inner}");
+        let quoted_sticker_xml = format!(
+            "{sender}:\n<msg><appmsg><type>57</type><title>nice sticker</title><refermsg><type>47</type><svrid>103</svrid><fromusr>{room}</fromusr><chatusr>{sender}</chatusr><content><![CDATA[{sender}:\n{sticker_inner}]]></content></refermsg></appmsg></msg>"
+        );
+        let expired_cached_file_xml = format!(
+            "{sender}:\n<msg><appmsg><title><![CDATA[cached-expired.xlsx]]></title><type>6</type><md5><![CDATA[{file_md5}]]></md5><appattach><totallen><![CDATA[{}]]></totallen><fileext><![CDATA[xlsx]]></fileext><cdnattachurl /><aeskey><![CDATA[02020202020202020202020202020202]]></aeskey><encryver>0</encryver><expiretime>1</expiretime><tpurl><![CDATA[{forbidden_url}]]></tpurl><tpauthkey><![CDATA[3044020100043d]]></tpauthkey></appattach></appmsg></msg>",
+            file_bytes.len()
+        );
+        let forbidden_file_xml = format!(
+            "{sender}:\n<msg><appmsg><title><![CDATA[rejected.xlsx]]></title><type>6</type><md5><![CDATA[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]]></md5><appattach><totallen><![CDATA[128]]></totallen><fileext><![CDATA[xlsx]]></fileext><cdnattachurl /><aeskey><![CDATA[02020202020202020202020202020202]]></aeskey><encryver>0</encryver><tpurl><![CDATA[{forbidden_url}]]></tpurl><tpauthkey><![CDATA[3044020100043d]]></tpauthkey></appattach></appmsg></msg>"
+        );
+        let add_cmd = |kind: u32, body: &str, sid: u64, time: u32| wechat_protocol::SyncCommand {
+            id: 5,
+            payload: wechat_protocol::protobuf::message(&[
+                wechat_protocol::protobuf::uint(1, 1),
+                wechat_protocol::protobuf::bytes(
+                    2,
+                    &wechat_protocol::protobuf::bytes(1, room.as_bytes()),
+                ),
+                wechat_protocol::protobuf::bytes(
+                    3,
+                    &wechat_protocol::protobuf::bytes(1, b"synthetic_self"),
+                ),
+                wechat_protocol::protobuf::uint(4, u64::from(kind)),
+                wechat_protocol::protobuf::bytes(
+                    5,
+                    &wechat_protocol::protobuf::bytes(1, body.as_bytes()),
+                ),
+                wechat_protocol::protobuf::uint(6, 0),
+                wechat_protocol::protobuf::uint(7, 0),
+                wechat_protocol::protobuf::bytes(8, &wechat_protocol::protobuf::buffer(b"")),
+                wechat_protocol::protobuf::uint(9, u64::from(time)),
+                wechat_protocol::protobuf::bytes(10, b"<msgsource/>"),
+                wechat_protocol::protobuf::uint(12, sid),
+                wechat_protocol::protobuf::uint(13, 9),
+            ])
+            .unwrap(),
+        };
+        for (idx, (kind, body, sid, time)) in [
+            (3u32, img_xml.as_str(), 100u64, 1_700_000_000u32),
+            (49, file_xml.as_str(), 101, 1_700_000_001),
+            (43, video_xml.as_str(), 102, 1_700_000_002),
+            (47, sticker_xml.as_str(), 103, 1_700_000_003),
+            (49, quoted_sticker_xml.as_str(), 104, 1_700_000_004),
+            (49, expired_cached_file_xml.as_str(), 105, 1_700_000_005),
+            (49, forbidden_file_xml.as_str(), 106, 1_700_000_006),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            core.apply_received_sync_command(
+                "a",
+                &add_cmd(kind, body, sid, time),
+                &format!("tp-sync-{idx}"),
+                "live",
+            )
+            .unwrap();
+        }
+
+        let messages = core.messages("a", room, Some(20), None).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let find_msg = |sid: &str| {
+            messages
+                .iter()
+                .find(|m| m["serverId"].as_str() == Some(sid))
+                .unwrap()
+                .clone()
+        };
+        // Every synced @im.chatroom message strips the group envelope and attributes @openim sender.
+        for sid in ["100", "101", "102", "103", "104", "105", "106"] {
+            assert_eq!(
+                find_msg(sid)["senderId"].as_str(),
+                Some(sender),
+                "sid={sid}"
+            );
+        }
+        assert_eq!(find_msg("104")["quote"]["state"].as_str(), Some("embedded"));
+        assert_eq!(
+            find_msg("104")["quote"]["embeddedSticker"].as_bool(),
+            Some(true)
+        );
+
+        let run_download = |asset_id: &str, job_id: &str| {
+            let hash = digest(asset_id.as_bytes());
+            core.store
+                .create_media_job(
+                    "a",
+                    job_id,
+                    &format!("download:{asset_id}"),
+                    &hash,
+                    "download",
+                    &json!({"assetId": asset_id, "completedBytes": 0}),
+                    b"",
+                )
+                .unwrap();
+            core.perform_download("a", job_id)
+        };
+
+        // 1. Image (Original + Standard + Thumbnail), File, Video (Normal + Thumbnail via tpthumblength), Sticker.
+        for (sid, expected_variants) in [
+            (
+                "100",
+                vec![
+                    (MediaVariant::Original, orig_jpeg.as_slice(), true),
+                    (MediaVariant::Standard, std_jpeg.as_slice(), true),
+                    (MediaVariant::Thumbnail, thumb_jpeg.as_slice(), true),
+                ],
+            ),
+            (
+                "101",
+                vec![(MediaVariant::Original, file_bytes.as_slice(), true)],
+            ),
+            (
+                "102",
+                vec![
+                    (MediaVariant::Normal, video_bytes.as_slice(), true),
+                    (MediaVariant::Thumbnail, vthumb_bytes.as_slice(), true),
+                ],
+            ),
+            (
+                "103",
+                vec![(MediaVariant::Original, sticker_bytes.as_slice(), false)],
+            ),
+            (
+                "104",
+                vec![(MediaVariant::Original, sticker_bytes.as_slice(), false)],
+            ),
+        ] {
+            let id = find_msg(sid)["id"].as_str().unwrap().to_string();
+            let assets = core.media_assets("a", &id).unwrap();
+            assert_eq!(assets.len(), expected_variants.len(), "sid={sid}");
+            let serialized = serde_json::to_string(&assets).unwrap();
+            assert!(!serialized.contains("wwfile.work.weixin.qq.com"));
+            assert!(!serialized.contains("3044020100043d"));
+            for (variant, expected_bytes, expect_writeback) in expected_variants {
+                let asset = assets.iter().find(|a| a.variant == variant).unwrap();
+                run_download(&asset.id, &format!("job_tp_{sid}_{variant:?}")).unwrap();
+                let done = core.media_asset("a", &asset.id).unwrap();
+                assert_eq!(done.state, "available", "sid={sid} variant={variant:?}");
+                if expect_writeback {
+                    assert_eq!(
+                        done.official_writeback, "complete",
+                        "sid={sid} variant={variant:?}"
+                    );
+                }
+                assert_eq!(done.byte_length, Some(expected_bytes.len() as u64));
+                let content = core.media_content("a", &asset.id).unwrap();
+                assert_eq!(content.bytes, expected_bytes);
+            }
+        }
+
+        // 2. Cached verified hardlink bytes precede expiry check for TpHttp (sid=105 shares MD5 with sid=101, expiretime=1).
+        let cached_expired_id = find_msg("105")["id"].as_str().unwrap().to_string();
+        let cached_expired_assets = core.media_assets("a", &cached_expired_id).unwrap();
+        assert_eq!(cached_expired_assets.len(), 1);
+        assert_eq!(cached_expired_assets[0].state, "available");
+        assert_eq!(
+            core.media_content("a", &cached_expired_assets[0].id)
+                .unwrap()
+                .bytes,
+            file_bytes
+        );
+
+        // 3. HTTP 403/404 from TP host classifies as media_service_rejected, never media_expired.
+        let rejected_id = find_msg("106")["id"].as_str().unwrap().to_string();
+        let rejected_assets = core.media_assets("a", &rejected_id).unwrap();
+        assert_eq!(rejected_assets.len(), 1);
+        let err = run_download(&rejected_assets[0].id, "job_tp_106_403").unwrap_err();
+        assert_eq!(classify_error(&err), "media_service_rejected");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cdn_transcoded_original_image_downloads_and_writes_back_to_official_profile() {
+        use md5::Digest;
+        use std::collections::BTreeMap;
+
+        struct MockCdnEntry {
+            bytes: Vec<u8>,
+            substituted_filetype: Option<u32>,
+            picture_format: Option<u32>,
+        }
+        fn aes_ecb_encrypt(plain: &[u8], key: &[u8]) -> Result<Vec<u8>> {
+            ensure!(key.len() == 16, "expected 16-byte AES key");
+            let mut padded = plain.to_vec();
+            let pad = 16 - (padded.len() % 16);
+            padded.resize(padded.len() + pad, pad as u8);
+            let mut out = Vec::with_capacity(padded.len());
+            for block in padded.chunks_exact(16) {
+                let mut xored = [0u8; 16];
+                for i in 0..16 {
+                    xored[i] = block[i] ^ key[i];
+                }
+                let enc = wechat_protocol::crypto::cbc_encrypt(&xored, key)?;
+                out.extend_from_slice(&enc[..16]);
+            }
+            Ok(out)
+        }
+        struct MockCdnHttp {
+            ciphertext: Vec<u8>,
+            substituted_filetype: Option<u32>,
+            picture_format: Option<u32>,
+        }
+        impl wechat_protocol::transport::HttpTransport for MockCdnHttp {
+            fn send<'a>(
+                &'a self,
+                request: wechat_protocol::transport::HttpRequest,
+            ) -> wechat_protocol::transport::TransportFuture<
+                'a,
+                Result<wechat_protocol::transport::HttpResponse>,
+            > {
+                let outcome = (|| {
+                    let fields = wechat_protocol::media::unpack_cdn(&request.body)?;
+                    let parse_usize = |k: &str| -> Result<usize> {
+                        let raw = fields.get(k).context("missing CDN request field")?;
+                        Ok(std::str::from_utf8(raw)?.parse()?)
+                    };
+                    let start = parse_usize("rangestart")?;
+                    let end = parse_usize("rangeend")?.min(self.ciphertext.len() - 1);
+                    let mut reply = wechat_protocol::media::CdnFields::new();
+                    for (k, v) in [
+                        ("ver", 0usize),
+                        ("seq", parse_usize("seq")?),
+                        ("retcode", 0),
+                        ("istrans", 999),
+                        ("videoformat", 0),
+                        ("backsrcnum", 0),
+                        ("rangestart", start),
+                        ("rangeend", end),
+                        ("totalsize", self.ciphertext.len()),
+                    ] {
+                        reply.insert(k.into(), v.to_string().into_bytes());
+                    }
+                    if let Some(v) = self.picture_format {
+                        reply.insert("rsppicformat".into(), v.to_string().into_bytes());
+                    }
+                    if let Some(v) = self.substituted_filetype {
+                        reply.insert("substituteftype".into(), v.to_string().into_bytes());
+                    }
+                    reply.insert("filedata".into(), self.ciphertext[start..=end].to_vec());
+                    Ok(wechat_protocol::transport::HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: wechat_protocol::media::pack_cdn(&reply)?,
+                    })
+                })();
+                Box::pin(async move { outcome })
+            }
+        }
+        struct MockCdnTransport {
+            entries: BTreeMap<String, MockCdnEntry>,
+        }
+        impl crate::upstream::media::MediaTransport for MockCdnTransport {
+            fn download(
+                &self,
+                descriptor: &MediaDescriptor,
+                _progress: crate::upstream::media::Progress<'_>,
+            ) -> Result<wechat_protocol::media::DownloadedMedia> {
+                let entry = self
+                    .entries
+                    .get(&descriptor.file_id)
+                    .context("missing_mock_cdn_entry")?;
+                let ciphertext = aes_ecb_encrypt(&entry.bytes, &descriptor.aes_key)?;
+                let cdn = wechat_protocol::media::CdnClient::new(
+                    wechat_protocol::media::CdnConfig {
+                        version: 1,
+                        uin: 9,
+                        client_version: 456,
+                        client_os_type: "UnifiedPCLinux x86_64".into(),
+                        auth_key: b"synthetic-auth".to_vec(),
+                        server_ips: vec![std::net::Ipv4Addr::new(1, 1, 1, 1)],
+                        front_id: 0,
+                        location: None,
+                    },
+                    std::time::Duration::from_secs(10),
+                )?;
+                let http = MockCdnHttp {
+                    ciphertext,
+                    substituted_filetype: entry.substituted_filetype,
+                    picture_format: entry.picture_format,
+                };
+                let clock = wechat_protocol::transport::SystemClock::new();
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .build()?
+                            .block_on(cdn.download_async(descriptor, &http, &clock))
+                    })
+                    .join()
+                    .expect("mock CDN download thread panicked")
+                })
+            }
+            fn upload(
+                &self,
+                _prepared: &wechat_protocol::media::PreparedUpload,
+                _progress: crate::upstream::media::Progress<'_>,
+            ) -> Result<wechat_protocol::media::UploadedMedia> {
+                bail!("unsupported_simulator_operation")
+            }
+            fn upload_image(
+                &self,
+                _prepared: &wechat_protocol::media::PreparedImageUpload,
+                _progress: crate::upstream::media::Progress<'_>,
+            ) -> Result<wechat_protocol::media::UploadedImage> {
+                bail!("unsupported_simulator_operation")
+            }
+            fn upload_video(
+                &self,
+                _prepared: &wechat_protocol::media::PreparedVideoUpload,
+                _progress: crate::upstream::media::Progress<'_>,
+            ) -> Result<wechat_protocol::media::UploadedVideo> {
+                bail!("unsupported_simulator_operation")
+            }
+        }
+        struct MockCdnUpstream {
+            entries: Arc<BTreeMap<String, MockCdnEntry>>,
+        }
+        impl crate::upstream::Upstream for MockCdnUpstream {
+            fn kind(&self) -> crate::upstream::UpstreamKind {
+                crate::upstream::UpstreamKind::Native
+            }
+            fn media_transport_route(
+                &self,
+                _state: &mut wechat_protocol::AccountState,
+                _route: Option<LargeCdnRoute>,
+            ) -> Result<Box<dyn crate::upstream::media::MediaTransport>> {
+                Ok(Box::new(MockCdnTransport {
+                    entries: self
+                        .entries
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                MockCdnEntry {
+                                    bytes: v.bytes.clone(),
+                                    substituted_filetype: v.substituted_filetype,
+                                    picture_format: v.picture_format,
+                                },
+                            )
+                        })
+                        .collect(),
+                }))
+            }
+        }
+
+        let make_image = |dim: u32, salt: u32, fmt: image::ImageFormat| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let img = image::RgbImage::from_fn(dim, dim, |x, y| {
+                image::Rgb([
+                    ((x * 11 + salt) & 0xff) as u8,
+                    ((y * 17 + salt) & 0xff) as u8,
+                    (((x ^ y) * 23 + salt) & 0xff) as u8,
+                ])
+            });
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut out, fmt)
+                .unwrap();
+            out.into_inner()
+        };
+
+        let transcoded_jpeg = make_image(160, 7, image::ImageFormat::Jpeg);
+        let advertised_heic_len = (transcoded_jpeg.len() / 2) as u64;
+        let advertised_heic_md5 = "11111111111111111111111111111111";
+        let std_jpeg = make_image(96, 3, image::ImageFormat::Jpeg);
+        let thumb_jpeg = make_image(48, 5, image::ImageFormat::Jpeg);
+        let mismatched_png = make_image(128, 9, image::ImageFormat::Png);
+        assert!(transcoded_jpeg.len() as u64 > advertised_heic_len);
+        assert_ne!(
+            format!("{:x}", md5::Md5::digest(&transcoded_jpeg)),
+            advertised_heic_md5
+        );
+
+        let mut entries = BTreeMap::new();
+        for fid in [
+            "cdn-heic-orig-fresh",
+            "cdn-heic-orig-legacy",
+            "cdn-heic-orig-retry",
+        ] {
+            entries.insert(
+                fid.into(),
+                MockCdnEntry {
+                    bytes: transcoded_jpeg.clone(),
+                    substituted_filetype: Some(1),
+                    picture_format: Some(1),
+                },
+            );
+        }
+        entries.insert(
+            "cdn-heic-orig-downgraded".into(),
+            MockCdnEntry {
+                bytes: std_jpeg.clone(),
+                substituted_filetype: Some(2),
+                picture_format: Some(1),
+            },
+        );
+        entries.insert(
+            "cdn-heic-orig-unmarked".into(),
+            MockCdnEntry {
+                bytes: std_jpeg.clone(),
+                substituted_filetype: None,
+                picture_format: Some(1),
+            },
+        );
+        entries.insert(
+            "cdn-heic-orig-png".into(),
+            MockCdnEntry {
+                bytes: mismatched_png.clone(),
+                substituted_filetype: Some(1),
+                picture_format: Some(1),
+            },
+        );
+        entries.insert(
+            "cdn-heic-std".into(),
+            MockCdnEntry {
+                bytes: std_jpeg.clone(),
+                substituted_filetype: Some(2),
+                picture_format: Some(1),
+            },
+        );
+        entries.insert(
+            "cdn-heic-thumb".into(),
+            MockCdnEntry {
+                bytes: thumb_jpeg.clone(),
+                substituted_filetype: Some(3),
+                picture_format: Some(1),
+            },
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(wechat_store::Store::open(&temp.path().join("data")).unwrap());
+        store.create_account("a").unwrap();
+        let core = Core::with_upstream(
+            store.clone(),
+            None,
+            Arc::new(MockCdnUpstream {
+                entries: Arc::new(entries),
+            }),
+        )
+        .unwrap();
+
+        let state = wechat_protocol::AccountState {
+            schema: 1,
+            device: wechat_protocol::DeviceProfile {
+                device_id: vec![b'B'; 16],
+                device_type: "UnifiedPCLinux x86_64".into(),
+                client_version: -227271398,
+            },
+            uin: 9,
+            own_username: "synthetic_self".into(),
+            cookie: vec![1; 15],
+            session_key: vec![1; 16],
+            request_key: vec![2; 24],
+            response_key: vec![3; 24],
+            auto_auth_key: wechat_protocol::protobuf::message(&[
+                wechat_protocol::protobuf::bytes(
+                    1,
+                    &wechat_protocol::protobuf::buffer(b"synthetic-a"),
+                ),
+                wechat_protocol::protobuf::bytes(
+                    2,
+                    &wechat_protocol::protobuf::buffer(b"synthetic-b"),
+                ),
+            ])
+            .unwrap(),
+            key_info: vec![4; 180],
+            database_password: vec![43u8; 32],
+            auth_snapshot: Default::default(),
+            long_host: "long.weixin.qq.com".into(),
+            short_host: "short.weixin.qq.com".into(),
+        };
+        core.test_managed_profile("a", &state).unwrap();
+        core.store
+            .put_runtime("a", "desired", b"connected")
+            .unwrap();
+        core.store
+            .put_runtime(
+                "a",
+                "validated-generation",
+                core.ownership_generation.as_bytes(),
+            )
+            .unwrap();
+
+        let peer = "peer_heic_sender";
+        let make_xml = |big_id: &str| {
+            format!(
+                "<msg><img aeskey=\"01010101010101010101010101010101\" encryver=\"1\" \
+                 cdnbigimgurl=\"{big_id}\" hdlength=\"{advertised_heic_len}\" \
+                 cdnmidimgurl=\"cdn-heic-std\" length=\"{}\" \
+                 cdnthumburl=\"cdn-heic-thumb\" cdnthumbaeskey=\"01010101010101010101010101010101\" \
+                 cdnthumblength=\"{}\" md5=\"{advertised_heic_md5}\"/></msg>",
+                std_jpeg.len() / 2,
+                thumb_jpeg.len(),
+            )
+        };
+        let fresh_xml = make_xml("cdn-heic-orig-fresh");
+        let legacy_xml = make_xml("cdn-heic-orig-legacy");
+        let retry_xml = make_xml("cdn-heic-orig-retry");
+        let downgraded_xml = make_xml("cdn-heic-orig-downgraded");
+        let unmarked_xml = make_xml("cdn-heic-orig-unmarked");
+        let png_xml = make_xml("cdn-heic-orig-png");
+
+        // Fresh CDN discovery keeps expected_bytes and expected_md5, clearing only strict_size.
+        let discovered = discover(&message(3), &fresh_xml).unwrap();
+        let (_, _, DownloadPlan::Cdn { descriptor }, _) = discovered
+            .iter()
+            .find(|(_, v, _, _)| *v == MediaVariant::Original)
+            .unwrap()
+        else {
+            panic!("expected CDN original image plan");
+        };
+        assert!(!descriptor.strict_size);
+        assert_eq!(
+            descriptor.expected_md5.as_deref(),
+            Some(advertised_heic_md5)
+        );
+        assert_eq!(descriptor.expected_bytes, Some(advertised_heic_len));
+
+        let add_cmd = |body: &str, sid: u64, time: u32| wechat_protocol::SyncCommand {
+            id: 5,
+            payload: wechat_protocol::protobuf::message(&[
+                wechat_protocol::protobuf::uint(1, 1),
+                wechat_protocol::protobuf::bytes(
+                    2,
+                    &wechat_protocol::protobuf::bytes(1, peer.as_bytes()),
+                ),
+                wechat_protocol::protobuf::bytes(
+                    3,
+                    &wechat_protocol::protobuf::bytes(1, b"synthetic_self"),
+                ),
+                wechat_protocol::protobuf::uint(4, 3),
+                wechat_protocol::protobuf::bytes(
+                    5,
+                    &wechat_protocol::protobuf::bytes(1, body.as_bytes()),
+                ),
+                wechat_protocol::protobuf::uint(6, 0),
+                wechat_protocol::protobuf::uint(7, 0),
+                wechat_protocol::protobuf::bytes(8, &wechat_protocol::protobuf::buffer(b"")),
+                wechat_protocol::protobuf::uint(9, u64::from(time)),
+                wechat_protocol::protobuf::bytes(10, b"<msgsource/>"),
+                wechat_protocol::protobuf::uint(12, sid),
+                wechat_protocol::protobuf::uint(13, 9),
+            ])
+            .unwrap(),
+        };
+        for (idx, (body, sid, time)) in [
+            (fresh_xml.as_str(), 200u64, 1_700_000_100u32),
+            (legacy_xml.as_str(), 201, 1_700_000_101),
+            (downgraded_xml.as_str(), 202, 1_700_000_102),
+            (unmarked_xml.as_str(), 203, 1_700_000_103),
+            (png_xml.as_str(), 204, 1_700_000_104),
+            (retry_xml.as_str(), 205, 1_700_000_105),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            core.apply_received_sync_command(
+                "a",
+                &add_cmd(body, sid, time),
+                &format!("heic-sync-{idx}"),
+                "live",
+            )
+            .unwrap();
+        }
+
+        let msgs = core.messages("a", peer, Some(10), None).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let msg_id_for = |sid: &str| {
+            msgs.iter()
+                .find(|m| m["serverId"].as_str() == Some(sid))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let run_download = |asset_id: &str, job_id: &str| {
+            let hash = digest(asset_id.as_bytes());
+            core.store
+                .create_media_job(
+                    "a",
+                    job_id,
+                    &format!("download:{asset_id}"),
+                    &hash,
+                    "download",
+                    &json!({"assetId": asset_id, "completedBytes": 0}),
+                    b"",
+                )
+                .unwrap();
+            core.perform_download("a", job_id)
+        };
+
+        // 1. Fresh transcoded HEIC -> JPEG original succeeds, writes back to official profile,
+        //    releases its sidecar copy, and reads back identically.
+        let fresh_mid = msg_id_for("200");
+        let fresh_assets = core.media_assets("a", &fresh_mid).unwrap();
+        let fresh_orig = fresh_assets
+            .iter()
+            .find(|a| a.variant == MediaVariant::Original)
+            .unwrap();
+        assert_eq!(fresh_orig.advertised_byte_length, Some(advertised_heic_len));
+        run_download(&fresh_orig.id, "job_heic_fresh").unwrap();
+        let done = core.media_asset("a", &fresh_orig.id).unwrap();
+        assert_eq!(done.state, "available");
+        assert_eq!(done.actual_variant, Some(MediaVariant::Original));
+        assert_eq!(done.byte_length, Some(transcoded_jpeg.len() as u64));
+        assert_eq!(done.official_writeback, "complete");
+        let stored_row = core
+            .store
+            .media_asset_with_payload("a", &fresh_orig.id)
+            .unwrap();
+        assert!(
+            stored_row.payload.is_none(),
+            "sidecar copy should be released to profile"
+        );
+        assert_eq!(
+            core.store
+                .media_asset_profile_key("a", &fresh_orig.id)
+                .unwrap()
+                .as_deref(),
+            Some("message")
+        );
+        assert_eq!(
+            core.media_content("a", &fresh_orig.id).unwrap().bytes,
+            transcoded_jpeg
+        );
+        let source = source_message_id(&fresh_mid).unwrap();
+        let cached = core
+            .profile_reader_owned("a")
+            .unwrap()
+            .cached_image(&source, wechat_profile::ImageQuality::Original)
+            .unwrap();
+        assert_eq!(
+            cached.quality,
+            wechat_profile::VerifiedImageQuality::Original
+        );
+        assert_eq!(cached.media.bytes, transcoded_jpeg);
+
+        // 2a. Legacy persisted plan with strict_size=true and expected_md5=Some(heic_md5) is
+        //     normalized on execution and succeeds without re-syncing.
+        let legacy_mid = msg_id_for("201");
+        let legacy_assets = core.media_assets("a", &legacy_mid).unwrap();
+        let legacy_orig = legacy_assets
+            .iter()
+            .find(|a| a.variant == MediaVariant::Original)
+            .unwrap();
+        let legacy_row = core.store.media_asset("a", &legacy_orig.id).unwrap();
+        let mut legacy_plan = core.asset_plan("a", &legacy_row).unwrap();
+        let DownloadPlan::Cdn {
+            descriptor: ref mut legacy_desc,
+        } = legacy_plan.plan
+        else {
+            panic!("expected CDN plan");
+        };
+        legacy_desc.strict_size = true;
+        legacy_desc.expected_md5 = Some(advertised_heic_md5.into());
+        let legacy_asset_id = "asset_legacy_strict_heic_original";
+        let mut legacy_meta = legacy_row.metadata.clone();
+        legacy_meta["id"] = json!(legacy_asset_id);
+        let sealed = core
+            .vault
+            .seal(
+                "a",
+                &format!("plan:{legacy_asset_id}"),
+                &serde_json::to_vec(&legacy_plan).unwrap(),
+            )
+            .unwrap();
+        core.store
+            .put_media_asset(
+                "a",
+                &MediaAssetRecord {
+                    id: legacy_asset_id.into(),
+                    message_id: Some(legacy_mid.clone()),
+                    variant: "original".into(),
+                    kind: "image".into(),
+                    metadata: legacy_meta,
+                    plan: sealed,
+                    payload: None,
+                },
+            )
+            .unwrap();
+        run_download(legacy_asset_id, "job_heic_legacy_strict").unwrap();
+        let legacy_strict_done = core.media_asset("a", legacy_asset_id).unwrap();
+        assert_eq!(legacy_strict_done.state, "available");
+        assert_eq!(legacy_strict_done.official_writeback, "complete");
+
+        // 2b. A previously failed (non-retryable media_integrity_failed) image download rotates to
+        //     a fresh job via start_media_transfer and completes through the worker.
+        let retry_mid = msg_id_for("205");
+        let retry_assets = core.media_assets("a", &retry_mid).unwrap();
+        let retry_orig = retry_assets
+            .iter()
+            .find(|a| a.variant == MediaVariant::Original)
+            .unwrap();
+        let prior_job_id = "job_prior_failed_heic_original";
+        let (mut prior_row, created) = core
+            .store
+            .create_media_job(
+                "a",
+                prior_job_id,
+                &format!("download:{}", retry_orig.id),
+                &digest(retry_orig.id.as_bytes()),
+                "download",
+                &json!({"assetId": retry_orig.id, "completedBytes": transcoded_jpeg.len()}),
+                b"",
+            )
+            .unwrap();
+        assert!(created);
+        prior_row.state = "failed".into();
+        prior_row.phase = "downloading".into();
+        prior_row.error_code = Some("media_integrity_failed".into());
+        prior_row.retryable = false;
+        core.store.save_media_job("a", &prior_row).unwrap();
+        let mut failed_asset = retry_orig.clone();
+        failed_asset.state = "failed".into();
+        failed_asset.reason = Some("media_integrity_failed".into());
+        failed_asset.retryable = false;
+        failed_asset.job_id = Some(prior_job_id.into());
+        core.store
+            .save_media_asset(
+                "a",
+                &retry_orig.id,
+                &serde_json::to_value(&failed_asset).unwrap(),
+                None,
+            )
+            .unwrap();
+
+        let renewed = core
+            .start_media_transfer(
+                "a",
+                MediaTransferRequest {
+                    message_id: retry_mid.clone(),
+                    asset_id: Some(retry_orig.id.clone()),
+                    quality: MediaVariant::Original,
+                },
+            )
+            .unwrap();
+        assert_ne!(renewed.id, prior_job_id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let state = core.store.media_job("a", &renewed.id).unwrap().state;
+            if state != "queued" && state != "running" {
+                assert_eq!(state, "available");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for renewed image download job"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let retry_done = core.media_asset("a", &retry_orig.id).unwrap();
+        assert_eq!(retry_done.state, "available");
+        assert_eq!(retry_done.official_writeback, "complete");
+        assert_eq!(
+            core.media_content("a", &retry_orig.id).unwrap().bytes,
+            transcoded_jpeg
+        );
+
+        // 3. Downgraded (substituteftype=2), unmarked (substituteftype=None), and non-JPEG
+        //    mismatched originals are still rejected.
+        for (sid, job_id) in [
+            ("202", "job_heic_downgraded"),
+            ("203", "job_heic_unmarked"),
+            ("204", "job_heic_png_mismatch"),
+        ] {
+            let mid = msg_id_for(sid);
+            let assets = core.media_assets("a", &mid).unwrap();
+            let orig = assets
+                .iter()
+                .find(|a| a.variant == MediaVariant::Original)
+                .unwrap();
+            let err = run_download(&orig.id, job_id).unwrap_err();
+            assert_eq!(classify_error(&err), "media_integrity_failed", "sid={sid}");
         }
     }
 }

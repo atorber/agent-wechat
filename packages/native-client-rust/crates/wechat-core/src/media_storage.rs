@@ -8,7 +8,10 @@
 //!
 //! `maintain_media_storage` moves payloads that earlier versions stored inside
 //! `control.sqlite`, deletes uploads no send job needs any more, and removes
-//! files nothing refers to. It never downloads, uploads or resends anything.
+//! files nothing refers to. It rewrites sealed plans that repeat bytes the
+//! account keeps elsewhere (see `media_plan_compaction.rs`) and runs sidecar
+//! retention (see `wechat_store`'s retention module), which reduces finished
+//! records to their receipts. It never downloads, uploads or resends anything.
 use super::*;
 use std::collections::BTreeSet;
 
@@ -17,6 +20,8 @@ use std::collections::BTreeSet;
 const UPLOAD_GRACE_SECONDS: i64 = 24 * 60 * 60;
 /// Profile key for media located through its message, not a content hash.
 const BY_MESSAGE: &str = "message";
+/// Upper bound on retention steps in one pass; the next pass continues.
+const RETENTION_STEPS: usize = 10_000;
 
 impl Core {
     /// Read one attachment from the official profile and check it against the
@@ -129,10 +134,16 @@ impl Core {
                     let encoded = reader
                         .cached_voice(&shards[0].database, chat, &source.local_id, Some(server))?
                         .bytes;
+                    let voice_format = message
+                        .content
+                        .text
+                        .as_deref()
+                        .and_then(|t| voice::parse_voice_xml(t, message.peer.as_deref()))
+                        .and_then(|v| v.voice_format);
                     match asset.variant {
                         MediaVariant::Encoded => encoded,
                         MediaVariant::Normal => {
-                            wechat_protocol::silk::wav(&wechat_protocol::silk::decode(&encoded)?)?
+                            voice::decode_voice_to_wav(&encoded, voice_format, || Ok(()))?
                         }
                         _ => bail!("unsupported_media_variant"),
                     }
@@ -250,11 +261,56 @@ impl Core {
                 break;
             }
         }
+        // Uploads are released first: retention compacts a send only once its
+        // upload is gone.
         let (previews, uploads, compacted) = self.finish_media_storage(account)?;
+        let plans = self.run_plan_compaction(account)?;
+        let retention = self.run_retention(account)?;
+        let compacted = self.store.compact_control(account).unwrap_or(false) || compacted;
         removed_previews += previews;
         Ok(
-            json!({"sweptFiles":swept,"movedPayloads":moved,"releasedToProfile":released,"removedPreviews":removed_previews,"removedUploads":uploads,"compacted":compacted}),
+            json!({"sweptFiles":swept,"movedPayloads":moved,"releasedToProfile":released,"removedPreviews":removed_previews,"removedUploads":uploads,"compacted":compacted,"compactedPlans":plans,"retention":retention}),
         )
+    }
+    /// Run sidecar retention for one account until no step has work left.
+    fn run_retention(&self, account: &str) -> Result<wechat_store::RetentionStep> {
+        let now = chrono::Utc::now().timestamp();
+        let mut total = wechat_store::RetentionStep::default();
+        let mut after = 0;
+        for _ in 0..RETENTION_STEPS {
+            let step = self.store.retention_step(account, now, after)?;
+            total.add(&step);
+            after = step.runtime_after;
+            if !step.more {
+                break;
+            }
+        }
+        Ok(total)
+    }
+    /// Run retention one small step at a time under the account's mutation
+    /// guard, so other work for the account interleaves, then give freed
+    /// pages back to the file system.
+    async fn guarded_retention(self: &Arc<Self>, account: &str) {
+        let now = chrono::Utc::now().timestamp();
+        let mut after = 0;
+        for _ in 0..RETENTION_STEPS {
+            let Some(step) = self
+                .guarded_storage_step(account, move |core, id| {
+                    core.store.retention_step(id, now, after)
+                })
+                .await
+            else {
+                break;
+            };
+            after = step.runtime_after;
+            if !step.more || self.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let _ = self
+            .guarded_storage_step(account, |core, id| core.store.compact_control(id))
+            .await;
     }
     /// Handle up to `limit` payloads that an earlier version stored inside the
     /// database. Returns how many moved to a file, how many were dropped
@@ -338,8 +394,10 @@ impl Core {
                 .and_then(|plain| serde_json::from_slice::<SendPlan>(&plain).ok());
             let Some(plan) = plan else {
                 // Without its plan a job's uploads are unknown. Keep everything
-                // when that job may still need them.
+                // when that job may still need them; a finished one still
+                // releases the upload its record names.
                 if done {
+                    finished.extend(row.data["sourceId"].as_str().map(str::to_owned));
                     continue;
                 }
                 return Ok(None);
@@ -417,9 +475,12 @@ impl Core {
                 let _ = core
                     .guarded_storage_step(&id, |core, id| core.finish_media_storage(id))
                     .await;
+                core.retry_blocked_projection(&id).await;
+                core.guarded_plan_compaction(&id).await;
+                core.guarded_retention(&id).await;
             }
-            // Release finished uploads and expired preparations every hour, so
-            // large uploads do not wait for the next restart.
+            // Release finished uploads and expired preparations and run
+            // retention every hour, so nothing waits for the next restart.
             let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
             hourly.tick().await;
             loop {
@@ -441,14 +502,57 @@ impl Core {
                             core.release_finished_uploads(id)
                         })
                         .await;
+                    core.guarded_plan_compaction(&account.id).await;
+                    core.guarded_retention(&account.id).await;
                 }
             }
         });
         Ok(())
     }
+    /// Replay blocked sync batches once per start, through the same recovery
+    /// as `POST /v1/accounts/{account}/recover-projection`. A newer build may
+    /// apply, or skip as handled, commands an earlier one left blocking (see
+    /// `SKIPPED_BLOCKERS`); without this those batches, and the profile's
+    /// saved sync position, would wait for a manual recovery. The batches are
+    /// queued again first: recovery itself only requeues them when nothing
+    /// else is pending. Each recovery pass reads one page of pending batches,
+    /// so passes repeat until no batch finishes. Recovery takes the sync
+    /// replay and account locks and yields between chunks; receipts keep
+    /// applied commands from running twice. A signed-out account fails here
+    /// and is tried again on the next start.
+    pub(crate) async fn retry_blocked_projection(self: &Arc<Self>, account: &str) {
+        if self.store.is_read_snapshot()
+            || !self
+                .store
+                .blocked_sync_count(account)
+                .is_ok_and(|blocked| blocked > 0)
+        {
+            return;
+        }
+        if self
+            .guarded_storage_step(account, |core, id| core.store.retry_blocked(id))
+            .await
+            .is_none()
+        {
+            return;
+        }
+        let mut unfinished = usize::MAX;
+        while !self.stopping.load(Ordering::Acquire) {
+            let Ok(remaining) = self.store.pending_sync_count(account) else {
+                break;
+            };
+            if remaining == 0 || remaining >= unfinished {
+                break;
+            }
+            unfinished = remaining;
+            if self.recover_projection_online(account).await.is_err() {
+                break;
+            }
+        }
+    }
     /// One blocking storage step under the account's mutation guard. `None`
     /// when the step failed; the next start tries again.
-    async fn guarded_storage_step<T: Send + 'static>(
+    pub(super) async fn guarded_storage_step<T: Send + 'static>(
         self: &Arc<Self>,
         account: &str,
         step: impl FnOnce(&Core, &str) -> Result<T> + Send + 'static,

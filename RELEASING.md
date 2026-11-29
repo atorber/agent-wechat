@@ -184,17 +184,23 @@ merging it to publish the stable release. Stable builds use npm's
 ## Upgrade compatibility
 
 Every release must accept the consumer state an earlier release left on disk.
-The baseline is 1.0.0-beta.13: a release may not stop loading or dispatching a
-consumer file written by it. Two tests hold this contract:
+The baseline is 1.0.0-beta.13: a release may not stop loading a consumer file
+written by it, and the group context that file buffered must still reach the
+next mention. Two tests hold this contract:
 
 - `packages/native-client-rust/crates/wechat-core/src/native_compat_tests.rs`
   pins the daemon's message JSON in
-  `crates/wechat-core/tests/fixtures/native-compat/messages.json`. Consumers save
-  this JSON when a message arrives and compare it with a fresh read before
-  dispatching, so any change to it (including an added field) is an upgrade risk.
+  `crates/wechat-core/tests/fixtures/native-compat/messages.json`. Consumer
+  files before schema version 2 saved this JSON when a message arrived; current
+  consumers store only message identities and read messages fresh, but the
+  pinned JSON is what the compatibility test dispatches against.
 - `packages/openclaw-extension/src/native-consumer-compat.test.ts` loads the
-  frozen `test/fixtures/native-compat/consumer-state-1.0.0-beta.13.json` and
-  dispatches its buffered group messages against the pinned daemon JSON.
+  frozen `test/fixtures/native-compat/consumer-state-1.0.0-beta.13.json`, checks
+  its migration, and dispatches a mention whose group context is read from the
+  pinned daemon JSON. It also converts the frozen
+  `consumer-state-2.7.0.json`, written by the last schema version 1 writer
+  (2.4.2 through 2.7.0), and checks the cursor, queued work, interrupted turn,
+  pending reads, group context and backup.
 
 To change the message JSON on purpose, regenerate the pinned file with
 `UPDATE_NATIVE_COMPAT_FIXTURES=1 cargo +1.93.1 test -p wechat-core native_compat`
@@ -330,9 +336,9 @@ profile directory because atomic directory exchange is not implemented there.
 
 `@agent-wechat/desktop` is a separate private workspace package on the native prerelease train. Its version, Rust manifest and Tauri configuration are synchronized by `version-packages`. The npm CLI remains a native executable launcher; it does not contain the desktop UI.
 
-A merged version-package PR starts `native-release.yml`, which also calls `desktop.yml`. Desktop reuses the verified CLI artifacts from that same run. Desktop PR checks cover Linux x64, Windows x64 and macOS ARM64 and omit installers. Linux/Windows ARM64 validation runs during releases or manual validation, which builds unsigned installers for all five platforms.
+A merged version-package PR starts `native-release.yml`, which also calls `desktop.yml`. Desktop reuses the verified CLI artifacts from that same run. Each platform's desktop build starts alongside the CLI builds: it compiles and tests the app with a placeholder in place of the CLI, then waits for its own platform's CLI job (`scripts/ci/wait-artifact.mjs`) before the steps that run or package the CLI. If that job fails, is cancelled or is skipped, the wait ends at once. Each platform's signing starts as soon as its own desktop build finishes, so it can run before another platform's CLI checks finish; publication still waits for every job. PR validation starts the desktop builds only after its CLI jobs, since a waiting job holds a runner and several PR runs could fill the macOS slots. Desktop PR checks cover Linux x64, Windows x64 and macOS ARM64 and omit installers. Linux/Windows ARM64 validation runs during releases or manual validation, which builds unsigned installers for all five platforms.
 
-Native distribution validation runs only on PRs; ordinary main-branch pushes do not repeat those builds. Linux Rust PR checks also use x64, while release checks retain both Linux architectures. Complete CLI manifest verification runs during release preparation.
+Native distribution validation runs on PRs, and on main only when the Rust dependencies, compiler, Dockerfile or its workflows change, plus weekly, to fill the caches that PRs and releases read. The release's macOS and Windows x64 CLI builds and its Linux x64 Docker build read those caches without saving over them. The Windows ARM64 CLI and Linux ARM64 Docker builds, which no main-branch run makes, keep caches of their own that only releases save. Linux Rust PR checks also use x64, while release checks retain both Linux architectures. Complete CLI manifest verification runs during release preparation.
 
 Production signing runs only on trusted release refs; pull requests cannot use production signing. Existing `native-release` approval and source/version checks remain in effect. Publication waits for the complete CLI matrix and successful desktop signing and notarization. It does not wait for the Linux Rust `checks` job, which reports separately.
 

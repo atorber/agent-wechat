@@ -10,7 +10,13 @@
 // scene is also captured in every translation as `<scene>@<viewport>@<language>`
 // (see capture.spec.mjs); `ready` and `actions` stay in English.
 import { ACCOUNT, SPARE } from "./accounts.mjs";
-import { desktopBridge, LEFTOVER_HUB_SETTINGS } from "./desktop.mjs";
+import {
+  CRASHED_HUB_SETTINGS,
+  LEFTOVER_HUB_SETTINGS,
+  OFFICIAL_CONFLICT_HUB_SETTINGS,
+  STOPPED_HUB_SETTINGS,
+  desktopBridge,
+} from "./desktop.mjs";
 import { readFile } from "node:fs/promises";
 
 /** Desktop, phone and compact phone sizes for visual review. */
@@ -28,7 +34,7 @@ export const viewports = {
 export const FIXED_TIME = "2023-11-14T22:30:00Z";
 
 /** Signs in the account and creates the conversations most scenes show. Returns the identifiers scenes need. */
-async function standardWorld(sim) {
+export async function standardWorld(sim) {
   await sim.addAccount(ACCOUNT);
   await sim.signIn(ACCOUNT);
   await sim.warmAvatars(["sim_mei", "sim_daniel"], ["MC", "DP"]);
@@ -89,6 +95,16 @@ const qr = (page) => [page.locator("img.login-qr")];
 /** The hub address includes the port the scenes server happened to get. */
 const hubAddress = (page) => [page.locator("#hub-address")];
 
+// Synthetic request conversations for visual review; never contact the live service.
+const requestSceneRows = [
+  { id: "fr_scene_casey", peerId: "sim_casey", displayName: "Casey Morgan", direction: "incoming", message: "Hello, we met at the book club.", updatedAt: 1700000800, version: "scene-incoming-v1", isContact: false, actionable: true, attention: true, state: "request_received", history: [{ serverId: "123", message: "Hello, we met at the book club.", createdAt: 1700000800, direction: "incoming" }] },
+  { id: "fr_scene_jordan", peerId: "sim_jordan", displayName: "Jordan Lee", direction: "outgoing", message: "Let's keep in touch.", updatedAt: 1700000700, version: "scene-outgoing-v1", isContact: false, actionable: false, attention: false, state: "request_sent", history: [{ serverId: "0", message: "Let's keep in touch.", createdAt: 1700000700, direction: "outgoing" }] },
+];
+async function prepareContactScenes({ page }) {
+  await page.route("**/v1/accounts/*/contact-requests*", route => route.request().method() === "GET" ? route.fulfill({ json: { items: requestSceneRows, nextCursor: null, pendingIncomingCount: 1, sourceGeneration: "scene", coverage: {}, asOfEventCursor: "0" } }) : route.continue());
+  await page.route("**/v1/accounts/*/search/contacts", route => route.fulfill({ json: { displayName: "avery.example", recipientRef: "scene-only-reference", expiresAt: 1700001400, source: "wechat", request: null, contactId: null } }));
+}
+
 export const scenes = [
   {
     name: "login-qr",
@@ -105,6 +121,71 @@ export const scenes = [
       await expect(page.getByRole("img", { name: /sign-in QR code/ })).toBeVisible();
     },
     mask: qr,
+  },
+  {
+    name: "login-saved-failed",
+    route: "login",
+    description: "Sign-in screen after the saved sign-in failed, offering Try again and a QR code for the same account.",
+    viewports: ["desktop", "narrow"],
+    setup: async (sim) => {
+      // An account that signed in before, signed out on the hub only, whose
+      // saved sign-in the simulator now refuses with a synthetic code.
+      await sim.addAccount(SPARE);
+      await sim.signIn(SPARE);
+      await sim.signOutLocally(SPARE);
+      await sim.refuseSavedLogin(SPARE, -999);
+      return {};
+    },
+    target: () => ({ account: SPARE.id }),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Sign-in could not finish" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Sign in with a QR code instead" })).toBeVisible();
+      await expect(page.getByText("Details: login_failed · saved_device_login · -999")).toBeVisible();
+    },
+  },
+  {
+    name: "login-signed-out-waits",
+    route: "chats",
+    description: "An account signed out while its chats were open: the sign-in screen waits for a choice instead of signing in on its own.",
+    viewports: ["desktop", "narrow"],
+    setup: async (sim) => {
+      await sim.addAccount(SPARE);
+      await sim.signIn(SPARE);
+      await sim.signOutLocally(SPARE);
+      return {};
+    },
+    target: () => ({ account: SPARE.id }),
+    prepare: async ({ page }) => {
+      // Waiting means sending nothing. A sign-in request would fail here, and the
+      // screen would leave the waiting state, so `ready` would not pass.
+      await page.route(`**/v1/accounts/${SPARE.id}/auth/login`, (route) => route.abort());
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByText("This app won't sign in again on its own.", { exact: false })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Sign in with a QR code instead" })).toBeVisible();
+    },
+  },
+  {
+    name: "login-account-busy",
+    route: "login",
+    description: "Sign-in screen while the hub reports the account busy, waiting to try again instead of showing an error.",
+    viewports: ["desktop", "narrow"],
+    setup: async (sim) => {
+      await sim.addAccount(SPARE);
+      return {};
+    },
+    target: () => ({ account: SPARE.id }),
+    prepare: async ({ page }) => {
+      // The hub refuses a sign-in while other work holds the account, such as the
+      // first sync after a sign-in; that window can't be held open on demand.
+      await page.route(`**/v1/accounts/${SPARE.id}/auth/login`, (route) =>
+        route.fulfill({ status: 409, json: { error: { code: "operation_in_progress", retryable: false } } }));
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByText("This account is still finishing other work. Trying again in a moment…")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+    },
   },
   {
     name: "account-list",
@@ -228,17 +309,15 @@ export const scenes = [
       await service.click();
       await expect(metro).toBeVisible();
       await expect(library).toBeVisible();
-      const search = page.getByRole("textbox", { name: "Search conversations" });
-      await search.fill("Metro");
-      await expect(library).toHaveCount(0);
-      await expect(metro).toBeVisible();
+      await page.locator(".search-trigger").click();
+      const search = page.getByRole("dialog", { name: "Search everything" });
+      await expect(search).toBeVisible();
+      await expect(search.getByRole("button", { name: "All", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("Escape");
       await expect(official).toHaveAttribute("aria-pressed", "true");
       await expect(all).toHaveAttribute("aria-pressed", "false");
-      await expect(all).toBeInViewport();
-      await expect(bar.getByRole("button", { name: "Groups 0 unread", exact: true }).locator(".filter-unread")).toHaveCount(0);
-      await search.clear();
-      await search.blur();
       await expect(library).toBeVisible();
+      await expect(metro).toBeVisible();
     },
   },
   {
@@ -496,6 +575,749 @@ export const scenes = [
     mask: (page) => [page.locator(".peer-id")],
   },
   {
+    name: "omni-progressive-search", route: "contacts",
+    description: "Contacts opens prefiltered; fast contact results remain usable while message search is pending or fails.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: prepareContactScenes,
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      let messageStarted = false;
+      await page.route("**/v1/accounts/*/messages?*", async route => {
+        messageStarted = true;
+        await gate;
+        await route.fulfill({ status: 503, json: { error: { code: "unavailable" } } });
+      });
+      await page.locator(".search-trigger").click();
+      const search = page.getByRole("dialog", { name: "Search everything" });
+      await expect(search.getByRole("button", { name: "Friends", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await search.getByRole("button", { name: "All", exact: true }).click();
+      await search.getByRole("combobox").fill("Mei");
+      try {
+        await expect.poll(() => messageStarted).toBe(true);
+        await expect(search.locator("[cmdk-item]").filter({ hasText: "Mei Chen" })).toBeVisible();
+      } finally { release(); }
+      await expect(search.getByRole("alert")).toBeVisible();
+      await expect(search.locator("[cmdk-item]").filter({ hasText: "Mei Chen" })).toBeVisible();
+    },
+  },
+  ...["friend-requests", "friend-request-review", "omni-search", "omni-message-search", "add-contact"].map(name => ({
+    name,
+    route: name.startsWith("friend-request") ? "friend-requests" : "contacts",
+    description: ({ "friend-requests": "Incoming and sent request history with an actionable Contacts badge.", "friend-request-review": "The shared contact card with request history, privacy choices, acceptance and local-history deletion.", "omni-search": "One search surface for saved contacts, groups, messages and request history.", "omni-message-search": "Message search limits long snippets to two lines while keeping the conversation name, original timestamp and View action visible.", "add-contact": "The shared contact card with a greeting and privacy choices before sending a friend request." })[name],
+    viewports: name === "omni-message-search" ? ["desktop", "compact"] : ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      if (name === "omni-message-search") await page.route("**/v1/accounts/*/messages?*", async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.items = body.items.map(message => message.body === "I booked the place near the station" ? {
+          ...message, body: message.body + ". " + "We can meet there before we walk to the cafe and discuss the weekend plans together. ".repeat(8),
+        } : message);
+        await route.fulfill({ response, json: body });
+      });
+    },
+    target: () => ({ account: ACCOUNT.id }),
+    ready: async ({ page, expect }) => {
+      if (name.startsWith("friend-request")) await expect(page.getByText("Casey Morgan", { exact: true })).toBeVisible();
+      else await expect(row(page, "Mei Chen")).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      if (name === "friend-request-review") {
+        await page.getByRole("button", { name: "Review request", exact: true }).click();
+        await expect(page.getByRole("dialog", { name: "Contact details" })).toBeVisible();
+      } else if (name === "omni-search" || name === "omni-message-search" || name === "add-contact") {
+        await page.locator(".search-trigger").focus();
+        const search = page.getByRole("dialog", { name: "Search everything" });
+        await expect(search).toBeVisible();
+        if (name === "omni-message-search") {
+          await search.getByRole("button", { name: "Messages", exact: true }).click();
+          await search.getByRole("combobox").fill("station");
+          const match = search.locator("[cmdk-item]").filter({ hasText: "I booked the place near the station" });
+          await expect(match).toContainText("Mei Chen");
+          await expect(match.locator("time")).toBeVisible();
+          await expect(match.locator("time")).toHaveAttribute("datetime", /2023-11-14T/);
+        }
+        if (name === "add-contact") {
+          await search.getByRole("button", { name: "Other people", exact: true }).click();
+          await search.getByRole("combobox").fill("avery.example");
+          await search.locator("[cmdk-item]").filter({ hasText: "Add contact" }).click();
+          const add = page.getByRole("dialog", { name: "Contact details" });
+          await expect(add).toBeVisible();
+          await add.getByRole("textbox", { name: "Friend request message" }).fill("Hello, we met at the book club.");
+        }
+      }
+    },
+  })),
+  ...[true, false].map(known => ({
+    name: known ? "existing-contact-search" : "contact-search-without-reference",
+    route: "contacts",
+    description: known ? "A server match without a verification ticket opens the saved contact with Message." : "A server match without request material offers View and cannot send a friend request.",
+    viewports: ["desktop", "compact"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      await page.route("**/v1/accounts/*/search/contacts", route => route.fulfill({ json: { displayName: "mei.example", recipientRef: null, expiresAt: 1700001400, source: "wechat", request: null, contactId: known ? "sim_mei" : null } }));
+    },
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      await page.locator(".search-trigger").focus();
+      await page.getByRole("dialog", { name: "Search everything" }).getByRole("button", { name: "Other people", exact: true }).click();
+      await page.getByRole("combobox").fill("mei.example");
+      const match = page.locator("[cmdk-item]").filter({ hasText: "mei.example" });
+      await expect(match).toContainText(known ? "Message" : "View");
+      await expect(page.locator("[cmdk-item]").filter({ hasText: "Add contact" })).toHaveCount(0);
+      if (!known) {
+        await match.click();
+        const dialog = page.getByRole("dialog", { name: "Contact details" });
+        await expect(dialog).toContainText("This result has no friend-request reference.");
+        await expect(dialog.getByRole("button", { name: "Send request", exact: true })).toHaveCount(0);
+      }
+    },
+  })),
+  {
+    name: "contact-request-retry",
+    route: "contacts",
+    description: "A lost submission response keeps the original key and greeting until an inspected retry completes.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      const attempts = [];
+      let sent = false;
+      const sentRow = { id: "fr_scene_sent", peerId: "opaque_alias@stranger", displayName: "opaque_alias@stranger", direction: "outgoing", message: "Hello, we met at the book club.", updatedAt: 1700000800, version: "scene-sent-v1", isContact: false, actionable: false, attention: false, state: "request_sent", history: [{ serverId: "0", message: "Hello, we met at the book club.", createdAt: 1700000800, direction: "outgoing" }] };
+      await page.route("**/v1/accounts/*/search/contacts", route => route.fulfill({ json: { displayName: "avery.example", recipientRef: "scene-only-reference", expiresAt: 1700001400, source: "wechat", request: sent ? sentRow : null, contactId: null } }));
+      await page.route("**/v1/accounts/*/contact-mutations/by-idempotency-key?*", route => route.fulfill({ status: 404, json: { error: { code: "not_found" } } }));
+      await page.route("**/v1/accounts/*/contact-requests", async route => {
+        if (route.request().method() !== "POST") return route.fulfill({ json: { items: [...requestSceneRows, ...(sent ? [sentRow] : [])], nextCursor: null, pendingIncomingCount: 1, sourceGeneration: "scene", coverage: {}, asOfEventCursor: "0" } });
+        if (route.request().postDataJSON().privacy?.hideMyPosts !== true) throw Error("Send omitted the chosen privacy");
+        attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postData() });
+        if (attempts.length === 1) return route.abort("failed");
+        if (attempts.length !== 2 || JSON.stringify(attempts[0]) !== JSON.stringify(attempts[1])) throw Error("Request retry changed its original intent");
+        sent = true;
+        return route.fulfill({ status: 202, json: { id: "scene-send", accountId: ACCOUNT.id, kind: "contact_mutation", state: "succeeded", result: { action: "send_request", remoteOutcome: "accepted", profileProjection: "complete" }, createdAt: FIXED_TIME, updatedAt: FIXED_TIME } });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      await page.locator(".search-trigger").focus();
+      await page.getByRole("dialog", { name: "Search everything" }).getByRole("button", { name: "Other people", exact: true }).click();
+      await page.getByRole("combobox").fill("avery.example");
+      await page.locator("[cmdk-item]").filter({ hasText: "Add contact" }).click();
+      const dialog = page.getByRole("dialog", { name: "Contact details" });
+      await dialog.getByRole("textbox", { name: "Friend request message" }).fill("Hello, we met at the book club.");
+      await dialog.getByRole("switch", { name: "Hide My Posts", exact: true }).check();
+      await dialog.getByRole("button", { name: "Send request", exact: true }).click();
+      await expect(dialog.getByRole("alert")).toBeVisible();
+      await expect(dialog.getByRole("button", { name: "Send request", exact: true })).toHaveCount(0);
+      await dialog.getByRole("button", { name: "Check status", exact: true }).click();
+      await dialog.getByRole("button", { name: "Retry original request", exact: true }).click();
+      await expect(dialog.getByText("Request sent", { exact: true })).toBeVisible();
+      await dialog.getByRole("button", { name: "Close", exact: true }).last().click();
+      await expect(page.getByRole("combobox")).toHaveValue("avery.example");
+      const sentResult = page.locator("[cmdk-item]").filter({ hasText: "Request sent" });
+      await expect(sentResult).toContainText("View");
+      await expect(page.locator("[cmdk-item]").filter({ hasText: "Add contact" })).toHaveCount(0);
+      await sentResult.click();
+      await expect(page.getByRole("dialog", { name: "Contact details" })).toBeVisible();
+    },
+  },
+  ...["omni-section-pagination", "omni-pagination-query-change"].map(name => ({
+    name, route: "contacts",
+    description: "Each search section loads its own cursor, keeps earlier results on retry, deduplicates pages and shows message timestamps; query changes discard late pages.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: prepareContactScenes,
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      const reads = [];
+      let releaseMessages, releaseStale;
+      const messageGate = new Promise(resolve => { releaseMessages = resolve; });
+      const staleGate = new Promise(resolve => { releaseStale = resolve; });
+      let groupRetries = 0, messagePages = 0, stalePages = 0;
+      const person = (id, relation, displayName) => ({ id, username: id, displayName, relation });
+      const message = (id, body, createdAt) => ({ id, accountId: ACCOUNT.id, threadId: "sim_mei", body, createdAt, serverId: "123" });
+      await page.route(/\/v1\/accounts\/[^/]+\/(contacts|groups|messages)\?.*/, async route => {
+        const url = new URL(route.request().url()), query = url.searchParams.get("query"), cursor = url.searchParams.get("cursor");
+        if (query !== "needle" && query !== "fresh") return route.continue();
+        const resource = url.pathname.split("/").at(-1), relation = url.searchParams.get("relation");
+        reads.push({ resource, relation, cursor, query });
+        let items = [], nextCursor = null;
+        if (query === "fresh") {
+          if (resource === "messages") items = [message("fresh", "Fresh query result", null)];
+        } else if (resource === "contacts" && relation === "friend") {
+          items = [person("friend-one", "friend", "Needle Friend One")];
+          if (cursor) { expect(cursor).toBe("friends-next"); items.push(person("friend-two", "friend", "Needle Friend Two")); }
+          else nextCursor = "friends-next";
+        } else if (resource === "contacts" && relation === "non_contact") {
+          items = [person("other-one", "non_contact", "Needle Person One")];
+        } else if (resource === "contacts" && relation === "unknown") {
+          if (cursor) { expect(cursor).toBe("unknown-next"); items = [person("other-three", "unknown", "Needle Person Three")]; }
+          else { items = [person("other-two", "unknown", "Needle Person Two")]; nextCursor = "unknown-next"; }
+        } else if (resource === "groups") {
+          items = [{ id: "needle-one@chatroom", displayName: "Needle Group One" }];
+          if (cursor) {
+            expect(cursor).toBe("groups-next");
+            if (++groupRetries === 1) return route.fulfill({ status: 503, json: { error: { code: "unavailable" } } });
+            items = [{ id: "needle-two@chatroom", displayName: "Needle Group Two" }];
+          } else nextCursor = "groups-next";
+        } else if (resource === "messages") {
+          if (cursor === "messages-next") {
+            messagePages++;
+            await messageGate;
+            items = [message("message-one", "First message match", "2023-11-14T20:03:00Z"), message("message-two", "Second message match", "1700000000"), message("message-no-time", "Message with no timestamp", null)];
+            nextCursor = "messages-third";
+          } else if (cursor === "messages-third") {
+            stalePages++;
+            await staleGate;
+            items = [message("stale", "Stale page must disappear", null)];
+          } else {
+            expect(cursor).toBeNull();
+            items = [message("message-one", "First message match", "2023-11-14T20:03:00Z")]; nextCursor = "messages-next";
+          }
+        }
+        await route.fulfill({ json: { items, nextCursor } });
+      });
+      try {
+        await page.locator(".search-trigger").click();
+        const search = page.getByRole("dialog", { name: "Search everything" });
+        await expect(search.getByRole("button", { name: "Friends", exact: true })).toHaveAttribute("aria-pressed", "true");
+        await search.getByRole("button", { name: "All", exact: true }).click();
+        await search.getByRole("combobox").fill("needle");
+        const section = label => search.getByRole("group", { name: label, exact: true });
+        const friends = section("Friends"), groups = section("Groups"), messages = section("Messages"), others = section("Other people");
+        await expect(friends.locator("[cmdk-item]")).toHaveCount(1);
+        await expect(groups.locator("[cmdk-item]")).toHaveCount(1);
+        await expect(others.locator("[cmdk-item]")).toHaveCount(2);
+        await expect(messages.locator("time")).toHaveAttribute("datetime", "2023-11-14T20:03:00.000Z");
+        await expect(messages.locator("time")).toHaveText(/Nov 14, 2023.*8:03 PM/);
+        const otherReads = reads.filter(read => read.resource !== "contacts").length;
+        await friends.getByRole("button", { name: "Load more Friends", exact: true }).click();
+        await expect(friends.locator("[cmdk-item]")).toHaveCount(2);
+        await expect(friends.getByRole("button", { name: "Load more Friends", exact: true })).toHaveCount(0);
+        expect(reads.filter(read => read.resource !== "contacts").length).toBe(otherReads);
+        await others.getByRole("button", { name: "Load more Other people", exact: true }).click();
+        await expect(others.locator("[cmdk-item]")).toHaveCount(3);
+        await groups.getByRole("button", { name: "Load more Groups", exact: true }).click();
+        await expect(groups.getByRole("alert")).toBeVisible();
+        await expect(groups.locator("[cmdk-item]")).toHaveCount(1);
+        await expect(friends.locator("[cmdk-item]")).toHaveCount(2);
+        await groups.getByRole("button", { name: "Load more Groups", exact: true }).click();
+        await expect(groups.locator("[cmdk-item]")).toHaveCount(2);
+        await expect(groups.getByRole("alert")).toHaveCount(0);
+        await messages.getByRole("button", { name: "Load more Messages", exact: true }).click();
+        await expect.poll(() => messagePages).toBe(1);
+        await expect(messages.getByRole("button", { name: "Load more Messages", exact: true })).toBeDisabled();
+        await expect(friends.locator("[cmdk-item]")).toHaveCount(2);
+        releaseMessages();
+        await expect(messages.locator("[cmdk-item]")).toHaveCount(3);
+        await expect(messages.locator("[cmdk-item]").filter({ hasText: "Second message match" }).locator("time")).toHaveAttribute("datetime", "2023-11-14T22:13:20.000Z");
+        await expect(messages.locator("[cmdk-item]").filter({ hasText: "Message with no timestamp" }).locator("time")).toHaveCount(0);
+        expect(messagePages).toBe(1);
+        if (name === "omni-pagination-query-change") {
+          await messages.getByRole("button", { name: "Load more Messages", exact: true }).click();
+          await expect.poll(() => stalePages).toBe(1);
+          await search.getByRole("combobox").fill("fresh");
+          await expect(messages).toContainText("Fresh query result");
+          releaseStale();
+          await expect(search.locator("[cmdk-item]").filter({ hasText: "Stale page must disappear" })).toHaveCount(0);
+          await expect(search.locator("[cmdk-item]").filter({ hasText: "First message match" })).toHaveCount(0);
+          expect(reads.filter(read => read.query === "fresh").every(read => read.cursor === null)).toBe(true);
+        }
+      } finally { releaseMessages(); releaseStale(); }
+    },
+  })),
+  ...["contact-search-saved-only", "contact-search-other-people"].map(name => ({
+    name, route: "contacts",
+    description: "Empty search shows saved contacts; typing adds a separate Other people section with clear source/membership labels and a separate WeChat discovery result.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      await page.route(/\/v1\/accounts\/[^/]+\/contacts(?:\?.*)?$/, async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        const url = new URL(route.request().url());
+        const unknown = { id: "sim_mei", username: "sim_mei", displayName: "Mei Chen", relation: "unknown" };
+        const nonContact = { id: "sim_outsider", username: "sim_outsider", displayName: "Mei Rivera", relation: "non_contact" };
+        const relation = url.searchParams.get("relation");
+        const query = url.searchParams.get("query") || "";
+        if (relation === "unknown") body.items = query === "Mei" ? [unknown] : [];
+        else if (relation === "non_contact") body.items = query === "Mei" ? [nonContact] : [];
+        else {
+          body.items = body.items.map(row => row.id === "sim_mei" ? unknown : row);
+          body.items.push(nonContact);
+        }
+        await route.fulfill({ response, json: body });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(row(page, "Daniel Park")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      const reads = [];
+      page.on("request", request => {
+        const url = new URL(request.url());
+        if (/\/contacts$/.test(url.pathname)) reads.push(url);
+      });
+      await page.locator(".search-trigger").click();
+      const search = page.getByRole("dialog", { name: "Search everything" });
+      for (const scope of ["Friends", "All"]) {
+        await search.getByRole("button", { name: scope, exact: true }).click();
+        await expect(search.locator("[cmdk-item]").filter({ hasText: "Daniel Park" })).toContainText("Contact");
+        await expect(search.locator("[cmdk-item]").filter({ hasText: "Mei Chen" })).toHaveCount(0);
+        await expect(search.locator("[cmdk-item]").filter({ hasText: "Mei Rivera" })).toHaveCount(0);
+      }
+      expect(reads.length).toBeGreaterThan(0);
+      expect(reads.every(url => url.searchParams.get("relation") === "friend")).toBe(true);
+      await search.getByRole("combobox").fill("Mei");
+      const otherPeople = search.getByRole("group", { name: "Other people", exact: true });
+      const unknown = otherPeople.locator("[cmdk-item]").filter({ hasText: "Mei Chen" });
+      const nonContact = otherPeople.locator("[cmdk-item]").filter({ hasText: "Mei Rivera" });
+      await expect(unknown).toContainText("From local history");
+      await expect(nonContact).toContainText("Not friends yet");
+      await expect(unknown.getByRole("button", { name: "Message", exact: true })).toBeVisible();
+      expect(new Set(reads.map(url => url.searchParams.get("relation")))).toEqual(new Set(["friend", "non_contact", "unknown"]));
+      await unknown.getByRole("button", { name: "Details for Mei Chen", exact: true }).click();
+      const cachedCard = page.getByRole("dialog", { name: "Contact details" });
+      await expect(cachedCard.getByRole("button", { name: "Add contact", exact: true })).toBeVisible();
+      await expect(cachedCard.getByRole("radio")).toHaveCount(0);
+      await cachedCard.getByRole("button", { name: "Close", exact: true }).click();
+      await expect(otherPeople).toBeVisible();
+      await search.getByRole("button", { name: "Friends", exact: true }).click();
+      await expect(otherPeople).toHaveCount(0);
+      await expect(search.getByRole("group", { name: "Add someone on WeChat", exact: true })).toHaveCount(0);
+      await search.getByRole("button", { name: "Other people", exact: true }).click();
+      await expect(otherPeople).toBeVisible();
+      await expect(search.getByRole("group", { name: "Friends", exact: true })).toHaveCount(0);
+      if (name === "contact-search-other-people") return;
+      await search.getByRole("combobox").fill("avery.example");
+      const discovery = search.getByRole("group", { name: "Add someone on WeChat", exact: true });
+      await expect(discovery.locator("[cmdk-item]")).toContainText("avery.example");
+      await expect(discovery.locator("[cmdk-item]")).toContainText("Add contact");
+      await expect(search).not.toContainText("On WeChat");
+      await expect(search).not.toContainText("Saved contact");
+      await discovery.locator("[cmdk-item]").click();
+      const card = page.getByRole("dialog", { name: "Contact details" });
+      await expect(card.getByRole("textbox", { name: "Friend request message" })).toBeVisible();
+      await expect(card.locator(".contact-detail-identity p")).toHaveCount(0);
+    },
+  })),
+  ...["unknown-contact", "unknown-contact-add", "non-contact"].map(name => ({
+    name, route: "info",
+    description: "A cached person opens from conversation details; confirmed non-contacts say Not friends yet, unknown membership has no label, and Add contact opens request review without submitting.",
+    viewports: ["desktop", "compact"], setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id, thread: "sim_mei" }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      await page.route(/\/v1\/accounts\/[^/]+\/contacts(?:\?.*)?$/, async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.items = body.items.map(row => row.id === "sim_mei" ? { ...row, relation: name === "non-contact" ? "non_contact" : "unknown" } : row);
+        await route.fulfill({ response, json: body });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(page.getByRole("complementary", { name: "Conversation details" })).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      let submits = 0, lookups = 0, privacyReads = 0;
+      page.on("request", request => {
+        const path = new URL(request.url()).pathname;
+        if (path.endsWith("/contact-requests") && request.method() === "POST") submits++;
+        if (path.endsWith("/search/contacts")) lookups++;
+        if (request.method() === "GET" && /\/contacts\/[^/]+$/.test(path)) privacyReads++;
+      });
+      await page.getByRole("complementary", { name: "Conversation details" }).getByRole("button", { name: "Details", exact: true }).click();
+      const card = page.getByRole("dialog", { name: "Contact details" });
+      await expect(card.getByText("Contact", { exact: true })).toHaveCount(0);
+      await expect(card.getByText("On WeChat", { exact: true })).toHaveCount(0);
+      await expect(card.locator(".contact-detail-identity p")).toHaveCount(name === "non-contact" ? 1 : 0);
+      if (name === "non-contact") await expect(card.locator(".contact-detail-identity p")).toHaveText("Not friends yet");
+      await expect(card.getByRole("radio")).toHaveCount(0);
+      await expect(card.getByRole("button", { name: "Remove contact", exact: true })).toHaveCount(0);
+      await expect(card.getByRole("button", { name: "Message", exact: true })).toBeVisible();
+      await expect(card.getByRole("button", { name: "Add contact", exact: true })).toBeVisible();
+      if (name === "unknown-contact-add") {
+        await card.getByRole("button", { name: "Add contact", exact: true }).click();
+        await expect(card.getByRole("textbox", { name: "Friend request message" })).toBeVisible();
+        await expect(card.getByRole("radio", { name: "Full access", exact: true })).toBeVisible();
+        await expect(card.getByRole("button", { name: "Send request", exact: true })).toBeDisabled();
+        expect(lookups).toBe(1);
+      }
+      expect(submits).toBe(0);
+      expect(privacyReads).toBe(0);
+    },
+  })),
+  {
+    name: "contact-privacy-cached", route: "contacts",
+    description: "Contact details reopen with prefetched canonical privacy and no per-contact lookup.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      await page.route(/\/v1\/accounts\/[^/]+\/contacts\?/, async route => {
+        const response = await route.fetch();
+        const payload = await response.json();
+        for (const item of payload.items ?? []) {
+          if (item.id === "sim_mei") {
+            item.privacy = { chatsOnly: false, hideMyPosts: false, hideTheirPosts: true };
+            item.privacyVersion = "catalog-version";
+          }
+        }
+        return route.fulfill({ response, json: payload });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      let points = 0;
+      await page.route("**/v1/accounts/*/contacts/sim_mei", route => { points++; return route.abort(); });
+      const trigger = page.getByRole("button", { name: "Details for Mei Chen", exact: true });
+      const dialog = page.getByRole("dialog", { name: "Contact details" });
+      for (let i = 0; i < 2; i++) {
+        await trigger.focus();
+        await trigger.press("Enter");
+        await expect(dialog.getByRole("switch", { name: "Hide Their Posts", exact: true })).toBeChecked();
+        if (i === 0) await dialog.getByRole("button", { name: "Close", exact: true }).click();
+      }
+      expect(points).toBe(0);
+    },
+  },
+  ...["contact-details", "contact-details-search", "contact-privacy-unavailable", "contact-privacy-refresh", "contact-privacy-retry", "contact-privacy-syncing"].map(name => ({
+    name, route: "contacts",
+    description: ({ "contact-details": "A saved contact card reached from the contact list by its keyboard-accessible Details action.", "contact-details-search": "Saved-contact search offers separate Message and Details actions; Details opens the shared card.", "contact-privacy-unavailable": "A contact card omits privacy controls when the hub has no settings.", "contact-privacy-refresh": "Refreshing a contact updates the displayed name and privacy together.", "contact-privacy-retry": "An uncertain privacy save locks edits and retries only the same inspected intent.", "contact-privacy-syncing": "One accepted PATCH waits through pending canonical GETs before showing saved settings, without another mutation." })[name],
+    viewports: name === "contact-privacy-retry" ? ["desktop"] : ["desktop", "compact"],
+    setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      let privacy = { chatsOnly: false, hideMyPosts: false, hideTheirPosts: true };
+      const attempts = [];
+      let readbackReads = 0;
+      let refreshed = false;
+      const canRefresh = name === "contact-privacy-refresh";
+      await page.route("**/v1/accounts/*/contacts/sim_mei/refresh", route => {
+        if (!canRefresh || route.request().method() !== "POST") throw Error("Unexpected contact refresh");
+        return route.fulfill({ status: 202, json: { id: "scene-contact-refresh", accountId: ACCOUNT.id, kind: "metadata", state: "running", createdAt: FIXED_TIME, updatedAt: FIXED_TIME } });
+      });
+      await page.route("**/v1/accounts/*/operations/scene-contact-refresh", route => {
+        refreshed = true;
+        return route.fulfill({ json: { id: "scene-contact-refresh", accountId: ACCOUNT.id, kind: "metadata", state: "succeeded", result: { recordCount: 1 }, createdAt: FIXED_TIME, updatedAt: FIXED_TIME } });
+      });
+      await page.route(/\/v1\/accounts\/[^/]+\/contacts\?/, async route => {
+        const response = await route.fetch();
+        const payload = await response.json();
+        for (const item of payload.items ?? []) {
+          if (item.id === "sim_mei") {
+            delete item.privacy;
+            delete item.privacyVersion;
+            if (refreshed) {
+              item.displayName = "Mei Chen (updated)";
+              item.privacy = privacy;
+              item.privacyVersion = "scene-privacy-v1";
+            }
+          }
+        }
+        return route.fulfill({ response, json: payload });
+      });
+      await page.route("**/v1/accounts/*/contacts/sim_mei", async route => {
+        if (route.request().method() === "GET") {
+          const contact = { id: "sim_mei", username: "sim_mei", relation: "friend" };
+          if (name === "contact-privacy-unavailable" || (canRefresh && !refreshed)) return route.fulfill({ json: contact });
+          if (name === "contact-privacy-syncing" && attempts.length) {
+            if (++readbackReads === 1) return route.fulfill({ json: { ...contact, privacyPending: true } });
+            await new Promise(resolve => setTimeout(resolve, 600));
+          }
+          return route.fulfill({ json: { ...contact, privacy, privacyVersion: attempts.length ? "scene-privacy-v2" : "scene-privacy-v1" } });
+        }
+        if (route.request().method() !== "PATCH") throw Error("Contact changes must use PATCH");
+        if (name === "contact-privacy-unavailable") throw Error("Unavailable privacy must not submit a contact change");
+        const body = route.request().postDataJSON();
+        const expectedHide = name !== "contact-privacy-syncing";
+        if (body.expectedVersion !== "scene-privacy-v1" || body.privacy.chatsOnly !== false || body.privacy.hideMyPosts !== expectedHide || body.privacy.hideTheirPosts !== expectedHide) throw Error("Privacy submission lost the selected settings or source version");
+        attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postData() });
+        if (name === "contact-privacy-retry" && attempts.length === 1) return route.abort("failed");
+        if (attempts.length > 1 && JSON.stringify(attempts[0]) !== JSON.stringify(attempts[1])) throw Error("Privacy retry changed its original intent");
+        privacy = body.privacy;
+        return route.fulfill({ status: 202, json: { id: "scene-privacy", accountId: ACCOUNT.id, kind: "contact_mutation", state: "succeeded", result: { action: "update_privacy" }, createdAt: FIXED_TIME, updatedAt: FIXED_TIME } });
+      });
+      await page.route("**/v1/accounts/*/contact-mutations/by-idempotency-key?*", route => route.fulfill({ status: 404, json: { error: { code: "not_found" } } }));
+    },
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      if (name === "contact-details-search") {
+        await page.locator(".search-trigger").focus();
+        const search = page.getByRole("dialog", { name: "Search everything" });
+        const match = search.locator("[cmdk-item]").filter({ hasText: "Mei Chen" });
+        await expect(match.getByRole("button", { name: "Message", exact: true })).toBeVisible();
+        await match.getByRole("button", { name: "Details for Mei Chen", exact: true }).click();
+        await expect(search).toHaveCount(0);
+      } else {
+        const details = page.getByRole("button", { name: "Details for Mei Chen", exact: true });
+        await details.focus();
+        await expect(details).toBeVisible();
+        await details.press("Enter");
+      }
+      const dialog = page.getByRole("dialog", { name: "Contact details" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("button", { name: "Message", exact: true })).toBeVisible();
+      if (name === "contact-privacy-unavailable") {
+        await expect(dialog.locator(".contact-detail-privacy")).toHaveCount(0);
+        await expect(dialog.getByRole("alert")).toHaveCount(0);
+        await expect(dialog.getByRole("button", { name: "Save privacy", exact: true })).toHaveCount(0);
+        return;
+      }
+      if (name === "contact-privacy-refresh") {
+        await dialog.locator(".contact-more summary").click();
+        await dialog.getByRole("button", { name: "Refresh contact", exact: true }).click();
+        await expect(dialog.getByText("Mei Chen (updated)", { exact: true })).toBeVisible();
+        await dialog.locator(".contact-more summary").click();
+      }
+      const hideMine = dialog.getByRole("switch", { name: "Hide My Posts", exact: true });
+      await expect(dialog.getByRole("switch", { name: "Hide Their Posts", exact: true })).toBeChecked();
+      await expect(dialog.getByRole("button", { name: "Save privacy", exact: true })).toHaveCount(0);
+      if (name === "contact-privacy-retry" || name === "contact-privacy-syncing") {
+        let patchCount = 0;
+        page.on("request", request => { if (request.method() === "PATCH" && new URL(request.url()).pathname.endsWith("/contacts/sim_mei")) patchCount++; });
+        const status = dialog.locator(".contact-privacy-fields .contact-save-status");
+        if (name === "contact-privacy-syncing") {
+          // Autosaves without a button; the controls stay usable while it saves.
+          await dialog.getByRole("switch", { name: "Hide Their Posts", exact: true }).uncheck();
+          await expect(status).toHaveText("Saving…");
+          await expect(hideMine).toBeEnabled();
+          await expect(dialog.getByRole("alert")).toHaveCount(0);
+        } else {
+          await hideMine.check();
+          await expect(status).toContainText("Not confirmed");
+          await expect(dialog.locator(".contact-field-problem")).toContainText("The connection dropped while saving.");
+          await dialog.getByRole("button", { name: "Close", exact: true }).click();
+          const details = page.getByRole("button", { name: "Details for Mei Chen", exact: true });
+          await details.focus();
+          await details.press("Enter");
+          await expect(hideMine).toBeChecked();
+          await expect(hideMine).toBeDisabled();
+          await status.getByRole("button", { name: "Check", exact: true }).click();
+          await status.getByRole("button", { name: "Retry", exact: true }).click();
+        }
+        await expect(status).toContainText("Saved");
+        await expect(dialog.locator(".contact-change-status")).toHaveCount(0);
+        await expect(dialog.getByRole("button", { name: "Check status", exact: true })).toHaveCount(0);
+        await expect(hideMine).toBeEnabled();
+        if (name === "contact-privacy-syncing") {
+          await expect(hideMine).not.toBeChecked();
+          await expect(dialog.getByRole("switch", { name: "Hide Their Posts", exact: true })).not.toBeChecked();
+          await expect(dialog.getByRole("alert")).toHaveCount(0);
+          expect(patchCount).toBe(1);
+        } else await expect(hideMine).toBeChecked();
+        // "Saved" fades, leaving a quiet card.
+        await expect(status).toBeEmpty({ timeout: 5_000 });
+      }
+    },
+  })),
+  {
+    name: "contact-remark-saved", route: "contacts",
+    description: "A remark saves through the simulator with the inspected version, shows while WeChat confirms it, then names the contact above their nickname and WeChat ID.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      // The simulator has no custom WeChat IDs; give the friend one to show.
+      await page.route(/\/v1\/accounts\/[^/]+\/contacts\?/, async route => {
+        const response = await route.fetch();
+        const payload = await response.json();
+        for (const item of payload.items ?? []) if (item.id === "sim_mei") item.alias = "mei.chen";
+        return route.fulfill({ response, json: payload });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      const patches = [];
+      page.on("request", request => {
+        if (request.method() === "PATCH" && new URL(request.url()).pathname.endsWith("/contacts/sim_mei")) patches.push(request.postDataJSON());
+      });
+      const details = page.getByRole("button", { name: "Details for Mei Chen", exact: true });
+      await details.focus();
+      await details.press("Enter");
+      const dialog = page.getByRole("dialog", { name: "Contact details" });
+      const field = dialog.getByRole("textbox", { name: "Remark" });
+      await expect(field).toHaveValue("");
+      await expect(dialog.getByText("WeChat ID: mei.chen", { exact: true })).toBeVisible();
+      const hideTheirs = dialog.getByRole("switch", { name: "Hide Their Posts", exact: true });
+      const remarkStatus = dialog.locator(".contact-remark .contact-save-status");
+      const privacyStatus = dialog.locator(".contact-privacy-fields .contact-save-status");
+      // Two changes in a row, no Save button: privacy saves first, then the remark.
+      await field.fill("  Mei (book club) ");
+      await hideTheirs.check();
+      await expect(dialog.getByRole("button", { name: /^Save/ })).toHaveCount(0);
+      await expect(dialog.getByRole("button", { name: "Message", exact: true })).toBeVisible();
+      await expect(privacyStatus).toHaveText("Saving…");
+      await expect(field).toBeEnabled();
+      // Leaving the field saved it at once. The daemon's lookup confirms it right
+      // after (the brief "Syncing with WeChat…" state), and the saved remark is trimmed.
+      await expect(remarkStatus).toHaveText("Saved", { timeout: 30_000 });
+      await expect(field).toHaveValue("Mei (book club)");
+      await expect(dialog.getByRole("heading", { name: "Mei (book club)", exact: true })).toBeVisible();
+      await expect(dialog.getByText("Nickname: Mei Chen", { exact: true })).toBeVisible();
+      await expect(hideTheirs).toBeChecked();
+      await expect(dialog.locator(".contact-change-status")).toHaveCount(0);
+      await expect(dialog.getByRole("alert")).toHaveCount(0);
+      expect(patches).toEqual([
+        { privacy: { chatsOnly: false, hideMyPosts: false, hideTheirPosts: true }, expectedVersion: patches[0].expectedVersion },
+        { remark: "Mei (book club)", expectedVersion: patches[1].expectedVersion },
+      ]);
+      await expect(remarkStatus).toBeEmpty({ timeout: 5_000 });
+      await expect(privacyStatus).toBeEmpty();
+    },
+  },
+  {
+    name: "contact-privacy-saved", route: "contacts",
+    description: "Moments selections survive Chats Only and save through the simulator with the original privacy version, without a status banner.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: prepareContactScenes,
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      const patches = [];
+      page.on("request", request => {
+        if (request.method() === "PATCH" && new URL(request.url()).pathname.endsWith("/contacts/sim_mei")) patches.push(request.postDataJSON());
+      });
+      const details = page.getByRole("button", { name: "Details for Mei Chen", exact: true });
+      await details.focus();
+      await details.press("Enter");
+      const dialog = page.getByRole("dialog", { name: "Contact details" });
+      const hideMine = dialog.getByRole("switch", { name: "Hide My Posts", exact: true });
+      const status = dialog.locator(".contact-privacy-fields .contact-save-status");
+      await expect(hideMine).not.toBeChecked();
+      await expect(hideMine).toBeEnabled();
+      // Each change saves on its own; it settles once the simulator's contact update arrives.
+      const saved = async (count) => {
+        await expect.poll(() => patches.length, { timeout: 15_000 }).toBe(count);
+        await expect(status).toHaveText("Saved", { timeout: 30_000 });
+      };
+      await hideMine.check();
+      await expect(status).toHaveText("Saving…");
+      await saved(1);
+      await dialog.getByRole("radio", { name: "Chats Only", exact: true }).check();
+      await expect(hideMine).toHaveCount(0);
+      await saved(2);
+      await dialog.getByRole("radio", { name: "Full access", exact: true }).check();
+      await expect(hideMine).toBeChecked();
+      await saved(3);
+      await expect(status).toBeEmpty({ timeout: 5_000 });
+      await expect(dialog.getByRole("button", { name: /^Save/ })).toHaveCount(0);
+      await expect(dialog.getByRole("switch", { name: "Hide Their Posts", exact: true })).not.toBeChecked();
+      await expect(dialog.locator(".contact-change-status")).toHaveCount(0);
+      await expect(dialog.getByRole("alert")).toHaveCount(0);
+      expect(patches.map(patch => patch.privacy)).toEqual([
+        { chatsOnly: false, hideMyPosts: true, hideTheirPosts: false },
+        { chatsOnly: true, hideMyPosts: true, hideTheirPosts: false },
+        { chatsOnly: false, hideMyPosts: true, hideTheirPosts: false },
+      ]);
+    },
+  },
+  {
+    name: "friend-request-privacy-accept", route: "friend-requests",
+    description: "Acceptance submits the selected privacy settings together with the exact request version.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      let accepted = false;
+      const selected = { chatsOnly: true, hideMyPosts: true, hideTheirPosts: false };
+      await page.route("**/v1/accounts/*/contact-requests?*", route => route.fulfill({ json: { items: requestSceneRows.map(r => r.id === "fr_scene_casey" && accepted ? { ...r, isContact: true, actionable: false, version: "scene-accepted-v2" } : r), nextCursor: null, pendingIncomingCount: accepted ? 0 : 1 } }));
+      await page.route("**/v1/accounts/*/contacts/sim_casey", route => route.fulfill({ json: { privacy: selected, privacyVersion: "scene-privacy-v1" } }));
+      await page.route("**/v1/accounts/*/contact-requests/fr_scene_casey/accept", route => {
+        const body = route.request().postDataJSON();
+        if (body.expectedVersion !== "scene-incoming-v1" || JSON.stringify(body.privacy) !== JSON.stringify({ chatsOnly: true, hideMyPosts: true, hideTheirPosts: false })) throw Error("Acceptance omitted the chosen privacy or current version");
+        accepted = true;
+        return route.fulfill({ status: 202, json: { id: "scene-accept", accountId: ACCOUNT.id, kind: "contact_mutation", state: "succeeded", result: { action: "accept_request" }, createdAt: FIXED_TIME, updatedAt: FIXED_TIME } });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(page.getByText("Casey Morgan", { exact: true })).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Review request", exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "Contact details" });
+      await dialog.getByRole("switch", { name: "Hide My Posts", exact: true }).check();
+      await dialog.getByRole("radio", { name: "Chats Only", exact: true }).check();
+      await dialog.getByRole("button", { name: "Accept request", exact: true }).click();
+      await expect(dialog.locator(".contact-change-status")).toContainText("Request accepted");
+      await expect(dialog.getByRole("button", { name: "Accept request", exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole("button", { name: "Message", exact: true })).toBeVisible();
+      await expect(dialog.getByRole("radio", { name: "Chats Only", exact: true })).toBeChecked();
+      await expect(dialog.getByRole("radio", { name: "Full access", exact: true })).toBeEnabled();
+    },
+  },
+  {
+    name: "contact-details-sidebar", route: "info",
+    description: "A direct-conversation sidebar opens the same contact card and its checked privacy/removal actions.",
+    viewports: ["desktop"], setup: standardWorld, target: () => ({ account: ACCOUNT.id, thread: "sim_mei" }),
+    prepare: prepareContactScenes,
+    ready: async ({ page, expect }) => { await expect(page.getByRole("complementary", { name: "Conversation details" })).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("complementary", { name: "Conversation details" }).getByRole("button", { name: "Details", exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "Contact details" });
+      const hideTheirPosts = dialog.getByRole("switch", { name: "Hide Their Posts", exact: true });
+      await expect(hideTheirPosts).toBeVisible();
+      await expect(hideTheirPosts).not.toBeChecked();
+      await expect(dialog.getByRole("button", { name: "Message", exact: true })).toBeVisible();
+      await dialog.locator(".contact-more summary").click();
+      await expect(dialog.getByRole("button", { name: "Remove contact", exact: true })).toBeVisible();
+    },
+  },
+  {
+    name: "contact-details-remove", route: "contacts",
+    description: "Remove contact opens a distinct confirmation that preserves chat history and recovers an uncertain result with the original key.",
+    viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      await page.route("**/v1/accounts/*/contacts/sim_mei", route => route.fulfill({ json: { privacy: { chatsOnly: false, hideMyPosts: false, hideTheirPosts: false }, privacyVersion: "scene-privacy-v1" } }));
+      await page.route("**/v1/accounts/*/contact-mutations/by-idempotency-key?*", route => route.fulfill({ status: 404, json: { error: { code: "not_found" } } }));
+      const attempts = [];
+      await page.route("**/v1/accounts/*/contacts/sim_mei", route => {
+        if (route.request().method() !== "DELETE") return route.fallback();
+        attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postData() });
+        if (attempts.length === 1) return route.abort("failed");
+        if (attempts.length !== 2 || JSON.stringify(attempts[0]) !== JSON.stringify(attempts[1])) throw Error("Remove contact retry changed the original intent");
+        return route.fulfill({ status: 202, json: { id: "scene-remove", accountId: ACCOUNT.id, kind: "contact_mutation", state: "succeeded", result: { action: "remove_contact" }, createdAt: FIXED_TIME, updatedAt: FIXED_TIME } });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(row(page, "Mei Chen")).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      const details = page.getByRole("button", { name: "Details for Mei Chen", exact: true });
+      await details.focus(); await details.press("Enter");
+      const card = page.getByRole("dialog", { name: "Contact details" });
+      await card.locator(".contact-more summary").click();
+      await card.getByRole("button", { name: "Remove contact", exact: true }).click();
+      const confirmation = page.getByRole("dialog", { name: "Remove contact", exact: true });
+      await expect(confirmation).toContainText("Your chat history will be kept.");
+      await expect(confirmation.getByRole("button", { name: "Delete local history", exact: true })).toHaveCount(0);
+      await confirmation.getByRole("button", { name: "Remove contact", exact: true }).click();
+      await expect(confirmation.getByRole("alert")).toBeVisible();
+      await expect(confirmation.getByRole("button", { name: "Remove contact", exact: true })).toHaveCount(0);
+      await confirmation.getByRole("button", { name: "Check status", exact: true }).click();
+      await confirmation.getByRole("button", { name: "Retry original request", exact: true }).click();
+      await expect(confirmation.getByRole("status")).toContainText("Contact removed");
+    },
+  },
+  {
+    name: "friend-request-delete-history", route: "friend-requests",
+    description: "Delete local history removes the request conversation without presenting it as a server decline.",
+    viewports: ["desktop"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await prepareContactScenes({ page });
+      await page.route("**/v1/accounts/*/contact-requests/fr_scene_casey", route => {
+        if (route.request().method() !== "DELETE" || route.request().postDataJSON().expectedVersion !== "scene-incoming-v1") throw Error("History deletion lost its request version");
+        return route.fulfill({ status: 202, json: { id: "scene-delete", accountId: ACCOUNT.id, kind: "contact_mutation", state: "succeeded", result: { action: "delete_request" }, createdAt: FIXED_TIME, updatedAt: FIXED_TIME } });
+      });
+    },
+    ready: async ({ page, expect }) => { await expect(page.getByText("Casey Morgan", { exact: true })).toBeVisible(); },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Review request", exact: true }).click();
+      const card = page.getByRole("dialog", { name: "Contact details" });
+      await card.locator(".contact-more summary").click();
+      page.once("dialog", async confirmation => {
+        expect(confirmation.message()).toContain("This does not decline the request on WeChat.");
+        await confirmation.accept();
+      });
+      await card.getByRole("button", { name: "Delete local history", exact: true }).click();
+      await expect(card.getByRole("status")).toContainText("Local history deleted");
+      await expect(card.getByRole("button", { name: "Accept request", exact: true })).toHaveCount(0);
+    },
+  },
+  {
     name: "contacts",
     route: "contacts",
     description: "The contact list of an account.",
@@ -608,6 +1430,72 @@ export const scenes = [
       await expect(page.getByRole("heading", { name: "Desktop settings" })).toBeVisible();
       await expect(page.getByRole("checkbox", { name: "Keep this device’s hub running" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Stop leftover hub" })).toBeVisible();
+    },
+  },
+  {
+    name: "desktop-troubleshoot-crashed",
+    route: "servers",
+    description: "Desktop settings Troubleshoot section after this device's hub exited unexpectedly.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page }) =>
+      desktopBridge(page, {
+        bootstrapError: CRASHED_HUB_SETTINGS.localHubError,
+        settings: CRASHED_HUB_SETTINGS,
+      }),
+    target: () => ({}),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Desktop settings" }).click();
+      await expect(page.getByRole("region", { name: "Troubleshoot" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Restart hub" })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Report issue" })).toBeVisible();
+    },
+  },
+  {
+    name: "desktop-troubleshoot-official-conflict",
+    route: "servers",
+    description: "Desktop settings Troubleshoot section when official WeChat is open on this device.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page }) =>
+      desktopBridge(page, {
+        bootstrapError: OFFICIAL_CONFLICT_HUB_SETTINGS.localHubError,
+        settings: OFFICIAL_CONFLICT_HUB_SETTINGS,
+      }),
+    target: () => ({}),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Desktop settings" }).click();
+      await expect(page.getByRole("region", { name: "Troubleshoot" })).toBeVisible();
+      await expect(page.getByText("Official WeChat is open on this device").first()).toBeVisible();
+      await expect(page.getByRole("button", { name: "Start hub" })).toBeVisible();
+    },
+  },
+  {
+    name: "desktop-troubleshoot-stopped",
+    route: "servers",
+    description: "Desktop settings Troubleshoot section after the user stopped this device's hub.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page }) =>
+      desktopBridge(page, {
+        bootstrapError: null,
+        settings: STOPPED_HUB_SETTINGS,
+      }),
+    target: () => ({}),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Desktop settings" }).click();
+      await expect(page.getByRole("region", { name: "Troubleshoot" })).toBeVisible();
+      await expect(page.getByText("This device’s hub is stopped")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Start hub" })).toBeVisible();
     },
   },
 ];
@@ -778,7 +1666,51 @@ for (const mode of ['picker', 'edit', 'dragging', 'packs', 'pack-detail', 'impor
         expect(await page.locator('.sticker-cell img').count()).toBeLessThan(25);
         await page.locator('.sticker-cell').nth(24).scrollIntoViewIfNeeded();
         await expect(page.locator('.sticker-cell').nth(24).locator('img')).toBeVisible();
+        // Verify React preview-error wiring on Good vibes: failing thumbnails fire
+        // StickerImage's onPreviewError, rerun StickerTileImage's effect, and share one pack download.
+        let vibesArchiveReady = false;
+        const vibesPreviewAttempts = [], vibesFallbackDownloads = [];
+        const vibesGif = await readFile(new URL(stickerGif, import.meta.url));
+        const vibesAsset = id => ({ id: `sticker-vibes-${id}`, accountId: ACCOUNT.id, messageId: null, kind: 'sticker', variant: 'original', actualVariant: 'original', state: 'available', contentType: 'image/gif', byteLength: vibesGif.length, sha256: 'a'.repeat(64), filename: `${id}.gif`, retryable: false, contentUrl: `/v1/accounts/${ACCOUNT.id}/media/sticker-vibes-${id}/content`, officialWriteback: 'complete' });
+        const vibesIds = Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(32, '0'));
+        const vibesItem = (id, index) => ({ id, packId: 'pack.vibes', ordinal: index + 1, caption: null, captions: [], original: vibesArchiveReady ? vibesAsset(id) : null, thumbnail: { ...vibesAsset(id), id: `sticker_preview_vibes_${id}`, state: 'pending' } });
+        const vibesListRoute = route => route.fulfill({ json: { packId: 'pack.vibes', items: vibesIds.map(vibesItem) } });
+        const vibesItemRoute = route => {
+          const id = new URL(route.request().url()).pathname.split('/').pop();
+          return route.fulfill({ json: vibesItem(id, Math.max(0, vibesIds.indexOf(id))) });
+        };
+        const vibesDownloadRoute = route => {
+          const input = route.request().postDataJSON();
+          if (input.assetId?.startsWith('sticker_preview_vibes_')) {
+            vibesPreviewAttempts.push(input.assetId);
+            const odd = Number(input.assetId.slice(-1)) % 2 === 1;
+            return route.fulfill({ status: 202, json: odd ? { id: 'scene-preview-fail', state: 'failed', reason: 'media_not_cached' } : { id: 'scene-preview-pending', state: 'available' } });
+          }
+          if (input.packId === 'pack.vibes') {
+            vibesFallbackDownloads.push(input);
+            vibesArchiveReady = true;
+            return route.fulfill({ status: 202, json: { id: 'scene-pack-fallback', state: 'available' } });
+          }
+          return route.fallback();
+        };
+        const vibesMediaRoute = route => route.fulfill({ json: { ...vibesAsset('preview'), id: new URL(route.request().url()).pathname.split('/').pop(), state: 'pending' } });
+        await page.route(/\/sticker-packs\/pack\.vibes\/stickers(?:\?.*)?$/, vibesListRoute);
+        await page.route(/\/sticker-packs\/pack\.vibes\/stickers\/[^/?]+(?:\?.*)?$/, vibesItemRoute);
+        await page.route(/\/sticker-downloads$/, vibesDownloadRoute);
+        await page.route(/\/media\/sticker_preview_vibes_[^/]+$/, vibesMediaRoute);
+        await page.getByRole('tab', { name: 'Good vibes' }).click();
+        await expect(page.locator('.sticker-cell img').first()).toBeVisible();
+        await expect.poll(() => page.locator('.sticker-cell img').count()).toBeGreaterThan(3);
+        expect(vibesPreviewAttempts.length).toBeGreaterThan(3);
+        expect(vibesFallbackDownloads).toEqual([{ packId: 'pack.vibes' }]);
+        // Switch tabs before unrouting so remaining Good vibes tiles unmount cleanly
+        // and reset .sticker-tabs scrollLeft so narrow/compact Argos captures stay unchanged.
         await page.getByRole('tab',{name:'Cozy cats'}).click();
+        await page.locator('.sticker-tabs').evaluate(el => { el.scrollLeft = 0; });
+        await page.unroute(/\/sticker-packs\/pack\.vibes\/stickers(?:\?.*)?$/, vibesListRoute);
+        await page.unroute(/\/sticker-packs\/pack\.vibes\/stickers\/[^/?]+(?:\?.*)?$/, vibesItemRoute);
+        await page.unroute(/\/sticker-downloads$/, vibesDownloadRoute);
+        await page.unroute(/\/media\/sticker_preview_vibes_[^/]+$/, vibesMediaRoute);
         await page.locator('.sticker-grid').evaluate(el=>el.scrollTop=0);
         await expect(page.locator('.sticker-cell img').first()).toBeVisible();
         expect(await page.locator('.sticker-cell img').count()).toBeLessThan(48);
@@ -940,3 +1872,576 @@ for (const mode of ['picker', 'edit', 'dragging', 'packs', 'pack-detail', 'impor
     },
   });
 }
+
+// Synthetic Calls Protocol v3 scenes using page.route + page.routeWebSocket so
+// every scene exercises NativeCallsClient, CallController and the real UI offline.
+const CALL_SCENE_CAPABILITIES = {
+  directAudio: true,
+  directVideo: true,
+  conferenceCreate: true,
+  conferenceJoin: true,
+  conferenceInvite: true,
+  conferenceVideo: true,
+};
+const CALL_SCENE_AUDIO_FORMAT = { sampleRate: 16000, channels: 1, frameMs: 20 };
+
+function encodeWxcmJpeg(trackId, generation, jpegBytes, rotationFlag = 0) {
+  const buf = Buffer.alloc(36 + jpegBytes.length);
+  buf.write("WXCM", 0, "ascii");
+  buf[4] = 3; // protocol version
+  buf[5] = 4; // WXCM_PAYLOAD_JPEG
+  buf.writeUInt16BE(0x0001 | rotationFlag, 6); // keyframe + rotation
+  buf.writeUInt32BE(trackId, 8);
+  buf.writeUInt32BE(generation, 12);
+  buf.writeBigUInt64BE(1n, 16);
+  buf.writeBigUInt64BE(1_000_000n, 24);
+  buf.writeUInt32BE(jpegBytes.length, 32);
+  Buffer.from(jpegBytes).copy(buf, 36);
+  return buf;
+}
+
+async function prepareCallScene(page, options = {}) {
+  const {
+    availability = { busy: false, ownedByThisClient: false },
+    currentOffer = null,
+    currentCall = null,
+    conferenceInvitations = [],
+    videoTracks = [],
+    onDial = null,
+    onAnswer = null,
+    onConferenceStart = null,
+    mediaFrames = [],
+  } = options;
+  const ticket = "b".repeat(64);
+
+  // Provide deterministic headless mediaDevices so camera preview & device pickers never error.
+  await page.addInitScript(() => {
+    const fakeDevices = [
+      { deviceId: "mic-1", kind: "audioinput", label: "Built-in Microphone", groupId: "g1" },
+      { deviceId: "spk-1", kind: "audiooutput", label: "Studio Speakers", groupId: "g1" },
+      { deviceId: "cam-1", kind: "videoinput", label: "FaceTime HD Camera", groupId: "g2" },
+    ];
+    const makeCanvasStream = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 320;
+      canvas.height = 240;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        const grad = ctx.createLinearGradient(0, 0, 320, 240);
+        grad.addColorStop(0, "#243b55");
+        grad.addColorStop(1, "#141e30");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 320, 240);
+        ctx.fillStyle = "#e2e8f0";
+        ctx.beginPath();
+        ctx.arc(160, 102, 34, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(160, 198, 56, Math.PI, 0);
+        ctx.fill();
+      }
+      return typeof canvas.captureStream === "function" ? canvas.captureStream(1) : new MediaStream();
+    };
+    const makeSilentAudioStream = () => {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const dest = ctx.createMediaStreamDestination();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          gain.gain.value = 0;
+          osc.connect(gain);
+          gain.connect(dest);
+          osc.start();
+          return dest.stream;
+        }
+      } catch {}
+      return new MediaStream();
+    };
+    const mediaDevices = {
+      enumerateDevices: async () => fakeDevices,
+      getUserMedia: async (constraints) => {
+        if (constraints && constraints.video) return makeCanvasStream();
+        if (constraints && constraints.audio) return makeSilentAudioStream();
+        return new MediaStream();
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: mediaDevices });
+  });
+
+  await page.route("**/v1/accounts/*/calls/current", (route) =>
+    route.fulfill({
+      json: {
+        capabilities: CALL_SCENE_CAPABILITIES,
+        availability,
+        currentOffer,
+        currentPendingOffer: null,
+        currentCall,
+        audioFormat: CALL_SCENE_AUDIO_FORMAT,
+        videoCapabilities: {
+          sendCodecs: ["jpeg"],
+          receiveCodecs: ["jpeg"],
+          maxWidth: 640,
+          maxHeight: 480,
+          maxFps: 15,
+        },
+        conferenceInvitations,
+      },
+    }),
+  );
+
+  await page.route("**/v1/accounts/*/calls/tickets", (route) => {
+    const body = route.request().postDataJSON();
+    return route.fulfill({
+      json: {
+        ticket,
+        expiresAt: 1700003600,
+        expiresInSeconds: 20,
+        socket: body.socket,
+        callId: body.callId ?? null,
+      },
+    });
+  });
+
+  await page.routeWebSocket(/\/v1\/accounts\/[^/]+\/calls\/socket(?:\?.*)?$/, (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === "call.hello") {
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            protocolVersion: 3,
+            clientId: "scene-client",
+            capabilities: CALL_SCENE_CAPABILITIES,
+            availability,
+            currentOffer,
+            currentPendingOffer: null,
+            currentCall,
+            audioFormat: CALL_SCENE_AUDIO_FORMAT,
+            videoCapabilities: {
+              sendCodecs: ["jpeg"],
+              receiveCodecs: ["jpeg"],
+              maxWidth: 640,
+              maxHeight: 480,
+              maxFps: 15,
+            },
+            conferenceInvitations,
+          }),
+        );
+      } else if (msg.type === "call.ready") {
+        ws.send(
+          JSON.stringify({
+            type: "command.result",
+            requestId: msg.requestId,
+            status: "accepted",
+            callId: null,
+            ownerToken: null,
+            code: null,
+          }),
+        );
+      } else if (msg.type === "call.dial") {
+        const next = msg.target.kind === "conference"
+          ? onConferenceStart?.(msg)
+          : onDial?.(msg);
+        const callId = next?.callId ?? "scene-call-1";
+        ws.send(
+          JSON.stringify({
+            type: "command.result",
+            requestId: msg.requestId,
+            status: "accepted",
+            callId,
+            ownerToken: "scene-owner-token",
+            code: null,
+          }),
+        );
+        if (next) {
+          ws.send(
+            JSON.stringify({
+              type: "calls.availability",
+              availability: { busy: true, ownedByThisClient: true },
+            }),
+          );
+          // Match the real daemon: emit dialing first, then connected so media attaches on connected.
+          ws.send(
+            JSON.stringify({
+              type: "call.state",
+              call: { ...next, revision: 1, state: "dialing" },
+            }),
+          );
+          setTimeout(() => {
+            ws.send(JSON.stringify({ type: "call.state", call: next }));
+            // Only conferences emit control-socket track.added; direct calls deliver tracks via media.ready.
+            if (next.kind === "conference") {
+              for (const tr of videoTracks) {
+                ws.send(JSON.stringify({ type: "track.added", callId, track: tr }));
+              }
+            }
+          }, 10);
+        }
+      } else if (msg.type === "call.answer") {
+        const next = onAnswer?.(msg);
+        ws.send(
+          JSON.stringify({
+            type: "command.result",
+            requestId: msg.requestId,
+            status: "accepted",
+            callId: msg.callId,
+            ownerToken: "scene-owner-token",
+            code: null,
+          }),
+        );
+        if (next) {
+          ws.send(
+            JSON.stringify({
+              type: "calls.availability",
+              availability: { busy: true, ownedByThisClient: true },
+            }),
+          );
+          ws.send(JSON.stringify({ type: "call.state", call: { ...next, revision: 1, state: "connecting" } }));
+          setTimeout(() => {
+            ws.send(JSON.stringify({ type: "call.state", call: next }));
+          }, 10);
+        }
+      } else if (msg.type === "call.mute" || msg.type === "call.camera") {
+        ws.send(
+          JSON.stringify({
+            type: "command.result",
+            requestId: msg.requestId,
+            status: "accepted",
+            callId: msg.callId,
+            ownerToken: null,
+            code: null,
+          }),
+        );
+      }
+    });
+  });
+
+  await page.routeWebSocket(/\/v1\/accounts\/[^/]+\/calls\/[^/]+\/media(?:\?.*)?$/, (ws) => {
+    ws.onMessage((raw) => {
+      if (typeof raw !== "string") return;
+      const msg = JSON.parse(raw);
+      if (msg.type === "media.attach") {
+        ws.send(
+          JSON.stringify({
+            type: "media.ready",
+            protocolVersion: 3,
+            sendTracks: [
+              { id: 1, generation: 1, media: "audio", direction: "send", format: CALL_SCENE_AUDIO_FORMAT },
+              {
+                id: 2,
+                generation: 1,
+                media: "video",
+                direction: "send",
+                format: { codec: "jpeg", mode: "transcoded", maxWidth: 640, maxHeight: 480, maxFps: 15 },
+                active: true,
+              },
+            ],
+            receiveTracks: [
+              { id: 10, generation: 1, media: "audio", direction: "receive", format: CALL_SCENE_AUDIO_FORMAT },
+              ...videoTracks,
+            ],
+          }),
+        );
+        for (const frame of mediaFrames) {
+          ws.send(frame);
+        }
+      }
+    });
+  });
+}
+
+async function expectConsistentHeaderActionGaps(page, expect) {
+  const buttons = page.locator(".chat-header .header-actions .icon-btn");
+  await expect(buttons).toHaveCount(4);
+  const gaps = await buttons.evaluateAll((elements) => {
+    const rects = elements.map((el) => el.getBoundingClientRect());
+    return rects.slice(1).map((rect, index) => Math.round(rect.left - rects[index].right));
+  });
+  expect(gaps).toHaveLength(3);
+  expect(gaps[0]).toBeGreaterThan(0);
+  expect(gaps).toEqual([gaps[2], gaps[2], gaps[2]]);
+}
+
+scenes.push(
+  {
+    name: "call-incoming-offer",
+    route: "chat",
+    description: "An incoming video call toast above a direct conversation with Answer video, Audio only, Decline and ringtone mute.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await prepareCallScene(page, {
+        currentOffer: {
+          callId: "offer-scene-1",
+          revision: 1,
+          kind: "direct",
+          callType: "video",
+          callerId: "sim_mei",
+        },
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("region", { name: "Incoming call from Mei Chen" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Answer video" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Audio only" })).toBeVisible();
+      await expectConsistentHeaderActionGaps(page, expect);
+    },
+  },
+  {
+    name: "call-voice-strip",
+    route: "chat",
+    description: "An active direct voice call docked in the compact voice strip above the conversation with a live sidebar badge.",
+    viewports: ["desktop", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await prepareCallScene(page, {
+        onDial: () => ({
+          callId: "voice-scene-1",
+          revision: 2,
+          kind: "direct",
+          callType: "voice",
+          direction: "outgoing",
+          state: "connected",
+          ownedByThisClient: true,
+          controls: [],
+        }),
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Voice call", exact: true })).toBeEnabled();
+      await expectConsistentHeaderActionGaps(page, expect);
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Voice call", exact: true }).click();
+      const strip = page.getByRole("region", { name: "Active voice call" });
+      await expect(strip).toBeVisible();
+      await expect(strip.getByText("00:00")).toBeVisible();
+    },
+  },
+  {
+    name: "call-video-theater",
+    route: "chat",
+    description: "An active direct video call in the Theater dialog overlay showing decoded remote video, corner self-view and media controls.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      const cover = await readFile(new URL("../../../docs/demo/gallery/fixtures/media/afternoon-walk.jpg", import.meta.url));
+      const remoteTrack = {
+        id: 21,
+        generation: 1,
+        media: "video",
+        direction: "receive",
+        participantId: "p-mei",
+        format: { codec: "jpeg", mode: "transcoded", maxWidth: 640, maxHeight: 480, maxFps: 15 },
+        active: true,
+      };
+      await prepareCallScene(page, {
+        videoTracks: [remoteTrack],
+        mediaFrames: [encodeWxcmJpeg(21, 1, cover)],
+        onDial: () => ({
+          callId: "video-scene-1",
+          revision: 2,
+          kind: "direct",
+          callType: "video",
+          direction: "outgoing",
+          state: "connected",
+          ownedByThisClient: true,
+          controls: [],
+        }),
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Video call", exact: true })).toBeEnabled();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Video call", exact: true }).click();
+      await expect(page.getByRole("dialog", { name: "Video call with Mei Chen" })).toBeVisible();
+      await page.getByRole("button", { name: "Start video call" }).click();
+      const dialog = page.getByRole("dialog", { name: "Call with Mei Chen" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator("canvas.call-video-canvas")).toBeVisible();
+      await expect
+        .poll(() => dialog.locator("canvas.call-video-canvas").evaluate((el) => el.width))
+        .toBeGreaterThan(0);
+      await expect
+        .poll(() => dialog.locator("video.call-local-video").evaluate((v) => v.readyState))
+        .toBeGreaterThanOrEqual(2);
+    },
+  },
+  {
+    name: "call-conference-grid",
+    route: "chat",
+    description: "An active group video conference in the Theater overlay with multi-participant tiles, mute/unknown indicators and Invite action.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
+    prepare: async ({ page }) => {
+      const cover = await readFile(new URL("../../../docs/demo/gallery/fixtures/media/afternoon-walk.jpg", import.meta.url));
+      const remoteTrack = {
+        id: 31,
+        generation: 1,
+        media: "video",
+        direction: "receive",
+        participantId: "p-mei",
+        format: { codec: "jpeg", mode: "transcoded", maxWidth: 640, maxHeight: 480, maxFps: 15 },
+        active: true,
+      };
+      await prepareCallScene(page, {
+        videoTracks: [remoteTrack],
+        mediaFrames: [encodeWxcmJpeg(31, 1, cover)],
+        onConferenceStart: (msg) => ({
+          callId: "conf-scene-1",
+          revision: 2,
+          kind: "conference",
+          callType: "video",
+          direction: "outgoing",
+          state: "connected",
+          ownedByThisClient: true,
+          groupId: msg.target.groupId,
+          participants: [
+            { participantId: "p-self", contactId: "sim_main", membership: "joined", microphoneEnabled: true, cameraEnabled: true },
+            { participantId: "p-mei", contactId: "sim_mei", membership: "joined", microphoneEnabled: true, cameraEnabled: true },
+            { participantId: "p-daniel", contactId: "sim_daniel", membership: "joined", microphoneEnabled: false, cameraEnabled: false },
+            { participantId: "p-guest", contactId: "sim_guest", membership: "invited" },
+          ],
+          controls: [],
+        }),
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Start group video call" })).toBeEnabled();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Start group video call" }).click();
+      const picker = page.getByRole("dialog", { name: "Call Weekend trip" });
+      await expect(picker).toBeVisible();
+      await picker.getByRole("checkbox", { name: "Select Mei Chen" }).check();
+      await picker.getByRole("checkbox", { name: "Select Daniel Park" }).check();
+      await picker.getByRole("button", { name: "Start group video call" }).click();
+      const dialog = page.getByRole("dialog", { name: "Call with Weekend trip" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator(".call-tile")).toHaveCount(4);
+      await expect(dialog.locator(".call-self-view")).toHaveCount(0);
+      await expect(dialog.getByRole("button", { name: "Invite people" })).toBeVisible();
+      await expect(dialog.locator("canvas.call-video-canvas")).toBeVisible();
+      await expect
+        .poll(() => dialog.locator("canvas.call-video-canvas").evaluate((el) => el.width))
+        .toBeGreaterThan(0);
+      await expect
+        .poll(() => dialog.locator(".call-tile.is-self video.call-local-video").evaluate((v) => v.readyState))
+        .toBeGreaterThanOrEqual(2);
+    },
+  },
+  {
+    name: "call-group-picker",
+    route: "chat",
+    description: "A group chat with an active conference join bar below the header and the group call invitee picker modal open.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
+    prepare: async ({ page, world }) => {
+      await prepareCallScene(page, {
+        conferenceInvitations: [
+          {
+            invitationId: "inv-scene-1",
+            revision: 1,
+            groupId: world.group,
+            callerId: "sim_mei",
+          },
+        ],
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("region", { name: "Group call in progress" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Join audio" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Start group voice call" }).click();
+      const picker = page.getByRole("dialog", { name: "Call Weekend trip" });
+      await expect(picker).toBeVisible();
+      await picker.getByRole("checkbox", { name: "Select Mei Chen" }).check();
+    },
+  },
+  {
+    name: "call-passive-observer",
+    route: "chat",
+    description: "A direct chat while another client owns an active call on the account, showing the passive notice and disabled call buttons.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await prepareCallScene(page, {
+        availability: { busy: true, ownedByThisClient: false },
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByText("Call active in another client")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Voice call", exact: true })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Video call", exact: true })).toBeDisabled();
+    },
+  },
+  {
+    name: "support-prompt",
+    route: "chat",
+    description: "The top-right check-in card over a direct chat asking whether the user is enjoying Agent WeChat.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await page.addInitScript(() => {
+        globalThis.__agentWechatSupportPromptPreview = "ask";
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("region", { name: "Feedback and support" })).toBeVisible();
+      await expect(page.getByText("Enjoying Agent WeChat?")).toBeVisible();
+    },
+  },
+  {
+    name: "support-prompt-star",
+    route: "chat",
+    description: "The positive follow-up step inviting the user to star Agent WeChat on GitHub or mark it as already starred.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await page.addInitScript(() => {
+        globalThis.__agentWechatSupportPromptPreview = "ask";
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Yes, it’s great" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Yes, it’s great" }).click();
+      await expect(page.getByRole("link", { name: "Star on GitHub" })).toBeVisible();
+    },
+  },
+  {
+    name: "support-prompt-issue",
+    route: "chat",
+    description: "The issue follow-up step linking to a GitHub bug report pre-filled with app version and platform.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await page.addInitScript(() => {
+        globalThis.__agentWechatSupportPromptPreview = "ask";
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Needs work" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Needs work" }).click();
+      await expect(page.getByRole("link", { name: "Open GitHub Issue" })).toBeVisible();
+    },
+  },
+);

@@ -19,6 +19,11 @@ fn label(username: &str) -> &str {
 }
 pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<Vec<u8>> {
     let group = username.ends_with("@chatroom");
+    let (remark, privacy) = if group {
+        (String::new(), 0)
+    } else {
+        super::contacts::settings(db, account, username)?
+    };
     let pinned: bool = db
         .query_row(
             "SELECT pinned FROM thread_pins WHERE account=?1 AND username=?2",
@@ -45,29 +50,35 @@ pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<
                     )
                     .optional()?
                     .unwrap_or(false);
-                1 | if muted { 0x200 } else { 0 }
+                1 | if muted { 0x200 } else { 0 } | privacy
             }) | if pinned { 0x800 } else { 0 },
         ),
         p::uint(82, u64::MAX),
         p::uint(83, 0),
     ];
     let name = if group {
-        let (name, muted, joined): (String, bool, bool) = db.query_row(
-            "SELECT name,muted,joined FROM groups WHERE account=?1 AND room=?2",
+        let (name, muted, joined, version): (String, bool, bool, u32) = db.query_row(
+            "SELECT name,muted,joined,version FROM groups WHERE account=?1 AND room=?2",
             params![account, username],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         fields.extend([
             p::uint(17, u64::from(!muted)),
             p::uint(85, if joined { 1 } else { 2 }),
         ]);
+        // Member (53) and detail (64) versions announce a change that the hub
+        // refreshes. A group nobody else has changed carries neither.
+        if version > 1 {
+            fields.extend([p::uint(53, version.into()), p::uint(64, version.into())]);
+        }
         name
     } else {
         label(username).into()
     };
-    for n in [3, 4, 10, 11, 12] {
+    for n in [3, 4, 11, 12] {
         fields.push(p::bytes(n, &p::bytes(1, b"")));
     }
+    fields.push(p::bytes(10, &p::bytes(1, remark.as_bytes())));
     for n in [5, 9, 13, 14] {
         fields.push(p::uint(n, 0));
     }
@@ -264,7 +275,8 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
                     let flag = p::scalar(&payload, 8)?;
                     let group = room.ends_with("@chatroom");
                     ensure!(
-                        flag & !(0x200 | 0x800) == if group { 2 } else { 1 },
+                        flag & !(0x200 | 0x800 | super::contacts::PRIVACY_MASKS)
+                            == if group { 2 } else { 1 },
                         "invalid_simulator_contact_flags"
                     );
                     if group
@@ -344,10 +356,10 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
 pub(super) fn roster(db: &Connection, session: &Session, room: &str) -> Result<Vec<u8>> {
     check_session(db, session)?;
     validate_destination(db, &session.account, room)?;
-    let (raw, my_name): (String, String) = db.query_row(
-        "SELECT members,my_name FROM groups WHERE account=?1 AND room=?2",
+    let (raw, my_name, version): (String, String, u32) = db.query_row(
+        "SELECT members,my_name,version FROM groups WHERE account=?1 AND room=?2",
         params![session.account, room],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let mut members: Vec<String> = serde_json::from_str(&raw)?;
     members.push(own(&session.account));
@@ -355,27 +367,20 @@ pub(super) fn roster(db: &Connection, session: &Session, room: &str) -> Result<V
     let mut fields = vec![
         p::bytes(1, &p::uint(1, 0)),
         p::bytes(2, room.as_bytes()),
-        p::uint(3, 1),
+        p::uint(3, version.into()),
         p::bytes(5, own(&session.account).as_bytes()),
         p::uint(6, members.len() as u64),
     ];
     for member in members {
-        data.push(p::bytes(
-            2,
-            &p::message(&[
-                p::bytes(1, member.as_bytes()),
-                p::bytes(2, label(&member).as_bytes()),
-                p::bytes(
-                    3,
-                    if member == own(&session.account) {
-                        my_name.as_bytes()
-                    } else {
-                        b""
-                    },
-                ),
-                p::uint(6, 0),
-            ])?,
-        ));
+        let mut member_fields = vec![
+            p::bytes(1, member.as_bytes()),
+            p::bytes(2, label(&member).as_bytes()),
+        ];
+        if member == own(&session.account) && !my_name.is_empty() {
+            member_fields.push(p::bytes(3, my_name.as_bytes()));
+        }
+        member_fields.push(p::uint(6, 0));
+        data.push(p::bytes(2, &p::message(&member_fields)?));
         fields.push(p::bytes(7, &p::bytes(1, member.as_bytes())));
     }
     fields.push(p::bytes(4, &p::message(&data)?));
@@ -384,15 +389,15 @@ pub(super) fn roster(db: &Connection, session: &Session, room: &str) -> Result<V
 pub(super) fn detail(db: &Connection, session: &Session, room: &str) -> Result<Vec<u8>> {
     check_session(db, session)?;
     validate_destination(db, &session.account, room)?;
-    let announcement: String = db.query_row(
-        "SELECT announcement FROM groups WHERE account=?1 AND room=?2",
+    let (announcement, version): (String, u32) = db.query_row(
+        "SELECT announcement,version FROM groups WHERE account=?1 AND room=?2",
         params![session.account, room],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     p::message(&[
         p::bytes(1, &p::int32(1, 0)),
         p::bytes(2, announcement.as_bytes()),
-        p::uint(3, 1),
+        p::uint(3, version.into()),
         p::bytes(4, own(&session.account).as_bytes()),
         p::uint(5, clock(db)?.into()),
     ])

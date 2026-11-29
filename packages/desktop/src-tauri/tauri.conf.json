@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AgentWechat",
   "mainBinaryName": "agent-wechat",
-  "version": "2.6.0",
+  "version": "3.3.0",
   "identifier": "io.github.thisnick.agent-wechat",
   "build": {
     "beforeBuildCommand": "pnpm --filter @agent-wechat/client-ui build",
@@ -44,7 +44,8 @@
     ],
     "resources": {
       "resources/": "resources/",
-      "sounds/AgentWechatSoftPair.wav": "AgentWechatSoftPair.wav"
+      "sounds/AgentWechatSoftPair.wav": "AgentWechatSoftPair.wav",
+      "sounds/AgentWechatSoftRing.wav": "AgentWechatSoftRing.wav"
     },
     "category": "SocialNetworking",
     "shortDescription": "WeChat desktop client and local agent-wechat hub",

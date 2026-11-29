@@ -70,17 +70,34 @@ pub(super) async fn prepare(
     else {
         return Ok(IncomingPreparation::Ignored);
     };
+    let is_video = invite.room_type == Some(1);
+    let call_type = if is_video {
+        CallType::Video
+    } else {
+        CallType::Voice
+    };
     let (mailbox, commands) = Mailbox::new(room, room_key, member);
     let (audio, receive_audio) = mpsc::sync_channel(32);
+    let (video, receive_video) = mpsc::sync_channel(8);
+    let (video_keyframe_requests, keyframe_rx) = mpsc::sync_channel(8);
     let worker = Arc::new(Worker {
         identity: request.identity.clone(),
         peer_id: request.notification.caller_username.clone(),
+        call_type,
         lease: request.notification.lease.clone(),
         account_lease: std::sync::OnceLock::new(),
         stop: AtomicBool::new(false),
         media_stop: AtomicBool::new(false),
         locally_closed: AtomicBool::new(false),
         generation: AtomicU32::new(1),
+        video_generation: AtomicU32::new(1),
+        muted: AtomicBool::new(false),
+        camera_enabled: AtomicBool::new(false),
+        initial_camera_off_pending: AtomicBool::new(false),
+        initial_camera_off_deadlines: Mutex::new(None),
+        rx_video_packets_seen: Arc::new(AtomicBool::new(false)),
+        rx_video_keyframe_seen: Arc::new(AtomicBool::new(false)),
+        joined_commands_ready: AtomicBool::new(false),
         submission: SendAdmission::default(),
         metrics: MediaMetrics::default(),
         mutations_submitted: AtomicBool::new(false),
@@ -88,7 +105,10 @@ pub(super) async fn prepare(
         conference: None,
         conference_start: None,
         conference_commands: Mutex::new(std::collections::VecDeque::new()),
+        direct_commands: Mutex::new(std::collections::VecDeque::new()),
         audio,
+        video,
+        video_keyframe_requests,
         done: Mutex::new(None),
         notify: Notify::new(),
     });
@@ -124,6 +144,8 @@ pub(super) async fn prepare(
                     mailbox,
                     commands,
                     receive_audio,
+                    receive_video,
+                    keyframe_rx,
                     prepared.clone(),
                     runtime,
                 )?
@@ -206,6 +228,8 @@ struct Actor {
     mailbox: Arc<Mailbox>,
     commands: Receiver<Command>,
     audio: Option<Receiver<QueuedAudio>>,
+    video: Option<Receiver<QueuedVideo>>,
+    keyframe_rx: Option<Receiver<u32>>,
     prepared: PreparationReply,
     transport: FencedTransport,
     state: AccountState,
@@ -213,8 +237,10 @@ struct Actor {
     tasks: Tasks,
     session: Option<NativeIncomingSession>,
     sink: Option<BackendSink>,
+    preconnect: Option<PreconnectHandle>,
     media: Option<thread::JoinHandle<Result<()>>>,
     joined_deadline: Option<Instant>,
+    last_av_ts: u64,
     ignored_cancellations: u64,
 }
 impl Actor {
@@ -226,6 +252,8 @@ impl Actor {
         mailbox: Arc<Mailbox>,
         commands: Receiver<Command>,
         audio: Receiver<QueuedAudio>,
+        video: Receiver<QueuedVideo>,
+        keyframe_rx: Receiver<u32>,
         prepared: PreparationReply,
         runtime: tokio::runtime::Handle,
     ) -> Result<Self> {
@@ -269,6 +297,8 @@ impl Actor {
             mailbox,
             commands,
             audio: Some(audio),
+            video: Some(video),
+            keyframe_rx: Some(keyframe_rx),
             prepared,
             transport,
             state,
@@ -276,8 +306,10 @@ impl Actor {
             tasks: Tasks::new()?,
             session: None,
             sink: None,
+            preconnect: None,
             media: None,
             joined_deadline: None,
+            last_av_ts: 0,
             ignored_cancellations: 0,
         })
     }
@@ -288,25 +320,64 @@ impl Actor {
         let NotificationPayload::Invite(invite) = &self.request.notification.control.payload else {
             bail!("Incoming invitation unavailable")
         };
-        let offer = VoiceOffer::from_owned_random(
-            self.state.device.client_version,
-            crypto::random::<32>()?,
-        )?;
-        let mut parameters = independent_voice_parameters()?;
+        let is_video = self.worker.call_type == CallType::Video;
+        let (offer, mut parameters) = if is_video {
+            (
+                VoiceOffer::from_owned_random_video(
+                    self.state.device.client_version,
+                    crypto::random::<32>()?,
+                    VideoOfferOptions::default(),
+                )?,
+                independent_video_parameters(false)?,
+            )
+        } else {
+            (
+                VoiceOffer::from_owned_random(
+                    self.state.device.client_version,
+                    crypto::random::<32>()?,
+                )?,
+                independent_voice_parameters()?,
+            )
+        };
         parameters.apply_offer(&offer);
-        let session = NativeIncomingSession::authenticate(
-            &self.transport,
-            &mut self.state,
-            self.authority,
-            self.tasks.host,
-            crypto::random::<32>()?,
-            parameters,
-            invite,
-            &self.request.notification.caller_username,
-        );
+        let account = &self.worker.lease.authority().account_id;
+        let cached = self.inner.cached_app_session(account, self.authority);
+        let cached_app = cached.is_some();
+        let timing = call_timing_enabled();
+        let auth_started = (timing && !cached_app).then(Instant::now);
+        let session = match cached {
+            Some(app) => NativeIncomingSession::from_authenticated(
+                &self.state,
+                self.authority,
+                app,
+                parameters,
+                invite,
+                &self.request.notification.caller_username,
+            ),
+            None => NativeIncomingSession::authenticate(
+                &self.transport,
+                &mut self.state,
+                self.authority,
+                self.tasks.host,
+                crypto::random::<32>()?,
+                parameters,
+                invite,
+                &self.request.notification.caller_username,
+            ),
+        };
+        let auth_ms = auth_started.map_or(0, |start| start.elapsed().as_millis());
         match session {
-            Ok(session) => self.session = Some(session),
+            Ok(session) => {
+                if !cached_app {
+                    self.inner
+                        .store_app_session(&self.worker.lease, session.app_session().clone());
+                }
+                self.session = Some(session);
+            }
             Err(error) => {
+                if timing {
+                    eprintln!("[wechat-call-timing] incoming cached_app={cached_app} auth={auth_ms}ms ack=0ms");
+                }
                 if self.drain_commands()? {
                     return Ok(());
                 }
@@ -316,6 +387,7 @@ impl Actor {
         if self.drain_commands()? {
             return Ok(());
         }
+        let ack_started = timing.then(Instant::now);
         let ack = self
             .session
             .as_mut()
@@ -326,6 +398,10 @@ impl Actor {
                 self.authority,
                 self.tasks.next()?,
             );
+        if let Some(start) = ack_started {
+            let ack_ms = start.elapsed().as_millis();
+            eprintln!("[wechat-call-timing] incoming cached_app={cached_app} auth={auth_ms}ms ack={ack_ms}ms");
+        }
         if let Err(error) = ack {
             if error.is::<CallRpcNotSubmitted>() && self.drain_commands()? {
                 return Ok(());
@@ -343,6 +419,7 @@ impl Actor {
             reply_prepared(&self.prepared, IncomingPreparation::Acked),
             "Incoming preparation receiver closed"
         );
+        self.start_preconnect();
         // Give the offered client a chance to answer before a blocking poll
         // starts. The actor still serializes Join, cancellation and LiveSync.
         let wait = FIRST_ANSWER_WINDOW.min(
@@ -383,8 +460,41 @@ impl Actor {
                     }
                     return Err(error);
                 }
-                if self.media.is_some() && self.worker.media_stop.load(Ordering::Acquire) {
-                    return self.exit();
+                if self.media.is_some() {
+                    if self.worker.media_stop.load(Ordering::Acquire) {
+                        return self.exit();
+                    }
+                    self.worker
+                        .joined_commands_ready
+                        .store(true, Ordering::Release);
+                    let transport = &self.transport;
+                    let state = &mut self.state;
+                    let authority = self.authority;
+                    let tasks = &mut self.tasks;
+                    let session = self.session.as_mut().expect("incoming session");
+                    let worker = &self.worker;
+                    let is_video = self.worker.call_type == CallType::Video;
+                    let last_av_ts = &mut self.last_av_ts;
+                    drain_direct_switch_av(worker, &mut |cam| {
+                        let mic = !worker.muted.load(Ordering::Acquire);
+                        let cam = is_video && cam;
+                        let now = u64::try_from(
+                            SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros(),
+                        )?;
+                        *last_av_ts = last_av_ts.saturating_add(1).max(now);
+                        self.inner.invalidate_app_session_on_error(
+                            &worker.lease.authority().account_id,
+                            session.switch_av(
+                                transport,
+                                state,
+                                authority,
+                                mic,
+                                cam,
+                                *last_av_ts,
+                                tasks.next()?,
+                            ),
+                        )
+                    })?;
                 }
             } else {
                 // No controller owns an unanswered offer. Neither local expiry
@@ -515,6 +625,14 @@ impl Actor {
             }
         }
         let progress = result?;
+        if let (Some(sink), Some(code)) = (
+            self.sink.as_ref(),
+            self.session
+                .as_ref()
+                .and_then(|session| session.peer_member_status()),
+        ) {
+            let _ = self.transport.runtime.block_on(sink.peer_status(code));
+        }
         if matches!(progress, SyncProgress::MediaReady) {
             if let (Some(sink), Some(muted)) = (
                 self.sink.as_ref(),
@@ -523,6 +641,14 @@ impl Actor {
                     .and_then(|session| session.peer_microphone_muted()),
             ) {
                 let _ = self.transport.runtime.block_on(sink.peer_microphone(muted));
+            }
+            if let (Some(sink), Some(camera)) = (
+                self.sink.as_ref(),
+                self.session
+                    .as_ref()
+                    .and_then(|session| session.peer_camera_enabled()),
+            ) {
+                let _ = self.transport.runtime.block_on(sink.peer_camera(camera));
             }
         }
         Ok(matches!(progress, SyncProgress::Terminal(_)))
@@ -630,6 +756,7 @@ impl Actor {
                 && cancel.member_id == invite.member_id
         };
         if ended {
+            self.abort_preconnect();
             self.worker.media_stop.store(true, Ordering::Release);
             Ok(IncomingCancellation::Ended)
         } else {
@@ -645,7 +772,7 @@ impl Actor {
             request.ticket.identity() == self.worker.identity
                 && request.ticket.authority() == self.worker.lease.authority()
                 && request.peer_id == self.request.notification.caller_username
-                && request.call_type == crate::call_types::CallType::Voice
+                && request.call_type == self.worker.call_type
                 && self.worker.authorized(),
             "Incoming winner identity mismatch"
         );
@@ -661,15 +788,45 @@ impl Actor {
                         && !self.worker.stop.load(Ordering::Acquire),
                     "Incoming Answer admission revoked"
                 );
+                self.worker.muted.store(request.muted, Ordering::Release);
+                self.worker
+                    .camera_enabled
+                    .store(request.camera_enabled, Ordering::Release);
+                let join_camera = if self.worker.call_type == CallType::Video {
+                    if !request.camera_enabled {
+                        // Direct video rooms must join with the video status bit set so the
+                        // relay forwards initial keyframe requests and the caller enters
+                        // normal video recovery; SwitchAV clears the camera bit once media
+                        // starts flowing or after the startup grace window.
+                        self.worker.schedule_initial_camera_off();
+                    }
+                    true
+                } else {
+                    request.camera_enabled
+                };
                 self.transport.admission = ControlAdmission::Owner(sink.clone());
                 self.sink = Some(sink);
-                let result = self.session.as_mut().expect("incoming session").accept(
-                    &self.transport,
-                    &mut self.state,
-                    self.authority,
-                    self.tasks.next()?,
+                // Answer retires the pre-answer offer guard while Join is in flight;
+                // keep the pre-connected relay socket alive and draining seq=0 packets
+                // until start_media claims it or Join fails.
+                if let Some(pre) = self.preconnect.as_ref() {
+                    pre.mark_answering();
+                }
+                let result = self.inner.invalidate_app_session_on_error(
+                    &self.worker.lease.authority().account_id,
+                    self.session
+                        .as_mut()
+                        .expect("incoming session")
+                        .accept_with_camera(
+                            &self.transport,
+                            &mut self.state,
+                            self.authority,
+                            join_camera,
+                            self.tasks.next()?,
+                        ),
                 );
                 if let Err(error) = result {
+                    self.abort_preconnect();
                     if error.is::<UnsupportedCallMedia>() && self.phase() == IncomingPhase::Joined {
                         self.exit()?;
                         return Ok(BackendOutcome::Ended);
@@ -680,6 +837,7 @@ impl Actor {
                     return Err(error);
                 }
                 if let Err(error) = self.register_member() {
+                    self.abort_preconnect();
                     let stale_binding = error
                         .downcast_ref::<CallServiceError>()
                         .is_some_and(|error| error.0 == CallErrorCode::Stale);
@@ -705,16 +863,20 @@ impl Actor {
                 Ok(BackendOutcome::Admitted)
             }
             Operation::Reject => {
+                self.abort_preconnect();
                 ensure!(
                     sink.is_terminal_current(),
                     "Incoming Reject admission revoked"
                 );
                 self.transport.admission = ControlAdmission::Terminal(sink);
-                let result = self.session.as_mut().expect("incoming session").reject(
-                    &self.transport,
-                    &mut self.state,
-                    self.authority,
-                    self.tasks.next()?,
+                let result = self.inner.invalidate_app_session_on_error(
+                    &self.worker.lease.authority().account_id,
+                    self.session.as_mut().expect("incoming session").reject(
+                        &self.transport,
+                        &mut self.state,
+                        self.authority,
+                        self.tasks.next()?,
+                    ),
                 );
                 if let Err(error) = result {
                     if error.is::<CallRpcNotSubmitted>() && self.drain_commands()? {
@@ -727,6 +889,85 @@ impl Actor {
             _ => bail!("Unsupported incoming owner operation"),
         }
     }
+    fn start_preconnect(&mut self) {
+        if self.preconnect.is_some() || self.phase() != IncomingPhase::Acknowledged {
+            return;
+        }
+        let video_trace = std::env::var("WX_CALL_VIDEO_TRACE").as_deref() == Ok("1");
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let candidates = match session.ringing_relay_candidates() {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                if video_trace {
+                    eprintln!(
+                        "[wechat-call-video] incoming relay preconnect candidates err: {error:#}"
+                    );
+                }
+                return;
+            }
+        };
+        if candidates.is_empty() {
+            if video_trace {
+                eprintln!(
+                    "[wechat-call-video] incoming relay preconnect skipped: 0 ack candidates"
+                );
+            }
+            return;
+        }
+        let (connection_index, udp_index) = super::media::select_relay_indices(&candidates);
+        let target = match session.ringing_relay_target(
+            &self.state,
+            self.authority,
+            connection_index,
+            udp_index,
+        ) {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                if video_trace {
+                    eprintln!(
+                        "[wechat-call-video] incoming relay preconnect skipped: target unavailable (candidates={})",
+                        candidates.len()
+                    );
+                }
+                return;
+            }
+            Err(error) => {
+                if video_trace {
+                    eprintln!(
+                        "[wechat-call-video] incoming relay preconnect target err: {error:#}"
+                    );
+                }
+                return;
+            }
+        };
+        let guard = self.request.guard.clone();
+        self.preconnect =
+            PreconnectHandle::start(&self.worker, target, "incoming", move |answering| {
+                answering || guard.is_current()
+            });
+    }
+
+    fn take_matching_preconnected_relay(
+        &mut self,
+        candidates: &[(usize, usize, std::net::SocketAddr)],
+        own_member: u16,
+    ) -> Option<PreconnectedRelay> {
+        let pre = self.preconnect.take()?;
+        let endpoint_matches = candidates
+            .iter()
+            .any(|&(_, _, ep)| ep == pre.target.endpoint);
+        if pre.target.own_member != own_member || !endpoint_matches {
+            return None;
+        }
+        pre.claim(INCOMING_PRECONNECT_HANDOFF_WAIT)
+    }
+
+    fn abort_preconnect(&mut self) {
+        drop(self.preconnect.take());
+    }
+
     fn start_media(&mut self) -> Result<()> {
         if self.media.is_some() {
             return Ok(());
@@ -740,14 +981,71 @@ impl Actor {
             sink.is_current() && self.worker.current(),
             "Incoming media admission revoked"
         );
-        let media = session.take_media(&self.state, self.authority, 0, 0)?;
+        let (candidates, own_member) = {
+            let session = self.session.as_ref().context("Missing incoming session")?;
+            (
+                session.relay_candidates()?,
+                session.room().own_member as u16,
+            )
+        };
+        let preconnected = self.take_matching_preconnected_relay(&candidates, own_member);
+        let (connection_index, udp_index) = preconnected
+            .as_ref()
+            .and_then(|ready| {
+                candidates
+                    .iter()
+                    .find(|&&(_, _, ep)| ep == ready.endpoint())
+                    .map(|&(c, u, _)| (c, u))
+            })
+            .unwrap_or_else(|| super::media::select_relay_indices(&candidates));
+        if std::env::var("WX_CALL_VIDEO_TRACE").as_deref() == Ok("1") {
+            let listed: Vec<String> = candidates
+                .iter()
+                .map(|(c, u, ep)| format!("{c}/{u}={ep}"))
+                .collect();
+            eprintln!(
+                "[wechat-call-video] join relay candidates={} selected={connection_index}/{udp_index} preconnected={} list=[{}]",
+                candidates.len(),
+                preconnected.is_some(),
+                listed.join(",")
+            );
+        }
+        let session = self.session.as_mut().context("Missing incoming session")?;
+        let media = session.take_media(&self.state, self.authority, connection_index, udp_index)?;
+        if let Some(code) = session.peer_member_status() {
+            let _ = self.transport.runtime.block_on(sink.peer_status(code));
+        }
         if let Some(muted) = session.peer_microphone_muted() {
             let _ = self.transport.runtime.block_on(sink.peer_microphone(muted));
+        }
+        if let Some(camera) = session.peer_camera_enabled() {
+            let _ = self.transport.runtime.block_on(sink.peer_camera(camera));
         }
         let audio = self
             .audio
             .take()
             .context("Incoming audio already consumed")?;
+        let video = self.video.take();
+        let keyframe_rx = self
+            .keyframe_rx
+            .take()
+            .context("Incoming keyframe receiver already consumed")?;
+        let is_video = self.worker.call_type == CallType::Video;
+        if is_video {
+            self.worker.arm_initial_camera_off(
+                self.inner.config.direct_camera_off_grace,
+                self.inner.config.direct_camera_off_recovery_grace,
+            );
+        }
+        if self.worker.muted.load(Ordering::Acquire) {
+            if let Ok(mut queue) = self.worker.direct_commands.lock() {
+                let (reply, _) = oneshot::channel();
+                queue.push_back(DirectCommand {
+                    sets_camera: false,
+                    reply,
+                });
+            }
+        }
         let config = self.inner.config.clone();
         let worker = self.worker.clone();
         let runtime = self.transport.runtime.clone();
@@ -755,7 +1053,17 @@ impl Actor {
             thread::Builder::new()
                 .name("wechat-call-media".into())
                 .spawn(move || {
-                    let result = run_media(&config, &worker, media, audio, &sink, &runtime);
+                    let result = super::media::run_with_preconnected_relay(
+                        &config,
+                        &worker,
+                        media,
+                        audio,
+                        is_video.then_some(video).flatten(),
+                        keyframe_rx,
+                        preconnected,
+                        &sink,
+                        &runtime,
+                    );
                     worker.media_stop.store(true, Ordering::Release);
                     result
                 })?,
@@ -763,24 +1071,36 @@ impl Actor {
         Ok(())
     }
     fn stop_media(&mut self) {
+        self.abort_preconnect();
         if let Some(sink) = &self.sink {
             let _ = self.transport.runtime.block_on(sink.ending());
         }
         self.worker.media_stop.store(true, Ordering::Release);
         if let Some(media) = self.media.take() {
-            let failed = media.join().map_or(true, |result| result.is_err());
-            if failed {
-                let _ = self.core.store.put_runtime(
-                    &self.worker.lease.authority().account_id,
-                    &format!("call-media-error:{}", self.worker.identity.call_id()),
-                    b"media_failed",
-                );
+            match media.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = record_media_failure(
+                        &self.core,
+                        &self.worker.lease.authority().account_id,
+                        self.worker.identity.call_id(),
+                        &self.worker,
+                        &error,
+                    );
+                }
+                Err(_) => {
+                    let _ = self.core.store.put_runtime(
+                        &self.worker.lease.authority().account_id,
+                        &format!("call-media-error:{}", self.worker.identity.call_id()),
+                        b"media_failed",
+                    );
+                }
             }
         }
     }
     fn finish_remote(&mut self) -> Result<()> {
         self.stop_media();
-        match self.phase() {
+        let result = match self.phase() {
             IncomingPhase::Finished => Ok(()),
             IncomingPhase::TerminalPending => self
                 .session
@@ -794,11 +1114,14 @@ impl Actor {
                     false,
                 ),
             _ => bail!("Incoming terminal context unavailable"),
-        }
+        };
+        self.inner
+            .invalidate_app_session_on_error(&self.worker.lease.authority().account_id, result)
     }
     fn exit(&mut self) -> Result<()> {
         self.stop_media();
-        self.session
+        let result = self
+            .session
             .as_mut()
             .context("Missing incoming session")?
             .exit(
@@ -807,7 +1130,9 @@ impl Actor {
                 self.authority,
                 self.tasks.next()?,
                 false,
-            )
+            );
+        self.inner
+            .invalidate_app_session_on_error(&self.worker.lease.authority().account_id, result)
     }
 }
 impl Drop for Actor {

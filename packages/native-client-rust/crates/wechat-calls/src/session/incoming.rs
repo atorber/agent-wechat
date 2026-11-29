@@ -2,7 +2,10 @@
 //! and retains the live carrier and grants the broker winner before `accept`.
 
 use super::*;
-use wechat_protocol::calls::incoming::{CancelNotification, InviteNotification};
+use wechat_protocol::calls::{
+    incoming::{CancelNotification, InviteNotification},
+    relay::RelayTarget,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IncomingPhase {
@@ -21,9 +24,10 @@ struct Invite {
     caller_openid: Vec<u8>,
     callee_openid: Vec<u8>,
     caller_member: Option<u16>,
+    video_mode: bool,
 }
 
-/// One incoming direct voice call. ACK is ringing setup, not acceptance. Only
+/// One incoming direct voice or video call. ACK is ringing setup, not acceptance. Only
 /// the embedding broker's winning owner may request Join. These methods do not
 /// verify carrier freshness, consume account sync, retry or create history.
 pub struct NativeIncomingSession {
@@ -35,11 +39,52 @@ pub struct NativeIncomingSession {
     reject_spent: bool,
 }
 impl NativeIncomingSession {
+    /// True when the incoming offer is a video call (`room_type = 1`).
+    pub fn is_video(&self) -> bool {
+        self.invite.video_mode
+    }
+    /// Latest authenticated signaling status code reported for the remote caller.
+    pub fn peer_member_status(&self) -> Option<u32> {
+        self.base.peer_member_status()
+    }
     /// Current remote microphone state from the authenticated AV snapshot.
     pub fn peer_microphone_muted(&self) -> Option<bool> {
         (self.phase == IncomingPhase::Joined)
             .then(|| self.base.peer_microphone_muted())
             .flatten()
+    }
+    /// Current remote camera state from the authenticated AV snapshot.
+    pub fn peer_camera_enabled(&self) -> Option<bool> {
+        (self.phase == IncomingPhase::Joined)
+            .then(|| self.base.peer_camera_enabled())
+            .flatten()
+    }
+    /// Submit a direct-call `SwitchAV` (`3197`) request toggling local microphone
+    /// and/or camera status while joined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_av(
+        &mut self,
+        client: &impl PersonalTransport,
+        state: &mut AccountState,
+        current: AppAuthority,
+        microphone_enabled: bool,
+        camera_enabled: bool,
+        timestamp: u64,
+        tasks: TaskIds,
+    ) -> Result<()> {
+        ensure!(
+            self.phase == IncomingPhase::Joined,
+            "Incoming SwitchAV unavailable"
+        );
+        self.base.switch_av(
+            client,
+            state,
+            current,
+            microphone_enabled,
+            camera_enabled,
+            timestamp,
+            tasks,
+        )
     }
     /// Call only after a current account-owned live notification has been
     /// retained and a listening controller has reserved the global call slot.
@@ -54,16 +99,49 @@ impl NativeIncomingSession {
         notification: &InviteNotification,
         expected_caller: &str,
     ) -> Result<Self> {
+        let invite = Self::prepare_invite(state, &mut parameters, notification, expected_caller)?;
+        let base = NativePersonalSession::authenticate(
+            client, state, authority, host_task, device32, parameters,
+        )?;
+        Ok(Self::with_base(base, invite))
+    }
+
+    /// Prepare an incoming call using an already verified app identity.
+    pub fn from_authenticated(
+        state: &AccountState,
+        authority: AppAuthority,
+        app: AppSession,
+        mut parameters: VoiceParameters,
+        invite: &InviteNotification,
+        caller: &str,
+    ) -> Result<Self> {
+        let invite = Self::prepare_invite(state, &mut parameters, invite, caller)?;
+        let base = NativePersonalSession::from_authenticated(state, authority, app, parameters)?;
+        Ok(Self::with_base(base, invite))
+    }
+
+    /// The verified app identity used by this incoming call.
+    pub fn app_session(&self) -> &AppSession {
+        self.base.app_session()
+    }
+
+    fn prepare_invite(
+        state: &AccountState,
+        parameters: &mut VoiceParameters,
+        notification: &InviteNotification,
+        expected_caller: &str,
+    ) -> Result<Invite> {
         ensure!(
             notification.unknown_fields.is_empty(),
             "Unknown incoming invitation fields"
         );
         ensure!(
-            notification.room_type == Some(2)
+            matches!(notification.room_type, Some(1 | 2))
                 && notification.app_id.as_deref() == Some("wechat")
                 && notification.sub_app_id.as_deref() == Some("voip-2p"),
             "Unsupported incoming call family"
         );
+        let video_mode = notification.room_type == Some(1);
         ensure!(
             notification.callee_username.as_deref() == Some(state.own_username.as_str())
                 && notification.caller_username.as_deref() == Some(expected_caller)
@@ -135,33 +213,37 @@ impl NativeIncomingSession {
                 "Incoming member collision"
             );
         }
-        let mut base = NativePersonalSession::authenticate(
-            client, state, authority, host_task, device32, parameters,
-        )?;
+        Ok(Invite {
+            room,
+            caller: expected_caller.to_owned(),
+            caller_openid,
+            callee_openid,
+            caller_member,
+            video_mode,
+        })
+    }
+
+    fn with_base(mut base: NativePersonalSession, invite: Invite) -> Self {
         base.control = Some(PersonalControl {
-            identity: room,
-            peer: expected_caller.to_owned(),
+            identity: invite.room,
+            peer: invite.caller.clone(),
             origin: ControlOrigin::Incoming,
+            peer_status: None,
             peer_joined: None,
             terminal: None,
             invitation_pending: false,
             pending_recipients: vec![],
         });
         base.phase = PersonalPhase::Ringing;
-        Ok(Self {
+        base.video_mode = invite.video_mode;
+        Self {
             base,
-            invite: Invite {
-                room,
-                caller: expected_caller.to_owned(),
-                caller_openid,
-                callee_openid,
-                caller_member,
-            },
+            invite,
             phase: IncomingPhase::Invited,
             ack_spent: false,
             join_spent: false,
             reject_spent: false,
-        })
+        }
     }
     pub fn phase(&self) -> IncomingPhase {
         self.phase
@@ -205,9 +287,17 @@ impl NativeIncomingSession {
         state: &mut AccountState,
         tasks: TaskIds,
     ) -> Result<()> {
-        let request = personal::acknowledge_voice(
+        let mode = if self.invite.video_mode {
+            personal::CallMediaMode::Video {
+                camera_enabled: true,
+            }
+        } else {
+            personal::CallMediaMode::Voice
+        };
+        let request = personal::acknowledge_with_mode(
             &self.base.parameters.inputs(),
             self.invite.room,
+            mode,
             tasks.sdk,
         )?;
         let body = self.base.host(
@@ -244,7 +334,7 @@ impl NativeIncomingSession {
         let group = fields(&self.base.parameters.group)?;
         let cloud_group = std::str::from_utf8(data(&group, 4)?)?;
         self.base.parameters.group =
-            replace_group(&self.base.parameters.group, live_id, cloud_group)?;
+            replace_group_with_flag(&self.base.parameters.group, live_id, cloud_group, 1)?;
         // ACK6 is MemList(seq1/member2); it is not LiveSync item10(seq3/member4).
         let (sequence, members) = if let Some(raw) = p::optional_data(&ack, 6)? {
             let list = fields(raw)?;
@@ -318,6 +408,18 @@ impl NativeIncomingSession {
             "Incomplete incoming ACK control context"
         );
         let strategy = p::optional_data(&ack, 7)?.unwrap_or_default();
+        if std::env::var("WX_CALL_VIDEO_TRACE").as_deref() == Ok("1") {
+            // Field numbers only: shows whether the ringing ACK carries relay endpoints
+            // (strategy field 1) or connections (field 15) for an early relay check-in.
+            let ack_tags: Vec<u32> = ack.iter().map(|f| f.number).collect();
+            let strategy_tags: Vec<u32> = fields(strategy)
+                .map(|parsed| parsed.iter().map(|f| f.number).collect())
+                .unwrap_or_default();
+            eprintln!(
+                "[wechat-call-video] incoming ack fields={ack_tags:?} strategy_len={} strategy_fields={strategy_tags:?}",
+                strategy.len()
+            );
+        }
         ensure!(
             number(&fields(strategy)?, 14, Some(0))? & (1 << 36) == 0,
             "Alternate incoming sync unsupported"
@@ -361,6 +463,7 @@ impl NativeIncomingSession {
             channel: vec![],
             av_sequence: 0,
             av: BTreeMap::new(),
+            video_mode: self.invite.video_mode,
             media_taken: false,
         });
         self.base.phase = PersonalPhase::Ringing;
@@ -376,6 +479,18 @@ impl NativeIncomingSession {
         current: AppAuthority,
         tasks: TaskIds,
     ) -> Result<()> {
+        self.accept_with_camera(client, state, current, self.invite.video_mode, tasks)
+    }
+
+    /// Accept an incoming direct call with explicit initial camera state (ignored for voice offers).
+    pub fn accept_with_camera(
+        &mut self,
+        client: &impl PersonalTransport,
+        state: &mut AccountState,
+        current: AppAuthority,
+        camera_enabled: bool,
+        tasks: TaskIds,
+    ) -> Result<()> {
         self.base.check(state, current)?;
         ensure!(
             self.phase == IncomingPhase::Acknowledged && !self.join_spent,
@@ -384,7 +499,7 @@ impl NativeIncomingSession {
         self.base.reserve(tasks)?;
         self.join_spent = true;
         self.phase = IncomingPhase::Joining;
-        let result = self.accept_once(client, state, current, tasks);
+        let result = self.accept_once(client, state, current, camera_enabled, tasks);
         if let Err(error) = &result {
             if error.is::<CallRpcNotSubmitted>() {
                 self.phase = IncomingPhase::Acknowledged;
@@ -401,11 +516,18 @@ impl NativeIncomingSession {
         client: &impl PersonalTransport,
         state: &mut AccountState,
         current: AppAuthority,
+        camera_enabled: bool,
         tasks: TaskIds,
     ) -> Result<()> {
-        let request = personal::join(
+        let mode = if self.invite.video_mode {
+            personal::CallMediaMode::Video { camera_enabled }
+        } else {
+            personal::CallMediaMode::Voice
+        };
+        let request = personal::join_with_mode(
             &self.base.parameters.inputs(),
             self.invite.room,
+            mode,
             0,
             tasks.sdk,
         )?;
@@ -427,8 +549,10 @@ impl NativeIncomingSession {
                 && number(&joined, 2, None)? == self.invite.room.room_key,
             "Incoming Join room mismatch"
         );
+        let expected_room_type = mode.room_type();
         ensure!(
-            matches!(number(&joined, 8, Some(2))?, 2) && number(&joined, 18, Some(0))? == 0,
+            number(&joined, 8, Some(expected_room_type))? == expected_room_type
+                && number(&joined, 18, Some(0))? == 0,
             "Unsupported incoming Join mode"
         );
         // Tags5/6 are opaque compatibility fields in this selected message.
@@ -479,7 +603,7 @@ impl NativeIncomingSession {
         let old_group = fields(&self.base.parameters.group)?;
         let cloud_group = std::str::from_utf8(data(&old_group, 4)?)?;
         self.base.parameters.group =
-            replace_group(&self.base.parameters.group, live_id, cloud_group)?;
+            replace_group_with_flag(&self.base.parameters.group, live_id, cloud_group, 1)?;
         let (cap_sequence, engine, channel) = cap(data(&parsed_strategy, 13)?)?;
         let (av_sequence, av) = av(
             data(&joined, 9)?,
@@ -522,6 +646,7 @@ impl NativeIncomingSession {
             channel,
             av_sequence,
             av,
+            video_mode: self.invite.video_mode,
             media_taken: false,
         });
         let _ = self.base.media_ready(state, current)?;
@@ -674,6 +799,44 @@ impl NativeIncomingSession {
         );
         self.base.media_ready(state, current)
     }
+    pub fn relay_candidates(&self) -> Result<Vec<(usize, usize, std::net::SocketAddr)>> {
+        ensure!(
+            self.phase == IncomingPhase::Joined,
+            "Incoming media unavailable"
+        );
+        self.base.relay_candidates()
+    }
+    /// List valid UDP relay candidates from the ringing `ConfAck` strategy while
+    /// awaiting Answer/Reject, or an empty list if the ACK omitted relay endpoints.
+    pub fn ringing_relay_candidates(&self) -> Result<Vec<(usize, usize, std::net::SocketAddr)>> {
+        ensure!(
+            self.phase == IncomingPhase::Acknowledged,
+            "Incoming ringing relay unavailable"
+        );
+        self.base.relay_candidates()
+    }
+    /// Extract a UDP relay check-in target from the ringing `ConfAck` strategy so
+    /// the callee can complete relay check-in ahead of `Join` and capture the
+    /// caller's initial video IDR keyframe. Returns `Ok(None)` when the ACK
+    /// strategy does not carry relay candidates.
+    pub fn ringing_relay_target(
+        &self,
+        state: &AccountState,
+        current: AppAuthority,
+        connection_index: usize,
+        udp_index: usize,
+    ) -> Result<Option<RelayTarget>> {
+        self.base.check(state, current)?;
+        ensure!(
+            self.phase == IncomingPhase::Acknowledged,
+            "Incoming ringing relay unavailable"
+        );
+        self.base.ringing_relay_target_for_active(
+            connection_index,
+            udp_index,
+            "Missing incoming room",
+        )
+    }
     pub fn take_media(
         &mut self,
         state: &AccountState,
@@ -765,7 +928,7 @@ fn bind_owner_group(raw: &[u8], owner: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::super::tests::{
         auth_reply, authority, av_status, capabilities_for_codec, exit_reply, host_reply, member,
-        parameters, state, FakeTransport,
+        parameters, state, FakeTransport, FakeVideoTransport,
     };
     use super::*;
     fn notification() -> InviteNotification {
@@ -790,6 +953,40 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn from_authenticated_reuses_only_matching_app_authority() {
+        let state = state();
+        let authority = authority();
+        let app = PendingAppAuth::new(authority, [9; 32])
+            .unwrap()
+            .complete(&auth_reply(), authority)
+            .unwrap();
+        let invite = notification();
+        let mismatched = AppAuthority {
+            logout_epoch: 1,
+            ..authority
+        };
+        assert!(NativeIncomingSession::from_authenticated(
+            &state,
+            mismatched,
+            app.clone(),
+            parameters(),
+            &invite,
+            "peer"
+        )
+        .is_err());
+        let session = NativeIncomingSession::from_authenticated(
+            &state,
+            authority,
+            app,
+            parameters(),
+            &invite,
+            "peer",
+        )
+        .unwrap();
+        assert_eq!(session.app_session().app_uin(), 17);
+    }
+
     fn ack_reply() -> Vec<u8> {
         host_reply(&p::bytes(
             1,
@@ -1267,9 +1464,17 @@ mod tests {
         session
             .ringing_ack(&transport, &mut state, authority(), tasks(1))
             .unwrap();
+        assert_eq!(
+            number(&fields(&session.base.parameters.group).unwrap(), 7, None).unwrap(),
+            1
+        );
         session
             .accept(&transport, &mut state, authority(), tasks(2))
             .unwrap();
+        assert_eq!(
+            number(&fields(&session.base.parameters.group).unwrap(), 7, None).unwrap(),
+            1
+        );
         for task in [3, 4] {
             assert_eq!(
                 session
@@ -1315,5 +1520,263 @@ mod tests {
             recorded_exit_reason(&transport.requests.borrow().last().unwrap().1),
             5
         );
+    }
+
+    #[test]
+    fn ringing_relay_target_is_optional_and_scoped_to_acknowledged_phase() {
+        let endpoint = p::message(&[p::bytes(1, b"127.0.0.1"), p::uint(2, 6000)]).unwrap();
+        let ack_with_relay = host_reply(&p::bytes(
+            1,
+            &p::message(&[
+                p::uint(1, 7),
+                p::uint(2, 9),
+                p::uint(3, 0),
+                p::uint(4, 99),
+                p::bytes(5, b"ack-cursor"),
+                p::bytes(
+                    6,
+                    &p::message(&[
+                        p::uint(1, 1),
+                        p::bytes(2, &member("own", 0, 3)),
+                        p::bytes(2, &member("peer", 1, 1)),
+                    ])
+                    .unwrap(),
+                ),
+                p::bytes(
+                    7,
+                    &p::message(&[
+                        p::uint(14, 0),
+                        p::bytes(
+                            15,
+                            &p::message(&[p::uint(1, 1), p::bytes(4, &endpoint)]).unwrap(),
+                        ),
+                    ])
+                    .unwrap(),
+                ),
+            ])
+            .unwrap(),
+        ));
+
+        // 1. ACK without relay addresses yields empty candidates and Ok(None).
+        let wire_empty = transport(vec![
+            (CallHostRoute::AppAuth, auth_reply()),
+            (CallHostRoute::RingingAck, ack_reply()),
+        ]);
+        let mut st = state();
+        let mut s = session(&wire_empty, &mut st);
+        assert!(s.ringing_relay_candidates().is_err());
+        s.ringing_ack(&wire_empty, &mut st, authority(), tasks(1))
+            .unwrap();
+        assert!(s.ringing_relay_candidates().unwrap().is_empty());
+        assert!(s
+            .ringing_relay_target(&st, authority(), 0, 0)
+            .unwrap()
+            .is_none());
+
+        // 2. ACK carrying field 15 relay addresses (without media key) returns target while Acknowledged.
+        let wire = transport(vec![
+            (CallHostRoute::AppAuth, auth_reply()),
+            (CallHostRoute::RingingAck, ack_with_relay),
+            (CallHostRoute::Transfer, join_reply(17, false)),
+        ]);
+        let mut st = state();
+        let mut s = session(&wire, &mut st);
+        s.ringing_ack(&wire, &mut st, authority(), tasks(1))
+            .unwrap();
+        let candidates = s.ringing_relay_candidates().unwrap();
+        assert_eq!(candidates.len(), 1);
+        let target = s
+            .ringing_relay_target(&st, authority(), 0, 0)
+            .unwrap()
+            .expect("ringing target");
+        assert_eq!(target.endpoint, "127.0.0.1:6000".parse().unwrap());
+        assert_eq!(target.connection_id, 1);
+
+        // 3. Once Joined, ringing_relay_target is no longer available.
+        s.accept(&wire, &mut st, authority(), tasks(2)).unwrap();
+        assert!(s.ringing_relay_target(&st, authority(), 0, 0).is_err());
+    }
+
+    #[test]
+    fn incoming_video_and_voice_accept_peer_channel_lite_access_flag() {
+        let video_invite = InviteNotification::decode(
+            &p::message(&[
+                p::uint(1, 7),
+                p::uint(2, 9),
+                p::uint(3, 0),
+                p::uint(4, 1),
+                p::bytes(5, b"peer"),
+                p::bytes(6, b"own"),
+                p::bytes(7, b"peer"),
+                p::bytes(8, b"own"),
+                p::bytes(9, b"own"),
+                p::bytes(9, b"peer"),
+                p::bytes(10, b"wechat"),
+                p::bytes(11, b"voip-2p"),
+                p::uint(12, 1),
+                p::bytes(13, b"owner-group"),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(video_invite.room_type, Some(1));
+
+        let join_with_channel = |video: bool, channel_flags: u64| {
+            let engine = if video {
+                p::message(&[
+                    p::uint(5, 17),
+                    p::uint(6, 0x106),
+                    p::uint(7, 0x482_0000),
+                    p::uint(33, 0x8808_0800),
+                    p::uint(40, 7),
+                ])
+                .unwrap()
+            } else {
+                p::message(&[p::uint(5, 17), p::uint(6, 0x106), p::uint(7, 0x480_0000)]).unwrap()
+            };
+            let channel = p::message(&[p::uint(1, channel_flags), p::uint(2, 3)]).unwrap();
+            let cap = p::message(&[
+                p::uint(1, 1),
+                p::bytes(
+                    2,
+                    &p::message(&[p::bytes(1, &engine), p::bytes(2, &channel)]).unwrap(),
+                ),
+            ])
+            .unwrap();
+            let address = p::message(&[p::bytes(1, b"127.0.0.1"), p::uint(2, 6000)]).unwrap();
+            let strategy = p::message(&[
+                p::bytes(10, &[7; 32]),
+                p::bytes(13, &cap),
+                p::uint(14, 0),
+                p::bytes(
+                    15,
+                    &p::message(&[p::uint(1, 1), p::bytes(4, &address)]).unwrap(),
+                ),
+            ])
+            .unwrap();
+            let members = p::message(&[
+                p::uint(1, 2),
+                p::bytes(2, &member("own", 0, 1)),
+                p::bytes(2, &member("peer", 1, 1)),
+            ])
+            .unwrap();
+            let av = if video {
+                av_status(3, 3)
+            } else {
+                av_status(1, 1)
+            };
+            wrapped_reply(
+                3361,
+                &p::message(&[
+                    p::uint(1, 7),
+                    p::uint(2, 9),
+                    p::uint(3, 0),
+                    p::bytes(4, &strategy),
+                    p::bytes(6, b"opaque-one"),
+                    p::bytes(6, b"opaque-two"),
+                    p::uint(5, 0),
+                    p::bytes(6, &[]),
+                    p::uint(8, if video { 1 } else { 2 }),
+                    p::bytes(9, &av),
+                    p::uint(11, 99),
+                    p::bytes(12, b"joined-cursor"),
+                    p::bytes(13, &members),
+                ])
+                .unwrap(),
+            )
+        };
+
+        // Incoming video call with caller channel flags = 3 (relay + lite-access bit) succeeds.
+        let wire = FakeVideoTransport(std::cell::RefCell::new(
+            vec![
+                (CallHostRoute::AppAuth, auth_reply()),
+                (CallHostRoute::RingingAck, ack_reply()),
+                (CallHostRoute::Transfer, join_with_channel(true, 3)),
+            ]
+            .into(),
+        ));
+        let mut st = state();
+        let mut video_params = parameters();
+        video_params.apply_offer(
+            &wechat_protocol::calls::voice_offer::VoiceOffer::from_owned_random_video(
+                0x0102_0300,
+                [9; 32],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let mut s = NativeIncomingSession::authenticate(
+            &wire,
+            &mut st,
+            authority(),
+            1,
+            [9; 32],
+            video_params,
+            &video_invite,
+            "peer",
+        )
+        .unwrap();
+        s.ringing_ack(&wire, &mut st, authority(), tasks(1))
+            .unwrap();
+        s.accept_with_camera(&wire, &mut st, authority(), true, tasks(2))
+            .unwrap();
+        assert_eq!(s.phase(), IncomingPhase::Joined);
+        let media = s.take_media(&st, authority(), 0, 0).unwrap();
+        assert_eq!(media.video_dec_cap_mask, 0x8808_0800);
+
+        // Incoming voice call with caller channel flags = 3 and extended audio cap 0x4800000 succeeds.
+        let voice_wire = transport(vec![
+            (CallHostRoute::AppAuth, auth_reply()),
+            (CallHostRoute::RingingAck, ack_reply()),
+            (CallHostRoute::Transfer, join_with_channel(false, 3)),
+        ]);
+        let mut voice_st = state();
+        let mut voice_s = session(&voice_wire, &mut voice_st);
+        voice_s
+            .ringing_ack(&voice_wire, &mut voice_st, authority(), tasks(1))
+            .unwrap();
+        voice_s
+            .accept(&voice_wire, &mut voice_st, authority(), tasks(2))
+            .unwrap();
+        assert_eq!(voice_s.phase(), IncomingPhase::Joined);
+        assert!(voice_s.take_media(&voice_st, authority(), 0, 0).is_ok());
+
+        // Unknown channel flag bits (e.g. 6) remain rejected with UnsupportedCallMedia.
+        let bad_wire = FakeVideoTransport(std::cell::RefCell::new(
+            vec![
+                (CallHostRoute::AppAuth, auth_reply()),
+                (CallHostRoute::RingingAck, ack_reply()),
+                (CallHostRoute::Transfer, join_with_channel(true, 6)),
+            ]
+            .into(),
+        ));
+        let mut bad_st = state();
+        let mut bad_params = parameters();
+        bad_params.apply_offer(
+            &wechat_protocol::calls::voice_offer::VoiceOffer::from_owned_random_video(
+                0x0102_0300,
+                [9; 32],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let mut bad_s = NativeIncomingSession::authenticate(
+            &bad_wire,
+            &mut bad_st,
+            authority(),
+            1,
+            [9; 32],
+            bad_params,
+            &video_invite,
+            "peer",
+        )
+        .unwrap();
+        bad_s
+            .ringing_ack(&bad_wire, &mut bad_st, authority(), tasks(1))
+            .unwrap();
+        assert!(bad_s
+            .accept_with_camera(&bad_wire, &mut bad_st, authority(), true, tasks(2))
+            .unwrap_err()
+            .is::<UnsupportedCallMedia>());
     }
 }

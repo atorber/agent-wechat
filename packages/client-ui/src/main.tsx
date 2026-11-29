@@ -1,3 +1,5 @@
+import { OmniSearch, FriendRequests, ContactDetails, ContactDetailDialog, contactSelectionKey, useContactRequests, type RequestSelection } from "./contact-requests.tsx";
+import "./contact-requests.css";
 import { ConversationRow } from "./conversation-row.tsx";
 import { ConversationFilterBar } from "./conversation-filter-bar.tsx";
 import { conversationCategory, conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
@@ -6,7 +8,23 @@ import { ThreadNotifications } from "./thread-notifications.tsx";
 import { emojiText } from "./emoji-text.ts";
 import { formatLocale, richText, t, useLanguage } from "./i18n.ts";
 import { DesktopUpdates } from "./desktop-updates.tsx";
-import { desktop, desktopConnect, desktopInvoke, desktopNotifications, installDesktopLinks, type DesktopSession } from "./desktop.ts";
+import {
+  SupportPrompt,
+  SupportSettingsLinks,
+  useSupportIssueUrl,
+  useSupportPrompt,
+} from "./support-prompt.tsx";
+import {
+  desktop,
+  desktopCallActions,
+  desktopConnect,
+  desktopHubStatus,
+  desktopInvoke,
+  desktopNotifications,
+  installDesktopLinks,
+  type DesktopSession,
+  type LocalHubStatus,
+} from "./desktop.ts";
 import { DesktopWelcome, DesktopPreferences } from "./desktop-ui.tsx";
 import { LocalCacheSettings } from "./local-cache-settings.tsx";
 import { GroupSettings } from "./group-settings.tsx";
@@ -74,6 +92,7 @@ import {
   type ViewRoute,
 } from "./routes.ts";
 import { conversationAvailable } from "./route-targets.ts";
+import { openWhenFree, waitForSignIn, type LoginStrategyChoice, type OpenedLogin } from "./login-attempt.ts";
 import { RouteMessage } from "./route-message.tsx";
 import { MessageActions } from "./message-actions.tsx";
 import { ReplyContext } from "./reply-context.ts";
@@ -89,6 +108,16 @@ import {
 import "./style.css";
 import "./onboarding.css";
 import "./client.css";
+import "./calls/calls.css";
+import {
+  CallDetailActions,
+  CallHeaderActions,
+  CallInlineBanners,
+  CallWorkspaceChrome,
+} from "./calls/call-stage.tsx";
+import type { CallControllerState } from "./calls/call-controller.ts";
+const NOOP_SUBSCRIBE = () => () => {};
+const NULL_CALL_SNAPSHOT = (): CallControllerState | null => null;
 import { SharedLink } from "./shared-link.tsx";
 import { LocationMessage } from "./location-message.tsx";
 import { SystemNotice } from "./system-notice.tsx";
@@ -160,6 +189,7 @@ function App() {
   // Choosing a hub is a view of the address, so Back returns from it.
   const changingHub = useRoute()?.name === "servers";
   const [error, setError] = useState("");
+  const [welcomeSettings, setWelcomeSettings] = useState(false);
   const [theme, setTheme] = useTheme();
   useEffect(() => {
     let cancelled = false;
@@ -198,8 +228,10 @@ function App() {
       !connection || changingHub,
     );
   }, [connection, changingHub]);
+  const [connectionEpoch, setConnectionEpoch] = useState(0);
   function connected(value: Connection) {
     setConnection(value);
+    setConnectionEpoch((epoch) => epoch + 1);
     const current = parseRoute(router.hash());
     // Switching hubs on purpose leaves the old hub's address; a link for another hub keeps it.
     if (current?.name === "servers" || (connection && current && "server" in current && current.server !== value.serverId))
@@ -213,7 +245,14 @@ function App() {
     );
   if (!connection || changingHub)
     return desktop ? (
-      <DesktopWelcome error={error} onConnect={connected} />
+      <DesktopWelcome
+        error={error}
+        initialMode={welcomeSettings ? "settings" : "choose"}
+        onConnect={(value) => {
+          setWelcomeSettings(false);
+          connected(value);
+        }}
+      />
     ) : (
       <ConnectionForm
         error={error}
@@ -228,12 +267,13 @@ function App() {
     );
   return (
     <Client
-      key={connection.endpoint}
+      key={`${connection.endpoint}#${connectionEpoch}`}
       connection={connection}
       theme={theme}
       setTheme={setTheme}
       onConnect={connected}
-      disconnect={() => {
+      disconnect={(openSettings = false) => {
+        setWelcomeSettings(openSettings);
         router.push({ name: "servers" });
         if (desktop) setConnection(null);
       }}
@@ -371,10 +411,29 @@ function Client({
   connection: Connection;
   theme: string;
   setTheme: (t: string) => void;
-  disconnect: () => void;
+  disconnect: (openSettings?: boolean) => void;
   onConnect: (connection: Connection) => void;
 }) {
   const { session, simulator, serverId } = connection;
+  const [localHubStatus, setLocalHubStatus] = useState<LocalHubStatus | null>(null);
+  useEffect(() => {
+    if (!desktop) return;
+    return desktopHubStatus(setLocalHubStatus);
+  }, [connection]);
+  const isLocalActive = desktop && connection.desktopId === "local";
+  const localHubBanner = !isLocalActive
+    ? null
+    : localHubStatus?.state === "crashed"
+      ? t("main.localHubCrashedBanner")
+      : localHubStatus?.state === "failed"
+        ? t("main.localHubFailedBanner")
+        : localHubStatus?.state === "stopped"
+          ? t("main.localHubStoppedBanner")
+          : localHubStatus?.state === "official_conflict"
+            ? t("main.localHubOfficialBanner")
+            : localHubStatus?.state === "starting"
+              ? t("main.localHubStartingBanner")
+              : null;
   const state = useSyncExternalStore(session.subscribe, session.snapshot);
   // The address says what the user wants to see; account state decides what can
   // be shown. A link for another hub, or no usable link, opens this hub's home.
@@ -414,7 +473,67 @@ function Client({
   }, [own, address]);
   useEffect(() => {
     if (!desktop) return;
-    return desktopNotifications(connection, (route) => router.push(route));
+    const stopMessages = desktopNotifications(connection, (route) => router.push(route));
+    let cancelPendingAnswer: (() => void) | null = null;
+    const stopCalls = desktopCallActions(connection, (action) => {
+      cancelPendingAnswer?.();
+      cancelPendingAnswer = null;
+      router.push({
+        name: "chat",
+        server: connection.serverId,
+        account: action.accountId,
+        thread: action.peerId,
+      });
+      const isAuthenticated = connection.session
+        .snapshot()
+        .accounts.some((item) => item.id === action.accountId && item.authenticated);
+      if (!isAuthenticated) return;
+      const controller = connection.calls(action.accountId);
+      controller.start();
+      if (action.action === "answer") {
+        const answerOptions = { cameraEnabled: action.callType === "video" };
+        const tryAnswer = (): boolean => {
+          const snap = controller.snapshot();
+          if (
+            snap.currentCall ||
+            snap.status === "disabled" ||
+            snap.status === "unavailable"
+          ) {
+            return true;
+          }
+          if (
+            snap.status === "ready" &&
+            !snap.actionPending &&
+            snap.currentOffer?.callId === action.callId
+          ) {
+            void controller.answerOffer(answerOptions);
+            return true;
+          }
+          return false;
+        };
+        if (!tryAnswer()) {
+          const unsub = controller.subscribe(() => {
+            if (tryAnswer()) {
+              cancelPendingAnswer?.();
+              cancelPendingAnswer = null;
+            }
+          });
+          const timer = setTimeout(() => {
+            cancelPendingAnswer?.();
+            cancelPendingAnswer = null;
+          }, 6000);
+          cancelPendingAnswer = () => {
+            clearTimeout(timer);
+            unsub();
+          };
+        }
+      }
+    });
+    return () => {
+      cancelPendingAnswer?.();
+      stopMessages();
+      stopCalls();
+    };
   }, [connection]);
   // The list can be older than the link: check the hub before calling an account unknown.
   const unknownAccount = intent.name !== "accounts" && !account ? intent.account : null;
@@ -447,7 +566,7 @@ function Client({
       router.replace({ name: "chats", server: serverId, account: intent.account });
   }, [hash, screen]);
   const wanted = screen === "chats" && account ? account.id : null;
-  const activation = useRef<string | null>(null);
+  const activation = useRef<{ connection: Connection; account: string } | null>(null);
   useEffect(() => {
     if (!wanted) {
       activation.current = null;
@@ -457,13 +576,17 @@ function Client({
       if (connection.cache.lastAccount() !== wanted) connection.cache.rememberAccount(wanted);
       return;
     }
-    if (activation.current === wanted) return;
-    activation.current = wanted;
+    if (
+      activation.current?.connection === connection &&
+      activation.current.account === wanted
+    )
+      return;
+    activation.current = { connection, account: wanted };
     void session.activate(wanted, "thread" in intent ? intent.thread : undefined).catch((e) => {
       setError(readableError(e));
       fallBack(null);
     });
-  }, [wanted, state.account]);
+  }, [connection, wanted, state.account]);
   const showing = screen === "chats" && !!state.account;
   useEffect(() => {
     document.body.classList.toggle("onboarding-active", !showing);
@@ -524,8 +647,13 @@ function Client({
           <ErrorNotice>{t("main.wechatSignedOutSignAgain")}</ErrorNotice>
         )}
         <Login
+          key={account.id}
           connection={connection}
           account={account.id}
+          // Only the sign-in page itself starts a sign-in: the person opened it
+          // from the account list or by adding the account. A sign-out while
+          // viewing chats keeps the chats address and waits for a choice.
+          start={intent.name === "login"}
           cancel={() => {
             setSigningIn(null);
             router.up(accountsRoute);
@@ -561,6 +689,18 @@ function Client({
         {state.signInRequired && (
           <ErrorNotice>
             {t("main.wechatSignedOutSignAgain")}
+          </ErrorNotice>
+        )}
+        {localHubBanner && (
+          <ErrorNotice>
+            {localHubBanner}{" "}
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => disconnect(true)}
+            >
+              {t("main.troubleshoot")}
+            </button>
           </ErrorNotice>
         )}
         {shown && <ErrorNotice>{shown}</ErrorNotice>}
@@ -632,7 +772,7 @@ function Client({
             : t("main.addWechatAccount")}{" "}
           <Icon name="plus" />
         </button>
-        <button className="quiet-button" onClick={disconnect}>
+        <button className="quiet-button" onClick={() => disconnect(false)}>
           {t("main.connectDifferentAgentWechatHub")}
         </button>
       </Welcome>
@@ -653,6 +793,9 @@ function Client({
       addingAccount={busy}
       onConnect={onConnect}
       disconnect={disconnect}
+      isLocalActive={isLocalActive}
+      localHubStatus={localHubStatus}
+      localHubBanner={localHubBanner}
     />
   );
 }
@@ -661,16 +804,34 @@ function Login({
   account,
   signedIn,
   cancel,
+  start,
 }: {
   connection: Connection;
   account: string;
   signedIn: () => Promise<void>;
   cancel: () => void;
+  /**
+   * True when the person chose to sign in (they opened this account's sign-in
+   * page). False when a sign-out brought the screen up: then nothing is sent
+   * until they choose to sign in, since a trusted computer can sign in without
+   * the phone and they may have signed in somewhere else on purpose.
+   */
+  start: boolean;
 }) {
-  const [operation, setOperation] = useState<NativeOperation | null>(null),
+  const [started, setStarted] = useState(start),
+    // A sign-out brought the screen up and nothing is running: wait for a choice.
+    [idle, setIdle] = useState(false),
+    [operation, setOperation] = useState<NativeOperation | null>(null),
     [qr, setQr] = useState(""),
     [error, setError] = useState(""),
     [attempt, setAttempt] = useState(0),
+    [strategy, setStrategy] = useState<LoginStrategyChoice>("auto"),
+    // What the running attempt actually does: a resumed or repeated attempt
+    // keeps its own strategy, and an `auto` attempt may or may not show a QR.
+    [used, setUsed] = useState<LoginStrategyChoice>("auto"),
+    [qrShown, setQrShown] = useState(false),
+    // The hub said the account is busy; the attempt is retried shortly.
+    [accountBusy, setAccountBusy] = useState(false),
     [clock, setClock] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const operationId = useRef<string | null>(null);
@@ -678,16 +839,60 @@ function Login({
     const controller = new AbortController();
     let url = "";
     const login = connection.loginAttempt(account);
+    const accountSignedIn = async () =>
+      (await connection.session.accounts()).some(
+        (item) => item.id === account && item.authenticated === true,
+      );
     void (async () => {
       try {
         setError("");
         setOperation(null);
         setQr("");
-        const op = await login.open();
-        if (controller.signal.aborted) {
-          await connection.session.client.cancelOperation(account, op.id);
+        setQrShown(false);
+        setAccountBusy(false);
+        setIdle(false);
+        // Until the person chooses to sign in, only pick up an attempt that is
+        // already running (for example, after a reload); never start one.
+        const resumed = started ? null : await login.resume();
+        if (!started && !resumed) {
+          if (controller.signal.aborted) return;
+          setIdle(true);
+          // The account may be signed in elsewhere meanwhile; open the chats
+          // then, rather than offering a sign-in it no longer needs.
+          await waitForSignIn({
+            signal: controller.signal,
+            wait: pause,
+            signedIn: accountSignedIn,
+          });
+          if (controller.signal.aborted) return;
+          connection.clearLogout(account);
+          await signedIn();
           return;
         }
+        // A busy account (for example, still running the first sync after a
+        // sign-in that just succeeded) refuses a new sign-in for a few seconds.
+        // Open the chats if it is already signed in; otherwise wait and retry.
+        const opened = resumed
+          ? ({ operation: resumed } as OpenedLogin)
+          : await openWhenFree(login, strategy, {
+              signal: controller.signal,
+              wait: pause,
+              waiting: () => setAccountBusy(true),
+              signedIn: accountSignedIn,
+            });
+        if (controller.signal.aborted) {
+          if (opened.operation)
+            await connection.session.client.cancelOperation(account, opened.operation.id);
+          return;
+        }
+        setAccountBusy(false);
+        if (opened.alreadySignedIn) {
+          connection.clearLogout(account);
+          await signedIn();
+          return;
+        }
+        const op = opened.operation;
+        setUsed(login.strategy);
         operationId.current = op.id;
         let generation = 0;
         while (!controller.signal.aborted) {
@@ -739,6 +944,7 @@ function Login({
               new Blob([new Uint8Array(bytes).buffer], { type: "image/png" }),
             );
             setQr(url);
+            setQrShown(true);
             generation = result.qrGeneration ?? 1;
           }
           await pause(650, controller.signal);
@@ -757,7 +963,7 @@ function Login({
           .cancelOperation(account, id)
           .catch(() => {});
     };
-  }, [account, attempt]);
+  }, [account, attempt, strategy, started]);
   const state = operation?.state;
   const terminal = [
     "failed",
@@ -766,6 +972,22 @@ function Login({
     "cancelled",
     "needs_login",
   ].includes(state ?? "");
+  // Retrying `auto` repeats the saved sign-in. When it ended without showing a
+  // QR code (refused, or the phone prompt went unanswered or was declined),
+  // offer one for this same account so its profile and chats stay in place.
+  const offerQr = terminal && state !== "cancelled" && used === "auto" && !qrShown;
+  const failure = operation?.result as {
+    code?: string;
+    service?: string;
+    serviceCode?: number;
+  } | null;
+  // Codes, not prose: they identify the refusal in a bug report.
+  const failureDetails =
+    state === "failed"
+      ? [failure?.code, failure?.service, failure?.serviceCode]
+          .filter((part) => part !== undefined && part !== null)
+          .join(" · ")
+      : "";
   const expiresAt = (operation?.result as { expiresAt?: number } | null)
     ?.expiresAt;
   const remaining =
@@ -790,7 +1012,9 @@ function Login({
       </button>
       <div className="welcome-heading">
         <h1>
-          {state === "awaiting_approval"
+          {idle
+            ? t("main.signWechat")
+            : state === "awaiting_approval"
             ? t("main.confirmSignWechat")
             : state === "expired"
             ? t("main.qrCodeExpired")
@@ -801,7 +1025,11 @@ function Login({
             : t("main.signWechat")}
         </h1>
         <p>
-          {connection.simulator
+          {idle && !error
+            ? t("main.signInWhenReady")
+            : accountBusy && !error
+            ? t("main.accountBusyTryingAgain")
+            : connection.simulator
             ? t("main.simulatorQrOnlyCannotSign")
             : state === "awaiting_approval"
             ? t("main.openWechatPhoneConfirmSign")
@@ -812,6 +1040,7 @@ function Login({
             : t("main.tryingSavedWechatSign")}
         </p>
       </div>
+      {!idle && (
       <div className="account-link-card">
         {state === "awaiting_approval" ? (
           <div className="approval-symbol">
@@ -840,6 +1069,7 @@ function Login({
           </p>
         )}
       </div>
+      )}
       {qr && !terminal && state !== "awaiting_approval" && (
         <p className="qr-expiry" role="status">
           {remaining === 0
@@ -851,14 +1081,62 @@ function Login({
               : t("main.codeRefreshSoon")}
         </p>
       )}
+      {failureDetails && (
+        <p className="login-failure-details">
+          {t("main.signInFailureDetails", { details: failureDetails })}
+        </p>
+      )}
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      {terminal || error ? (
-        <button
-          className="continue-button"
-          onClick={() => setAttempt((a) => a + 1)}
-        >
-          {t("main.tryAgain")}
-        </button>
+      {idle && !error ? (
+        <>
+          <button
+            className="continue-button"
+            onClick={() => {
+              setStrategy("auto");
+              setStarted(true);
+            }}
+          >
+            {t("main.sign")}
+          </button>
+          <button
+            className="quiet-button"
+            onClick={() => {
+              setStrategy("qr");
+              setStarted(true);
+            }}
+          >
+            {t("main.signInWithQrInstead")}
+          </button>
+        </>
+      ) : terminal || error ? (
+        <>
+          <button
+            className="continue-button"
+            onClick={() => {
+              // Retrying a sign-in that ran (even a resumed one) starts a new
+              // one the same way. An error before any attempt only checks again.
+              if (operation) {
+                setStrategy(used);
+                setStarted(true);
+              }
+              setAttempt((a) => a + 1);
+            }}
+          >
+            {t("main.tryAgain")}
+          </button>
+          {offerQr && (
+            <button
+              className="quiet-button"
+              onClick={() => {
+                setStrategy("qr");
+                setStarted(true);
+                setAttempt((a) => a + 1);
+              }}
+            >
+              {t("main.signInWithQrInstead")}
+            </button>
+          )}
+        </>
       ) : connection.simulator ? (
         <div className="sim-phone">
           <span>{t("main.simulatedPhone")}</span>
@@ -912,6 +1190,9 @@ function Chats({
   addingAccount,
   onConnect,
   disconnect,
+  isLocalActive,
+  localHubStatus,
+  localHubBanner,
 }: {
   connection: Connection;
   route: ChatsRoute;
@@ -925,12 +1206,37 @@ function Chats({
   addAccount: () => void;
   addingAccount: boolean;
   onConnect: (connection: Connection) => void;
-  disconnect: () => void;
+  disconnect: (openSettings?: boolean) => void;
+  isLocalActive: boolean;
+  localHubStatus: LocalHubStatus | null;
+  localHubBanner: string | null;
 }) {
   const { session, simulator } = connection,
     state = useSyncExternalStore(session.subscribe, session.snapshot);
+  const [focusTroubleshoot, setFocusTroubleshoot] = useState(false);
   const savedView = state.account ? connection.cache.view(state.account) : {};
-  const [query, setQuery] = useState("");
+  const [query] = useState("");
+  const [omniScope,setOmniScope]=useState<string|null>(null);
+  const [requestSelection,setRequestSelection]=useState<RequestSelection|null>(null);
+  const requests=useContactRequests(connection,state.account!);
+  const callController = state.account ? connection.calls(state.account) : null;
+  const callState = useSyncExternalStore(
+    callController ? callController.subscribe : NOOP_SUBSCRIBE,
+    callController ? callController.snapshot : NULL_CALL_SNAPSHOT,
+  );
+  const [groupCallPicker, setGroupCallPicker] = useState<{
+    groupId: string;
+    groupName: string;
+    callType: "voice" | "video";
+  } | null>(null);
+  useEffect(() => {
+    callController?.start();
+    return () => {
+      callController?.pause();
+    };
+  }, [callController]);
+  useEffect(()=>{const handler=(event:KeyboardEvent)=>{if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){event.preventDefault();setOmniScope("all");}};window.addEventListener("keydown",handler);return()=>window.removeEventListener("keydown",handler);},[]);
+  useEffect(()=>{setOmniScope(null);setRequestSelection(null);setGroupCallPicker(null);},[state.account,connection]);
   const [categories, setCategories] = useState(() =>
     savedConversationCategories(state.account ? connection.cache.view(state.account) : {}),
   );
@@ -943,11 +1249,14 @@ function Chats({
   const lastView = useRef<ViewRoute>({ name: "chats", ...here });
   if (isViewRoute(route)) lastView.current = route;
   const view = isViewRoute(route) ? route : lastView.current;
-  const section = view.name === "contacts" ? "contacts" : "chats";
+  const section = view.name === "contacts" || view.name === "friend-requests" ? "contacts" : "chats";
   const routeThread = "thread" in view ? view.thread : null;
-  const mobile = routeThread !== null;
+  const mobile = routeThread !== null || view.name === "friend-requests";
   const details = view.name === "info";
   const settings = route.name === "settings";
+  useEffect(() => {
+    if (!settings) setFocusTroubleshoot(false);
+  }, [settings]);
   const newChat = route.name === "new-chat";
   const synced = route.account === state.account;
   // Back, Forward and links change the conversation; clicking one opens it
@@ -1154,6 +1463,32 @@ function Chats({
   ]);
   const leftGroup = state.selectedGroup?.isInGroup === false;
   const active = account?.authenticated !== false && !leftGroup;
+  const supportIssueUrl = useSupportIssueUrl(connection.hubVersion);
+  const supportHardInterrupt =
+    !state.connected ||
+    state.reconnecting ||
+    !!state.error ||
+    !!state.signInRequired ||
+    !!callState?.currentCall ||
+    !!callState?.currentOffer ||
+    !!callState?.currentPendingOffer;
+  const supportSuppressed =
+    supportHardInterrupt ||
+    !!draft.trim() ||
+    attachments.files.length > 0 ||
+    !!stickerDraft ||
+    settings ||
+    newChat ||
+    omniScope !== null ||
+    requestSelection !== null ||
+    accountMenu ||
+    groupCallPicker !== null ||
+    view.name === "media";
+  const supportPrompt = useSupportPrompt({
+    simulator,
+    suppressed: supportSuppressed,
+    hardInterrupt: supportHardInterrupt,
+  });
   async function simulate(op: Record<string, unknown>) {
     try {
       await control({ account: state.account, ...op });
@@ -1193,6 +1528,12 @@ function Chats({
       changeDraft("");
       clearReply();
     }
+    const beforeTextSendKeys = text.trim()
+      ? new Set(session.snapshot().sends.map((item) => item.key))
+      : null;
+    const beforeMediaKeys = outbox
+      ? new Set(outbox.snapshot().map((item) => item.key))
+      : null;
     void (text.trim() ? session.send(text, reply, draftMentions) : Promise.resolve(true)).then(async (queued) => {
       const current = batch ? connection.attachmentDrafts.finish(batch, queued) : true;
       if (queued) {
@@ -1200,6 +1541,38 @@ function Chats({
         if (current && batch && outbox) {
           void session.readOnInteraction(batch.account, batch.thread);
           await sendAttachmentBatch(outbox, batch);
+        }
+        const textAccepted =
+          beforeTextSendKeys !== null &&
+          !session.snapshot().sends.some(
+            (item) =>
+              !beforeTextSendKeys.has(item.key) &&
+              (item.uncertain ||
+                !!item.error ||
+                item.intent?.state === "failed" ||
+                item.intent?.state === "needs_review" ||
+                item.intent?.state === "cancelled"),
+          );
+        const mediaAccepted =
+          current &&
+          batch !== null &&
+          outbox !== null &&
+          beforeMediaKeys !== null &&
+          !outbox.snapshot().some(
+            (item) =>
+              !beforeMediaKeys.has(item.key) &&
+              (item.uncertain ||
+                !!item.error ||
+                item.stage === "failed" ||
+                item.stage === "cancelled" ||
+                item.job?.state === "failed" ||
+                item.job?.state === "needs_review" ||
+                item.job?.state === "cancelled"),
+          );
+        const stickerAccepted =
+          !!stagedSticker && !stickerDraftsNow.current[draftKey]?.error;
+        if (textAccepted || mediaAccepted || stickerAccepted) {
+          supportPrompt.onMessageSent();
         }
         return;
       }
@@ -1275,6 +1648,7 @@ function Chats({
           onClick={() => router.push({ name: "contacts", ...here })}
         >
           <Icon name="people" />
+          {requests.count>0 && <span className="contact-request-badge" aria-label={t("contactsUi.needsReview",{count:requests.count})}>{requests.count}</span>}
         </button>
         <div className="rail-spacer" />
         <button
@@ -1309,27 +1683,11 @@ function Chats({
             </h1>
             <Button
               icon="plus"
-              label={t("main.newConversation")}
-              onClick={() => router.push({ name: "new-chat", ...here })}
+              label={section === "contacts" ? t("main.findPerson") : t("main.newConversation")}
+              onClick={() => section === "contacts" ? setOmniScope("otherPeople") : router.push({ name: "new-chat", ...here })}
             />
           </div>
-          <label className="search">
-            <Icon name="search" />
-            <input
-              aria-label={
-                section === "chats"
-                  ? t("main.searchConversations")
-                  : t("main.searchContacts")
-              }
-              placeholder={
-                section === "chats"
-                  ? t("main.searchConversations")
-                  : t("main.findPerson")
-              }
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </label>
+          <button title={section === "contacts" ? t("main.searchContacts") : t("main.searchConversations")} className="search search-trigger" onFocus={()=>setOmniScope(section === "contacts" ? "contacts" : "all")} onClick={()=>setOmniScope(section === "contacts" ? "contacts" : "all")} aria-label={t("contactsUi.searchEverything")}><Icon name="search"/><span>{t("contactsUi.searchEverything")}</span></button>
           {section === "chats" && (
             <ConversationFilterBar
               selected={categories}
@@ -1344,44 +1702,53 @@ function Chats({
             <button onClick={dismissNotice}>{t("main.dismiss")}</button>
           </div>
         )}
+        {section==="contacts" && <button className="friend-request-link" onClick={()=>router.push({name:"friend-requests",...here})}><span>{t("contactsUi.requests")}</span>{requests.count>0&&<span className="contact-request-badge">{requests.count}</span>}</button>}
         <div className="chat-list">
           {section === "chats"
-            ? threads.map((t, index) => (
-                <ConversationRow
-                  key={t.id}
-                  connection={connection}
-                  account={state.account!}
-                  thread={t}
-                  name={name(t.id)}
-                  selected={state.selected === t.id}
-                  select={() => select(t.id)}
-                  heading={t.id === firstPinned}
-                  divider={index > 0 && threads[index - 1].pinned === true && t.pinned !== true}
-                />
-              ))
+            ? threads.map((t, index) => {
+                const liveCall =
+                  callState?.currentCall?.ownedByThisClient &&
+                  (callState.currentCall.groupId === t.id ||
+                    callState.activePeerId === t.id)
+                    ? "active"
+                    : callState?.conferenceInvitations.some(
+                          (inv) => inv.groupId === t.id,
+                        )
+                      ? "invitation"
+                      : undefined;
+                return (
+                  <ConversationRow
+                    key={t.id}
+                    connection={connection}
+                    account={state.account!}
+                    thread={t}
+                    name={name(t.id)}
+                    selected={state.selected === t.id}
+                    select={() => select(t.id)}
+                    heading={t.id === firstPinned}
+                    divider={index > 0 && threads[index - 1].pinned === true && t.pinned !== true}
+                    liveCall={liveCall}
+                  />
+                );
+              })
             : state.contacts
                 .filter((c) =>
-                  (c.displayName || c.id)
+                  c.relation === "friend" && (c.displayName || c.id)
                     .toLowerCase()
                     .includes(query.toLowerCase()),
                 )
                 .map((c) => (
-                  <button
-                    key={c.id}
-                    className="chat-row"
-                    onClick={() => select(c.id)}
-                  >
-                    <HubAvatar
-                      connection={connection}
-                      account={state.account!}
-                      username={c.id}
-                      name={c.displayName || c.id}
-                    />
-                    <div className="chat-copy">
-                      <strong>{c.displayName || c.id}</strong>
-                      <p className="preview">{c.username}</p>
-                    </div>
-                  </button>
+                  <div key={c.id} className="contact-list-row">
+                    <button className="chat-row contact-list-main" onClick={() => select(c.id)}>
+                      <HubAvatar connection={connection} account={state.account!} username={c.id} name={c.displayName || c.id} />
+                      <div className="chat-copy"><strong>{c.displayName || c.id}</strong><p className="preview">{c.username}</p></div>
+                    </button>
+                    <button className="contact-list-details icon-btn"
+                      aria-label={t("contactsUi.detailsFor", { name: c.displayName || c.id })}
+                      onClick={() => setRequestSelection({ contact: { id: c.id, displayName: c.displayName || c.id } })}>
+                      <Icon name="panel" />
+                    </button>
+                  </div>
                 ))}
           {!state.loading &&
             (section === "chats" ? threads.length : state.contacts.length) ===
@@ -1394,20 +1761,38 @@ function Chats({
             )}
         </div>
         <div className="side-footer">
-          <span>
-            <i className={`status-dot ${!state.connected ? "off" : ""}`} />
-            {state.connected
-              ? t("main.agentWechatHubConnected")
-              : state.reconnecting
-              ? t("main.reconnectingLiveUpdates")
-              : t("main.connectingAgentWechatHub")}
-          </span>
+          {localHubBanner ? (
+            <button
+              type="button"
+              className="side-footer-action"
+              onClick={() => {
+                setFocusTroubleshoot(true);
+                router.push({ name: "settings", ...here });
+              }}
+            >
+              <i className="status-dot off" />
+              {localHubStatus?.state === "starting"
+                ? t("main.localHubFooterStarting")
+                : localHubStatus?.state === "official_conflict"
+                  ? t("main.localHubFooterOfficial")
+                  : t("main.localHubFooterStopped")}
+            </button>
+          ) : (
+            <span>
+              <i className={`status-dot ${!state.connected ? "off" : ""}`} />
+              {state.connected
+                ? t("main.agentWechatHubConnected")
+                : state.reconnecting
+                ? t("main.reconnectingLiveUpdates")
+                : t("main.connectingAgentWechatHub")}
+            </span>
+          )}
           {simulator && (
             <span className="sim-label">{t("main.simulator")}</span>
           )}
         </div>
       </aside>
-      <main className="workspace">
+      {view.name==="friend-requests" ? <FriendRequests connection={connection} account={state.account!} requests={requests} review={setRequestSelection} back={()=>router.push({name:"contacts",...here})}/> : <main className="workspace">
         <header className="chat-header">
           <Button
             icon="back"
@@ -1440,6 +1825,21 @@ function Chats({
             </p>
           </div>
           <div className="header-actions">
+            {callController && state.selected && (
+              <CallHeaderActions
+                controller={callController}
+                threadId={state.selected}
+                threadName={selectedName}
+                ownUsername={account?.ownUsername}
+                onOpenGroupPicker={(callType) =>
+                  setGroupCallPicker({
+                    groupId: state.selected!,
+                    groupName: selectedName,
+                    callType,
+                  })
+                }
+              />
+            )}
             <Button
               icon="search"
               label={t("main.findConversation")}
@@ -1477,7 +1877,29 @@ function Chats({
             </label>
           )}
         </header>
-        {state.error && (
+        {callController && state.account && (
+          <CallInlineBanners
+            connection={connection}
+            account={state.account}
+            controller={callController}
+            selectedThreadId={state.selected}
+            resolveName={name}
+          />
+        )}
+        {localHubBanner ? (
+          <div className="banner" role="alert">
+            {localHubBanner}
+            <button
+              type="button"
+              onClick={() => {
+                setFocusTroubleshoot(true);
+                router.push({ name: "settings", ...here });
+              }}
+            >
+              {t("main.troubleshoot")}
+            </button>
+          </div>
+        ) : state.error ? (
           <div className="banner" role="alert">
             {state.error}
             <button
@@ -1489,7 +1911,7 @@ function Chats({
               {t("main.refresh")}
             </button>
           </div>
-        )}
+        ) : null}
         {shownNotice && routeThread && (
           <div className="banner route-notice" role="status">
             {shownNotice}
@@ -1869,13 +2291,34 @@ function Chats({
                     connection={connection}
                     threadId={state.selected}
                     name={selectedName}
+                    onOpenGroupCallPicker={(callType) =>
+                      setGroupCallPicker({
+                        groupId: state.selected!,
+                        groupName: selectedName,
+                        callType,
+                      })
+                    }
                   />
                 )}
               </div>
             </PhotoViewer>
           </ReplyContext.Provider>
         </ConversationNavigation>
-      </main>
+      </main>}
+      {callController && state.account && (
+        <CallWorkspaceChrome
+          connection={connection}
+          account={state.account}
+          controller={callController}
+          resolveName={name}
+          groupPicker={groupCallPicker}
+          onCloseGroupPicker={() => setGroupCallPicker(null)}
+        />
+      )}
+      {omniScope!==null && <OmniSearch key={state.account} connection={connection} account={state.account!} initialScope={omniScope} suspended={requestSelection!==null} requests={requests.items} close={()=>setOmniScope(null)} review={setRequestSelection} open={(thread,message)=>{if(message)router.push({name:"message",...here,thread,message});else select(thread);}}/>}
+      {requestSelection && <ContactDetailDialog key={contactSelectionKey(requestSelection)} connection={connection} account={state.account!} review={setRequestSelection} selection={"request" in requestSelection ? { request: requests.items.find(item => item.id === requestSelection.request.id) ?? requestSelection.request } : requestSelection} close={()=>setRequestSelection(null)} changed={()=>{requests.refresh();void session.refresh().catch(()=>{});}} open={select} remove={contact=>setRequestSelection({removeContact:contact})}/>}
+
+
       {accountMenu && (
         <div
           className="account-menu"
@@ -1983,12 +2426,32 @@ function Chats({
                 </span>
                 {simulator
                   ? t("main.simulator2")
-                  : t("main.connected")}
+                  : isLocalActive && localHubStatus?.state === "starting"
+                    ? t("desktopUi.localHubStarting")
+                    : isLocalActive && localHubStatus?.state === "official_conflict"
+                      ? t("desktopUi.localHubPaused")
+                      : isLocalActive &&
+                          (localHubStatus?.state === "stopped" ||
+                            localHubStatus?.state === "crashed" ||
+                            localHubStatus?.state === "failed")
+                        ? t("desktopUi.localHubStopped")
+                        : state.connected
+                          ? t("main.connected")
+                          : state.reconnecting
+                            ? t("main.reconnecting")
+                            : state.error
+                              ? t("main.unreachable")
+                              : t("main.connecting")}
               </div>
               {desktop && (
                 <>
-                  <DesktopPreferences onConnection={onConnect} onDisconnect={disconnect} />
-                  <button className="secondary" onClick={disconnect}>{t("main.switchHub")}</button>
+                  <DesktopPreferences
+                    onConnection={onConnect}
+                    onDisconnect={() => disconnect(false)}
+                    focusTroubleshoot={focusTroubleshoot}
+                    issueUrl={supportIssueUrl}
+                  />
+                  <button className="secondary" onClick={() => disconnect(false)}>{t("main.switchHub")}</button>
                 </>
               )}
               {state.account && (
@@ -2019,9 +2482,22 @@ function Chats({
                   }}
                 />
               )}
+              <SupportSettingsLinks issueUrl={supportIssueUrl} />
             </div>
           </section>
         </div>
+      )}
+      {supportPrompt.visible && supportPrompt.step && (
+        <SupportPrompt
+          step={supportPrompt.step}
+          issueUrl={supportIssueUrl}
+          onPositive={supportPrompt.choosePositive}
+          onNegative={supportPrompt.chooseNegative}
+          onStar={supportPrompt.completeStar}
+          onAlreadyStarred={supportPrompt.completeAlreadyStarred}
+          onIssue={supportPrompt.completeIssue}
+          onDismiss={supportPrompt.dismiss}
+        />
       )}
     </div>
   );
@@ -2359,12 +2835,16 @@ function Details({
   connection,
   threadId,
   name,
+  onOpenGroupCallPicker,
 }: {
   connection: Connection;
   threadId: string;
   name: string;
+  onOpenGroupCallPicker: (callType: "voice" | "video") => void;
 }) {
   const state = connection.session.snapshot();
+  const callController = state.account ? connection.calls(state.account) : null;
+  const ownUsername = state.accounts.find((a) => a.id === state.account)?.ownUsername;
   return (
     <aside
       className="detail-panel"
@@ -2390,6 +2870,15 @@ function Details({
             : t("main.wechatContact")}
         </p>
       </div>
+      {callController && (
+        <CallDetailActions
+          controller={callController}
+          threadId={threadId}
+          threadName={name}
+          ownUsername={ownUsername}
+          onOpenGroupPicker={onOpenGroupCallPicker}
+        />
+      )}
       <div className="detail-section">
         <div className="section-head">{t("main.conversation")}</div>
         <p className="peer-id" title={t("main.internalId")}>
@@ -2405,6 +2894,7 @@ function Details({
         />
       )}
       {state.account && <ThreadNotifications key={state.account+threadId} connection={connection} account={state.account} threadId={threadId} />}
+      {state.account && !threadId.endsWith("@chatroom") && threadId!=="filehelper" && threadId!==state.accounts.find(a=>a.id===state.account)?.ownUsername && state.contacts.some(c=>c.id===threadId) && <ContactDetails connection={connection} account={state.account} id={threadId} name={name}/>}
       {state.account && threadId.endsWith("@chatroom") && (
         <GroupSettings
           connection={connection}

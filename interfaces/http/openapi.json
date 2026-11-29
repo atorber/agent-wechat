@@ -64,6 +64,67 @@
         ],
         "type": "object"
       },
+      "BlockedControlCount": {
+        "description": "Commands of one form that keep sync batches blocked. Labels only: never a\npeer's identity or the control's contents.",
+        "properties": {
+          "batches": {
+            "description": "Number of distinct sync batches blocked by this form.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "commands": {
+            "description": "Number of blocked commands matching this form.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "messageType": {
+            "description": "AddMsg type, such as 51 (status) or 10002 (system).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs, as a JSON array.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peerKind": {
+            "description": "`group`, `excluded`, `classified` or `ordinary`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why the command is blocked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "systemKind": {
+            "description": "System message kind, such as `dynacfg`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "messageType",
+          "operationIds",
+          "systemKind",
+          "peerKind",
+          "reason",
+          "commands",
+          "batches"
+        ],
+        "type": "object"
+      },
       "CallAudioFormat": {
         "additionalProperties": false,
         "description": "The PCM format of call audio. The daemon currently supports only 16,000 Hz,\nmono, 20 ms frames.",
@@ -117,7 +178,7 @@
             "type": "boolean"
           },
           "conferenceVideo": {
-            "description": "Video in conference calls is available. This version never sets it.",
+            "description": "Video in conference calls is available.",
             "type": "boolean"
           },
           "directAudio": {
@@ -125,7 +186,7 @@
             "type": "boolean"
           },
           "directVideo": {
-            "description": "Direct video calls are available. This version never sets it.",
+            "description": "Direct video calls are available.",
             "type": "boolean"
           }
         },
@@ -163,23 +224,47 @@
         "type": "object"
       },
       "CallControl": {
-        "additionalProperties": false,
-        "description": "A control a call participant can report. A microphone update does not\nchange the audio format.",
-        "properties": {
-          "kind": {
-            "const": "microphone",
-            "type": "string"
+        "description": "A control a call participant can report. A microphone or camera update does\nnot reset the call's audio format.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "The participant's microphone.",
+            "properties": {
+              "kind": {
+                "const": "microphone",
+                "type": "string"
+              },
+              "muted": {
+                "description": "True when the microphone is muted.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "muted"
+            ],
+            "type": "object"
           },
-          "muted": {
-            "description": "True when the microphone is muted.",
-            "type": "boolean"
+          {
+            "additionalProperties": false,
+            "description": "The participant's camera.",
+            "properties": {
+              "enabled": {
+                "description": "True when the camera is sending video.",
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "camera",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "enabled"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "kind",
-          "muted"
-        ],
-        "type": "object"
+        ]
       },
       "CallDirection": {
         "description": "Whether this account placed the call or received it.",
@@ -276,6 +361,13 @@
         "additionalProperties": false,
         "description": "One participant in a conference call.",
         "properties": {
+          "cameraEnabled": {
+            "description": "Whether the participant's camera is on. Omitted until the server\nreports it; an omitted value is unknown, not false.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "contactId": {
             "description": "Contact ID of the participant.",
             "type": "string"
@@ -522,6 +614,17 @@
             ],
             "default": null,
             "description": "An incoming call that cannot be answered yet, or null."
+          },
+          "videoCapabilities": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CallVideoCapabilities"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Video codecs and bounds this daemon can exchange. Omitted when video is unavailable."
           }
         },
         "required": [
@@ -580,8 +683,82 @@
           }
         ]
       },
+      "CallTicketRequest": {
+        "additionalProperties": false,
+        "description": "Request body for issuing a short-lived single-use browser WebSocket ticket.",
+        "properties": {
+          "callId": {
+            "description": "Required when `socket` is `media`; omitted when `socket` is `control`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "socket": {
+            "$ref": "#/components/schemas/CallTicketSocket",
+            "description": "Which calls WebSocket this ticket authorizes."
+          }
+        },
+        "required": [
+          "socket"
+        ],
+        "type": "object"
+      },
+      "CallTicketResponse": {
+        "description": "Response returned when issuing a single-use browser WebSocket ticket.",
+        "properties": {
+          "callId": {
+            "description": "Bound call ID when `socket` is `media`. Omitted for `control`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expiresAt": {
+            "description": "Unix timestamp in seconds when the ticket expires.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "expiresInSeconds": {
+            "description": "Ticket lifetime in seconds from issuance.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "socket": {
+            "$ref": "#/components/schemas/CallTicketSocket",
+            "description": "Which calls WebSocket this ticket authorizes."
+          },
+          "ticket": {
+            "description": "Opaque single-use ticket to pass as `?ticket=` on the matching WebSocket URL. Do not log it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expiresAt",
+          "expiresInSeconds",
+          "socket"
+        ],
+        "type": "object"
+      },
+      "CallTicketSocket": {
+        "description": "Which calls WebSocket a single-use browser ticket authorizes.",
+        "oneOf": [
+          {
+            "const": "control",
+            "description": "The call control WebSocket (`/v1/accounts/{a}/calls/socket`).",
+            "type": "string"
+          },
+          {
+            "const": "media",
+            "description": "The call media WebSocket (`/v1/accounts/{a}/calls/{call}/media`).",
+            "type": "string"
+          }
+        ]
+      },
       "CallType": {
-        "description": "Whether a call is voice or video, independent of the media currently\nnegotiated. A video call can continue with audio only. This daemon places\nand answers voice calls only.",
+        "description": "Whether a call is voice or video, independent of the media currently\nnegotiated. A video call can continue with audio only.",
         "oneOf": [
           {
             "const": "voice",
@@ -591,6 +768,83 @@
           {
             "const": "video",
             "description": "A video call.",
+            "type": "string"
+          }
+        ]
+      },
+      "CallVideoCapabilities": {
+        "additionalProperties": false,
+        "description": "Video codecs and bounds advertised by the daemon or a ready client.",
+        "properties": {
+          "maxFps": {
+            "description": "Maximum frame rate in frames per second. Omitted when no cap is specified.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maxHeight": {
+            "description": "Maximum frame height in pixels. Omitted when no cap is specified.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maxWidth": {
+            "description": "Maximum frame width in pixels. Omitted when no cap is specified.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "receiveCodecs": {
+            "default": [],
+            "description": "Video codecs deliverable to a receiving client, in preference order.",
+            "items": {
+              "$ref": "#/components/schemas/CallVideoCodec"
+            },
+            "type": "array"
+          },
+          "sendCodecs": {
+            "default": [],
+            "description": "Video codecs accepted from a sending client, in preference order.",
+            "items": {
+              "$ref": "#/components/schemas/CallVideoCodec"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sendCodecs",
+          "receiveCodecs"
+        ],
+        "type": "object"
+      },
+      "CallVideoCodec": {
+        "description": "Video codec exchanged on a call media track.",
+        "oneOf": [
+          {
+            "const": "h265",
+            "description": "Annex-B H.265 / HEVC frames.",
+            "type": "string"
+          },
+          {
+            "const": "h264",
+            "description": "Annex-B H.264 / AVC frames.",
+            "type": "string"
+          },
+          {
+            "const": "jpeg",
+            "description": "Standalone JPEG still frames.",
             "type": "string"
           }
         ]
@@ -695,6 +949,20 @@
         },
         "required": [
           "ids"
+        ],
+        "type": "object"
+      },
+      "ContactMutationKeyQuery": {
+        "additionalProperties": false,
+        "description": "Original key for inspecting a contact mutation.",
+        "properties": {
+          "key": {
+            "description": "Original submitted idempotency key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
         ],
         "type": "object"
       },
@@ -886,7 +1154,7 @@
         "properties": {
           "after": {
             "default": null,
-            "description": "Return events after this cursor, a decimal string. Defaults to 0, the start.",
+            "description": "Return events after this cursor, a decimal string. Defaults to 0, which returns\n`event_cursor_expired` once older events have been dropped; use `newest` to start at the end.",
             "type": [
               "string",
               "null"
@@ -900,6 +1168,11 @@
               "integer",
               "null"
             ]
+          },
+          "newest": {
+            "default": false,
+            "description": "True to start at the end of the log instead of a cursor: a JSON page holds the most recent\nevents, oldest first, and its `nextCursor` is the newest event's cursor; the stream sends\nonly events added after it connects, unless a `Last-Event-ID` header resumes it. Cannot be\ncombined with `after`.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -1715,14 +1988,53 @@
               "null"
             ]
           },
+          "privacy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeContactPrivacySettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Current relationship settings, when available for this friend."
+          },
+          "privacyPending": {
+            "description": "True while an accepted relationship edit is awaiting contact sync.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "privacyUnavailable": {
+            "description": "Why a friend has no `privacy` or `privacyVersion`, so it can't be edited yet:\n`contact_privacy_unresolved` (refresh the contact),\n`ordinary_contact_required` (not supported for this contact),\n`profile_identity_unavailable` or `contact_flags_unresolved`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "privacyVersion": {
+            "description": "Version to send as `expectedVersion` when changing this contact's privacy\nor remark. It changes when the privacy or the relationship changes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "relation": {
-            "description": "Relationship to this account. It currently always reports `unknown`, including for saved\nfriends.",
+            "description": "Relationship evidence: `friend` when membership is established, `non_contact` when\nknown flags do not establish membership, or `unknown` when flags are unavailable.",
             "type": "string"
           },
           "remark": {
             "description": "Your private name for the contact. Null when none is saved.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "remarkPending": {
+            "description": "True while the remark is being fetched from WeChat after it changed, from\nthis account or another device. Edits are still accepted meanwhile.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -1784,6 +2096,387 @@
         ],
         "type": "object"
       },
+      "NativeContactPrivacySettings": {
+        "additionalProperties": false,
+        "description": "Relationship privacy selected by the account owner.",
+        "properties": {
+          "chatsOnly": {
+            "description": "Restrict this relationship to chats.",
+            "type": "boolean"
+          },
+          "hideMyPosts": {
+            "description": "Hide this account's Moments posts from this person.",
+            "type": "boolean"
+          },
+          "hideTheirPosts": {
+            "description": "Hide this person's Moments posts from this account.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chatsOnly",
+          "hideMyPosts",
+          "hideTheirPosts"
+        ],
+        "type": "object"
+      },
+      "NativeContactRequest": {
+        "description": "One per-peer canonical request conversation with a current action/version.",
+        "properties": {
+          "actionable": {
+            "description": "Whether the current incoming request can be accepted locally.",
+            "type": "boolean"
+          },
+          "attention": {
+            "description": "Incoming request needing attention in navigation badges.",
+            "type": "boolean"
+          },
+          "direction": {
+            "description": "Incoming or outgoing current row direction.",
+            "type": "string"
+          },
+          "displayName": {
+            "description": "Saved contact label or retained peer identity.",
+            "type": "string"
+          },
+          "history": {
+            "description": "Retained per-message verification history.",
+            "items": {
+              "$ref": "#/components/schemas/NativeContactRequestMessage"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Opaque request identity.",
+            "type": "string"
+          },
+          "isContact": {
+            "description": "Whether current canonical membership establishes a contact.",
+            "type": "boolean"
+          },
+          "message": {
+            "description": "Current verification text.",
+            "type": "string"
+          },
+          "peerId": {
+            "description": "Saved peer identity; does not itself establish friendship.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`contact`, `request_received` or `request_sent`; history is not server pending proof.",
+            "type": "string"
+          },
+          "updatedAt": {
+            "description": "Current row time in Unix seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "version": {
+            "description": "Exact version for accept/delete preconditions.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "peerId",
+          "displayName",
+          "direction",
+          "message",
+          "updatedAt",
+          "version",
+          "isContact",
+          "actionable",
+          "attention",
+          "state",
+          "history"
+        ],
+        "type": "object"
+      },
+      "NativeContactRequestAccept": {
+        "additionalProperties": false,
+        "description": "Accept the inspected request with optional initial relationship privacy.",
+        "properties": {
+          "expectedVersion": {
+            "description": "Current request version returned by get/list.",
+            "type": "string"
+          },
+          "privacy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeContactPrivacySettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Initial relationship privacy; omission keeps the supported default."
+          }
+        },
+        "required": [
+          "expectedVersion"
+        ],
+        "type": "object"
+      },
+      "NativeContactRequestMessage": {
+        "description": "One saved verification-history entry without protocol tickets or XML.",
+        "properties": {
+          "createdAt": {
+            "description": "Original event time in Unix seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Incoming or outgoing.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Verification text, treated as untrusted display data.",
+            "type": "string"
+          },
+          "serverId": {
+            "description": "Original server ID as a decimal string; sent entries may use zero.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "serverId",
+          "message",
+          "createdAt",
+          "direction"
+        ],
+        "type": "object"
+      },
+      "NativeContactRequestPage": {
+        "description": "One page of per-peer request conversations.",
+        "properties": {
+          "asOfEventCursor": {
+            "description": "Event boundary of the retained list, for continuing the existing account event stream.",
+            "type": "string"
+          },
+          "coverage": {
+            "description": "Local profile coverage description."
+          },
+          "items": {
+            "description": "Canonical request rows in update-time order.",
+            "items": {
+              "$ref": "#/components/schemas/NativePageItemOfNativeContactRequest"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Opaque continuation, or null after the final page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pendingIncomingCount": {
+            "description": "Incoming actionable rows needing attention across all filters.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sourceGeneration": {
+            "description": "Version of this filtered result collection.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor",
+          "sourceGeneration",
+          "coverage",
+          "pendingIncomingCount",
+          "asOfEventCursor"
+        ],
+        "type": "object"
+      },
+      "NativeContactRequestQuery": {
+        "additionalProperties": false,
+        "description": "Request-list filters. Both directions are included when omitted.",
+        "properties": {
+          "actionable": {
+            "description": "Include only current acceptance candidates when true.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cursor": {
+            "description": "Exact continuation from the same query.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "description": "Incoming or outgoing direction.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Page size, from 1 to 200; default 50.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "search": {
+            "description": "Match saved labels, peer identities or verification text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "NativeContactRequestSend": {
+        "additionalProperties": false,
+        "description": "Send one greeting to a resolved person.",
+        "properties": {
+          "message": {
+            "description": "Greeting supplied by the owner; no automatic default is inserted.",
+            "type": "string"
+          },
+          "privacy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeContactPrivacySettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Initial relationship privacy; omission keeps the supported default."
+          },
+          "recipientRef": {
+            "description": "Exact reference returned by discovery on this account.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipientRef",
+          "message"
+        ],
+        "type": "object"
+      },
+      "NativeContactRequestVersion": {
+        "additionalProperties": false,
+        "description": "Precondition for accepting or locally deleting the inspected request.",
+        "properties": {
+          "expectedVersion": {
+            "description": "Current request version returned by get/list.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion"
+        ],
+        "type": "object"
+      },
+      "NativeContactSearch": {
+        "description": "Sanitized discovery preview with a short-lived account/session-bound send reference.",
+        "properties": {
+          "contactId": {
+            "description": "Canonical saved contact ID when membership is established for this identity.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "displayName": {
+            "description": "Display query for the discovered identity.",
+            "type": "string"
+          },
+          "expiresAt": {
+            "description": "Unix seconds after which a new discovery is required.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "recipientRef": {
+            "description": "Opaque send reference when verification material is available; null for matches without it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeContactRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Existing request conversation for the resolved identity, when retained locally."
+          },
+          "source": {
+            "description": "Always `wechat` for this endpoint.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "displayName",
+          "recipientRef",
+          "expiresAt",
+          "source",
+          "request",
+          "contactId"
+        ],
+        "type": "object"
+      },
+      "NativeContactSearchRequest": {
+        "additionalProperties": false,
+        "description": "Live WeChat contact discovery input. Email and broad nickname search are not supported.",
+        "properties": {
+          "query": {
+            "description": "Exact WeChat ID query. Phone lookup has not been verified.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "NativeContactUpdate": {
+        "additionalProperties": false,
+        "description": "Update supported contact settings after inspecting their current version.",
+        "properties": {
+          "expectedVersion": {
+            "description": "Version from the contact's `privacyVersion` on this account.",
+            "type": "string"
+          },
+          "privacy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeContactPrivacySettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Desired relationship settings; unrelated contact flags are preserved.\nSend either `privacy` or `remark` in one request."
+          },
+          "remark": {
+            "description": "New personal remark: a string sets it, `null` clears it, and omitting\nit keeps the current remark. Outer whitespace is removed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "expectedVersion"
+        ],
+        "type": "object"
+      },
       "NativeEvent": {
         "description": "An entry in the account's event log, which keeps only about the most recent 10,000 events.",
         "properties": {
@@ -1799,7 +2492,7 @@
             "description": "Details of the event. The fields depend on `kind`; for example `message.committed` carries\n`messageId` and `threadId`."
           },
           "kind": {
-            "description": "Kind of event, such as `message.committed`, `thread.updated`, `group.updated`,\n`operation.updated` or `send.updated`.",
+            "description": "Kind of event, such as `message.committed`, `message.updated`, `thread.updated`,\n`group.updated`, `operation.updated` or `send.updated`.",
             "type": "string"
           }
         },
@@ -2637,6 +3330,17 @@
         ],
         "description": "One entry on a page: the resource itself, or a tombstone when the resource has been removed\nsince the list was first read."
       },
+      "NativePageItemOfNativeContactRequest": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/NativeContactRequest"
+          },
+          {
+            "$ref": "#/components/schemas/NativeTombstone"
+          }
+        ],
+        "description": "One entry on a page: the resource itself, or a tombstone when the resource has been removed\nsince the list was first read."
+      },
       "NativePageItemOfNativeGroup": {
         "anyOf": [
           {
@@ -3383,6 +4087,13 @@
               "null"
             ]
           },
+          "relation": {
+            "description": "Contact lists only: friend (default), non_contact, unknown, or all cached people.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "search": {
             "description": "Text to search for, up to 256 characters. The name `query` is accepted too.",
             "type": [
@@ -3786,6 +4497,84 @@
           "threadId",
           "title",
           "url"
+        ],
+        "type": "object"
+      },
+      "SkippedControlCount": {
+        "description": "Commands of one form that were skipped as handled because this build\ncan't apply them. Labels only: never a peer's identity or the command's\ncontents.",
+        "properties": {
+          "batches": {
+            "description": "Number of distinct sync batches containing this skipped form.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "classification": {
+            "description": "What kind of command it was, such as `status_notification`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commandId": {
+            "description": "Sync command ID, such as 5 (AddMsg) or 44.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "commands": {
+            "description": "Number of skipped commands matching this form.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "messageType": {
+            "description": "AddMsg type, such as 51 (status) or 10002 (system).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs, as a JSON array.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peerKind": {
+            "description": "`group`, `excluded`, `classified` or `ordinary`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why this build can't apply it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "systemKind": {
+            "description": "System message kind, such as `dynacfg`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commandId",
+          "messageType",
+          "classification",
+          "operationIds",
+          "systemKind",
+          "peerKind",
+          "reason",
+          "commands",
+          "batches"
         ],
         "type": "object"
       },
@@ -4316,6 +5105,98 @@
             "type": "string"
           }
         ]
+      },
+      "StorageCount": {
+        "description": "Row count and stored bytes of one table or runtime family.",
+        "properties": {
+          "bytes": {
+            "description": "Stored payload bytes across those rows.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "description": "Table name or runtime key family prefix.",
+            "type": "string"
+          },
+          "rows": {
+            "description": "Number of stored rows in this table or family.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "rows",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "StorageUsage": {
+        "description": "Size of an account sidecar and the unresolved work that keeps records whole.",
+        "properties": {
+          "blockedControls": {
+            "description": "Status and system controls (AddMsg types 51 and 10002) recorded by an\nearlier version as keeping sync batches blocked, by form. Such\ncontrols are now skipped (see `skipped_controls`), so this only lists\nbatches no retry has reached yet. Batches waiting on local work, such\nas a group refresh, aren't listed.",
+            "items": {
+              "$ref": "#/components/schemas/BlockedControlCount"
+            },
+            "type": "array"
+          },
+          "fileBytes": {
+            "description": "Total allocated size of `control.sqlite` in bytes.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "freeBytes": {
+            "description": "Unused freelist bytes inside `control.sqlite`.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "retiredKeys": {
+            "description": "Number of retired idempotency key and operation ID digests kept to prevent replay.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "runtimeFamilies": {
+            "description": "The largest runtime key families, by stored bytes.",
+            "items": {
+              "$ref": "#/components/schemas/StorageCount"
+            },
+            "type": "array"
+          },
+          "skippedControls": {
+            "description": "Commands this build couldn't apply and skipped as handled, by form.\nThe labels are kept for good, like the commands' raw bytes, so a later\nversion can find and apply them.",
+            "items": {
+              "$ref": "#/components/schemas/SkippedControlCount"
+            },
+            "type": "array"
+          },
+          "tables": {
+            "description": "Per-table row and byte counts, largest first.",
+            "items": {
+              "$ref": "#/components/schemas/StorageCount"
+            },
+            "type": "array"
+          },
+          "unresolved": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "description": "Records retention keeps whole until they finish or expire.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "fileBytes",
+          "freeBytes",
+          "tables",
+          "runtimeFamilies",
+          "unresolved",
+          "blockedControls",
+          "skippedControls",
+          "retiredKeys"
+        ],
+        "type": "object"
       },
       "TextMentionPosition": {
         "additionalProperties": false,
@@ -5216,6 +6097,71 @@
         "x-agent-wechat-websocket": "asyncapi.json#/channels/control"
       }
     },
+    "/v1/accounts/{a}/calls/tickets": {
+      "post": {
+        "operationId": "createCallSocketTicket",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallTicketResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "calls"
+            ]
+          }
+        ],
+        "summary": "Issue a short-lived single-use ticket for opening a call WebSocket from a browser.",
+        "tags": [
+          "calls"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/CallTicketRequest"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/CallTicketResponse"
+          }
+        ]
+      }
+    },
     "/v1/accounts/{a}/calls/{call}/media": {
       "get": {
         "operationId": "openCallMediaSocket",
@@ -5257,7 +6203,7 @@
             ]
           }
         ],
-        "summary": "Open the call media WebSocket that carries audio for a call you own. See calls-websocket.txt.",
+        "summary": "Open the call media WebSocket that carries binary audio and video for a call you own. See calls-websocket.txt.",
         "tags": [
           "calls"
         ],
@@ -5420,6 +6366,412 @@
         ]
       }
     },
+    "/v1/accounts/{a}/contact-mutations/by-idempotency-key": {
+      "get": {
+        "operationId": "contactMutationByKey",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "contactMutationKeyQuery",
+            "schema": {
+              "$ref": "#/components/schemas/ContactMutationKeyQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Inspect a contact operation using its original idempotency key.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/contact-requests": {
+      "get": {
+        "operationId": "contactRequests",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "nativeContactRequestQuery",
+            "schema": {
+              "$ref": "#/components/schemas/NativeContactRequestQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeContactRequestPage"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List saved incoming and outgoing request conversations.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeContactRequestPage"
+          }
+        ]
+      },
+      "post": {
+        "operationId": "sendContactRequest",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeContactRequestSend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Send one friend request with an account-bound discovery reference.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/contact-requests/{id}": {
+      "delete": {
+        "operationId": "deleteContactRequest",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque friend request conversation ID from list/get.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeContactRequestVersion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Delete local request history; does not reject or cancel on the server.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      },
+      "get": {
+        "operationId": "contactRequest",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque friend request conversation ID from list/get.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeContactRequest"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read a request conversation and its current version.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeContactRequest"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/contact-requests/{id}/accept": {
+      "post": {
+        "operationId": "acceptContactRequest",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque friend request conversation ID from list/get.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeContactRequestAccept"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Accept the exact inspected incoming request.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
     "/v1/accounts/{a}/contact-sync": {
       "post": {
         "operationId": "syncContacts",
@@ -5518,7 +6870,7 @@
             ]
           }
         ],
-        "summary": "List the saved contacts.",
+        "summary": "List contacts and their relationship privacy when available.",
         "tags": [
           "contacts"
         ],
@@ -5584,6 +6936,74 @@
       }
     },
     "/v1/accounts/{a}/contacts/{id}": {
+      "delete": {
+        "operationId": "removeContact",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Contact ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Remove this account contact relationship, preserving chat history.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      },
       "get": {
         "operationId": "getContact",
         "parameters": [
@@ -5631,13 +7051,91 @@
             ]
           }
         ],
-        "summary": "Show one saved contact.",
+        "summary": "Show one contact and its relationship privacy when available.",
         "tags": [
           "contacts"
         ],
         "x-agent-wechat-sdk-response": [
           {
             "$ref": "#/components/schemas/NativeContact"
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "updateContact",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Contact ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeContactUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Change relationship privacy or the remark against the inspected version.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
           }
         ]
       }
@@ -5689,7 +7187,7 @@
             ]
           }
         ],
-        "summary": "Ask WeChat for the latest details of one contact. Poll the returned operation.",
+        "summary": "Ask WeChat for the latest contact details and privacy. Poll the returned operation.",
         "tags": [
           "contacts"
         ],
@@ -8978,6 +10476,66 @@
         ]
       }
     },
+    "/v1/accounts/{a}/search/contacts": {
+      "post": {
+        "operationId": "searchContacts",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeContactSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeContactSearch"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Discover a person on WeChat and return an opaque send reference.",
+        "tags": [
+          "contacts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeContactSearch"
+          }
+        ]
+      }
+    },
     "/v1/accounts/{a}/sends": {
       "post": {
         "description": "Scope: send, plus read when a text send quotes a message.",
@@ -10111,6 +11669,51 @@
         ]
       }
     },
+    "/v1/accounts/{a}/storage": {
+      "get": {
+        "operationId": "getAccountStorage",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageUsage"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Report the size of the account's control database and counts of pending, blocked or needs-review work.",
+        "tags": [
+          "accounts"
+        ]
+      }
+    },
     "/v1/accounts/{a}/sync": {
       "post": {
         "operationId": "sync",
@@ -10969,7 +12572,7 @@
       "name": "auth"
     },
     {
-      "description": "Voice calls. The two sockets are described in asyncapi.json.",
+      "description": "Voice and video calls. The two sockets are described in asyncapi.json.",
       "name": "calls"
     },
     {

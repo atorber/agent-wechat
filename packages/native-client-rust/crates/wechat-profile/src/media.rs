@@ -137,6 +137,67 @@ pub fn cache_voice_projection(
     })
 }
 
+/// Update an existing type-34 voice message row's `message_content` in place when a
+/// streaming voice upload (`endflag="0"`) settles with its finalized `<voicemsg>` XML.
+///
+/// Touches only a matching `local_type = 34` row in `message_0.db`, so recalled or
+/// unrelated rows are never overwritten. Returns `Ok(None)` when no matching type-34
+/// row exists. Replaying the same `content` against the same row is idempotent and
+/// keeps `create_time`, `sort_seq`, and `local_id` unchanged.
+///
+/// Caller obligations: the caller must hold exclusive profile ownership (checked via
+/// `options`) and persist its own durable operational receipt before and after calling
+/// this function so crash recovery does not drop follow-up events or media downloads.
+pub fn apply_voice_message_update(
+    location: &ProfileLocation,
+    keys: &KeyFile,
+    peer: &str,
+    server_id: &str,
+    content: &str,
+    options: &WriteOptions,
+) -> Result<Option<SourceMessageId>> {
+    ownership(location, keys, options)?;
+    if content.is_empty() || content.len() > 1024 * 1024 || content.contains('\0') {
+        return Err(ProfileError::InvalidMetadata);
+    }
+    let Some(source) = find_projected_message(location, keys, peer, server_id, options)? else {
+        return Ok(None);
+    };
+    let sid = server_id
+        .parse::<u64>()
+        .map_err(|_| ProfileError::InvalidMetadata)?;
+    let local = source
+        .local_id
+        .parse::<i64>()
+        .map_err(|_| ProfileError::InvalidMetadata)?;
+    let mut messages = open_write(location, &source.database, keys, options.allow_plaintext)?;
+    crate::writer::exact_columns(
+        &messages,
+        &source.database,
+        &source.table,
+        crate::writer::MESSAGE_COLUMNS,
+    )?;
+    let table = crate::schema::quote_identifier(&source.table);
+    let compressed = match compressed_profile_field(content.as_bytes())? {
+        SqlValue::Blob(encoded) => {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| ProfileError::InvalidMetadata)?
+        }
+        _ => return Err(ProfileError::InvalidMetadata),
+    };
+    let tx = messages.transaction()?;
+    let updated = tx.execute(
+        &format!(
+            "UPDATE {table} SET message_content=?3,WCDB_CT_message_content=4 WHERE local_id=?1 AND server_id=?2 AND (local_type & 0x7fffffff)=34"
+        ),
+        params![local, sid as i64, compressed],
+    )?;
+    tx.commit()?;
+    Ok((updated > 0).then_some(source))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardlinkKind {
@@ -981,10 +1042,12 @@ pub struct AppliedImageCache {
     pub plaintext_bytes: usize,
     pub encoded_bytes: usize,
 }
-/// Cache one actual JPEG/PNG quality under a deterministic local basename. The
+/// Cache one actual image quality under a deterministic local basename. The
 /// observed DAT/resource/hardlink representation is retained; basename allocation
 /// and UTC month are local policies, not a claim about the native generator.
-/// No other variant is removed. Original bytes must match the message XML MD5.
+/// No other variant is removed. Server-transcoded originals (for example HEIC
+/// delivered as JPEG) are recorded under their delivered plaintext MD5 and
+/// encoded DAT size, matching official Linux 4.1.13.26.
 pub fn cache_image_projection(
     location: &ProfileLocation,
     keys: &KeyFile,
@@ -1012,34 +1075,6 @@ pub fn cache_image_projection(
         .ok_or(ProfileError::ImageKeyUnavailable)?;
     let encoded = crate::encode_dat_v2(plaintext, key, None)?;
     let hash = format!("{:x}", Md5::digest(plaintext));
-    if quality == ImageQuality::Original {
-        let c = open_write(location, &source.database, keys, options.allow_plaintext)?;
-        let row = c.query_row(
-            &format!(
-                "SELECT * FROM {} WHERE local_id=?1",
-                crate::schema::quote_identifier(&source.table)
-            ),
-            [binding.local],
-            crate::reader::raw,
-        )?;
-        let decoded = crate::reader::decode(
-            &row,
-            "message_content",
-            "WCDB_CT_message_content",
-            4 * 1024 * 1024,
-        )?;
-        if crate::images::image_md5(
-            decoded
-                .text
-                .as_deref()
-                .ok_or(ProfileError::InvalidMetadata)?,
-        )?
-        .as_deref()
-            != Some(hash.as_str())
-        {
-            return Err(ProfileError::InvalidMetadata);
-        }
-    }
     let db = find_database(location, "message_resource.db")?;
     let c = open_write(location, &db, keys, options.allow_plaintext)?;
     let mut rows=c.prepare("SELECT i.packed_info FROM MessageResourceInfo i JOIN ChatName2Id n ON n.rowid=i.chat_id WHERE n.user_name=?1 AND i.message_local_id=?2 AND i.message_create_time=?3 AND i.message_svr_id=?4 LIMIT 3")?.query_map(params![chat,binding.local,binding.time,binding.server],|r|r.get::<_,Vec<u8>>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
@@ -1316,6 +1351,7 @@ fn attachment_xml(
                             "rawmd5",
                             "cdnthumblength",
                             "cdnthumbmd5",
+                            "tpthumblength",
                         ]
                         .contains(&name)
                         {
@@ -1811,14 +1847,20 @@ pub fn cache_video_projection_payload(
     let xml = attachment_xml(location, keys, source, &binding, options)?;
     let attrs = xml.video.as_ref().ok_or(ProfileError::InvalidMetadata)?;
     let (size, digest) = match quality {
-        VideoQuality::Normal => ("length", "md5"),
-        VideoQuality::Original => ("rawlength", "rawmd5"),
-        VideoQuality::Thumbnail => ("cdnthumblength", "cdnthumbmd5"),
+        VideoQuality::Normal => (attrs.get("length"), attrs.get("md5")),
+        VideoQuality::Original => (attrs.get("rawlength"), attrs.get("rawmd5")),
+        VideoQuality::Thumbnail => (
+            attrs
+                .get("cdnthumblength")
+                .filter(|s| !s.is_empty() && s.as_str() != "0")
+                .or_else(|| attrs.get("tpthumblength").filter(|s| !s.is_empty())),
+            attrs.get("cdnthumbmd5"),
+        ),
     };
     let digests = bytes_match_metadata(
         plaintext,
-        attrs.get(size).ok_or(ProfileError::InvalidMetadata)?,
-        attrs.get(digest).map(String::as_str),
+        size.ok_or(ProfileError::InvalidMetadata)?,
+        digest.map(String::as_str),
         quality != VideoQuality::Thumbnail,
         MAX_CACHED_MEDIA_BYTES,
     )?;

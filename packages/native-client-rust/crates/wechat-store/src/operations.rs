@@ -14,7 +14,7 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 /// The account `control.sqlite` schema version after every migration.
-pub(crate) const ACCOUNT_SCHEMA_VERSION: i64 = 13;
+pub const ACCOUNT_SCHEMA_VERSION: i64 = 15;
 pub fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -29,6 +29,15 @@ pub struct Event {
     pub kind: String,
     pub data: Value,
     pub created_at: String,
+}
+fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+    let raw: String = r.get(2)?;
+    Ok(Event {
+        cursor: r.get::<_, i64>(0)?.to_string(),
+        kind: r.get(1)?,
+        data: serde_json::from_str(&raw).unwrap_or(Value::Null),
+        created_at: r.get(3)?,
+    })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -332,11 +341,23 @@ impl Store {
             tx.execute_batch(include_str!("../migrations/account/V013__media_files.sql"))?;
             tx.commit()?;
         }
+        if version < 14 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!(
+                "../migrations/account/V014__contact_mutations.sql"
+            ))?;
+            tx.commit()?;
+        }
+        if version < 15 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("../migrations/account/V015__retired_keys.sql"))?;
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn protected_state_exists(&self) -> Result<bool> {
         for account in self.accounts()? {
-            if self.control(&account.id,|db|Ok(db.query_row("SELECT (SELECT count(*) FROM runtime)+(SELECT count(*) FROM outbox)+(SELECT count(*) FROM apply_intents)+(SELECT count(*) FROM media_sources)+(SELECT count(*) FROM media_jobs)+(SELECT count(*) FROM media_assets)+(SELECT count(*) FROM pagination_views)+(SELECT count(*) FROM message_recalls)+(SELECT count(*) FROM outgoing_recalls)+(SELECT count(*) FROM group_mutations)+(SELECT count(*) FROM call_sessions)+(SELECT count(*) FROM call_actions)",[],|r|r.get::<_,i64>(0))?>0))? {return Ok(true);}
+            if self.control(&account.id,|db|Ok(db.query_row("SELECT (SELECT count(*) FROM runtime WHERE key NOT GLOB 'retention-day:*')+(SELECT count(*) FROM outbox)+(SELECT count(*) FROM apply_intents)+(SELECT count(*) FROM media_sources)+(SELECT count(*) FROM media_jobs)+(SELECT count(*) FROM media_assets)+(SELECT count(*) FROM pagination_views)+(SELECT count(*) FROM message_recalls)+(SELECT count(*) FROM outgoing_recalls)+(SELECT count(*) FROM group_mutations)+(SELECT count(*) FROM contact_mutations)+(SELECT count(*) FROM call_sessions)+(SELECT count(*) FROM call_actions)",[],|r|r.get::<_,i64>(0))?>0))? {return Ok(true);}
         }
         Ok(false)
     }
@@ -373,6 +394,8 @@ impl Store {
         })
     }
     pub fn put_runtime(&self, id: &str, key: &str, value: &[u8]) -> Result<()> {
+        // A key this long is a bug, such as a key that grows on each retry.
+        anyhow::ensure!(key.len() <= crate::MAX_RUNTIME_KEY, "runtime_key_too_long");
         self.control(id,|db|{db.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;Ok(())})
     }
     pub fn clear_runtime(&self, id: &str, key: &str) -> Result<()> {
@@ -397,6 +420,16 @@ impl Store {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+    /// Queued BigXml expansion jobs, ordered oldest first, without starving behind backoff keys.
+    pub fn big_xml_jobs(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        self.control(account, |db| {
+            let mut query = db.prepare(
+                "SELECT key,value FROM runtime WHERE substr(key,1,15)='big-xml-expand:' ORDER BY rowid LIMIT 1000",
+            )?;
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
     pub fn append_event(&self, id: &str, kind: &str, data: &Value) -> Result<Event> {
         self.control(id, |db| {
             let tx = db.transaction()?;
@@ -409,10 +442,7 @@ impl Store {
                 "INSERT INTO events VALUES(?1,?2,?3,?4)",
                 params![seq, kind, serde_json::to_string(data)?, now],
             )?;
-            tx.execute(
-                "DELETE FROM events WHERE sequence < ?1",
-                [seq.saturating_sub(10_000)],
-            )?;
+            crate::trim_events(&tx)?;
             tx.commit()?;
             Ok(Event {
                 cursor: seq.to_string(),
@@ -428,9 +458,24 @@ impl Store {
         let earliest:Option<i64>=db.query_row("SELECT MIN(sequence) FROM events",[],|r|r.get(0))?;
         if earliest.is_some_and(|first|after<first-1) {bail!("event_cursor_expired");}
         let mut q=db.prepare("SELECT sequence,kind,data_json,created_at FROM events WHERE sequence>?1 ORDER BY sequence LIMIT ?2")?;
-        let rows=q.query_map(params![after,limit as i64],|r|{let raw:String=r.get(2)?;Ok(Event {cursor:r.get::<_,i64>(0)?.to_string(),kind:r.get(1)?,data:serde_json::from_str(&raw).unwrap_or(Value::Null),created_at:r.get(3)?})})?;
+        let rows=q.query_map(params![after,limit as i64],event_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
+    }
+    /// The newest `limit` retained events, oldest first. It takes no cursor,
+    /// so it reads the end of the log even when cursor 0 has expired.
+    pub fn newest_events(&self, id: &str, limit: usize) -> Result<Vec<Event>> {
+        self.control(id, |db| {
+            if !(1..=200).contains(&limit) {
+                bail!("invalid event cursor/limit");
+            }
+            let mut q = db.prepare(
+                "SELECT sequence,kind,data_json,created_at FROM \
+                 (SELECT * FROM events ORDER BY sequence DESC LIMIT ?1) ORDER BY sequence",
+            )?;
+            let rows = q.query_map([limit as i64], event_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
     pub fn acknowledge(&self, id: &str, consumer: &str, cursor: i64) -> Result<()> {
         self.control(id,|db|{
@@ -446,14 +491,15 @@ impl Store {
             let changed=tx.execute("INSERT INTO operations VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET state=excluded.state,result_json=excluded.result_json,updated_at=excluded.updated_at WHERE operations.state NOT IN ('cancelled','succeeded','failed','expired','rejected','needs_login','needs_review') OR operations.state=excluded.state",params![op.id,op.kind,op.state,serde_json::to_string(&op.result)?,op.created_at,op.updated_at])?;
             if changed==1 {
                 tx.execute("INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",params![serde_json::to_string(&serde_json::json!({"id":op.id,"state":op.state,"kind":op.kind}))?,op.updated_at])?;
-                let seq=tx.last_insert_rowid();tx.execute("DELETE FROM events WHERE sequence<=?1",[seq.saturating_sub(10_000)])?;
+                crate::trim_events(&tx)?;
             }
             tx.commit()?;Ok(())
         })
     }
     pub fn operation(&self, account: &str, id: &str) -> Result<Operation> {
         self.control(account,|db|{
-        let (kind,state,result,created,updated):(String,String,String,String,String)=db.query_row("SELECT kind,state,result_json,created_at,updated_at FROM operations WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        let row=db.query_row("SELECT kind,state,result_json,created_at,updated_at FROM operations WHERE id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).map_err(anyhow::Error::from);
+        let (kind,state,result,created,updated)=crate::retention::expired_if_missing(db,crate::retention::OPERATION_ID,id,row)?;
         Ok(Operation {id:id.into(),account_id:account.into(),kind,state,result:serde_json::from_str(&result)?,created_at:created,updated_at:updated})
     })
     }
@@ -470,6 +516,9 @@ impl Store {
             let now = chrono::Utc::now().to_rfc3339();
             for (id, kind) in &rows {
                 tx.execute("UPDATE operations SET state='failed',result_json=?1,updated_at=?2 WHERE id=?3", params![serde_json::to_string(&serde_json::json!({"code":"operation_interrupted","stagedDataRetained":true}))?,now,id])?;
+                if kind == "login" {
+                    tx.execute("DELETE FROM runtime WHERE key=?1", [format!("qr:{id}")])?;
+                }
                 tx.execute("INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)", params![serde_json::to_string(&serde_json::json!({"id":id,"kind":kind,"state":"failed"}))?,now])?;
             }
             tx.commit()?;
@@ -518,6 +567,12 @@ impl Store {
                 let intent = read_send(&tx, account, &id)?;
                 return Ok((intent, false));
             }
+            crate::retention::ensure_key_live(&tx, crate::retention::SEND_KEY, key)?;
+            crate::retention::ensure_key_live(
+                &tx,
+                crate::retention::MEDIA_KEY,
+                &format!("send:{key}"),
+            )?;
             let id = uuid::Uuid::new_v4().to_string();
             let now = chrono::Utc::now().to_rfc3339();
             tx.execute(
@@ -532,17 +587,20 @@ impl Store {
                     chrono::Utc::now().to_rfc3339()
                 ],
             )?;
-            let seq = tx.last_insert_rowid();
-            tx.execute(
-                "DELETE FROM events WHERE sequence<=?1",
-                [seq.saturating_sub(10_000)],
-            )?;
+            crate::trim_events(&tx)?;
             tx.commit()?;
             Ok((intent, true))
         })
     }
     pub fn send(&self, account: &str, id: &str) -> Result<SendIntent> {
-        self.control(account, |db| read_send(db, account, id))
+        self.control(account, |db| {
+            crate::retention::expired_if_missing(
+                db,
+                crate::retention::SEND_ID,
+                id,
+                read_send(db, account, id),
+            )
+        })
     }
     pub fn queued_sends(&self, account: &str) -> Result<Vec<String>> {
         self.control(account, |db| {
@@ -571,7 +629,7 @@ impl Store {
             tx.execute("UPDATE outbox SET state=?2,server_id=COALESCE(?3,server_id),error_code=?4 WHERE id=?1 AND state!='cancelled'",params![id,state,server_id,error])?;
             let intent=read_send(&tx,account,id)?;
             tx.execute("INSERT INTO events(kind,data_json,created_at)VALUES('send.updated',?1,?2)",params![serde_json::to_string(&intent)?,chrono::Utc::now().to_rfc3339()])?;
-            let seq=tx.last_insert_rowid();tx.execute("DELETE FROM events WHERE sequence<=?1",[seq.saturating_sub(10_000)])?;
+            crate::trim_events(&tx)?;
             tx.commit()?;Ok(intent)
         })
     }
@@ -667,6 +725,16 @@ impl Store {
             Ok(())
         })
     }
+    /// Sync batches held back by a command that couldn't be applied.
+    pub fn blocked_sync_count(&self, account: &str) -> Result<usize> {
+        self.control(account, |db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM apply_intents WHERE state='blocked'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as usize)
+        })
+    }
     pub fn retry_blocked(&self, account: &str) -> Result<()> {
         self.control(account, |db| {
             db.execute(
@@ -744,10 +812,7 @@ impl Store {
                 "INSERT INTO runtime VALUES(?1,?2)",
                 params![receipt, seq.to_string().as_bytes()],
             )?;
-            tx.execute(
-                "DELETE FROM events WHERE sequence < ?1",
-                [seq.saturating_sub(10_000)],
-            )?;
+            crate::trim_events(&tx)?;
             tx.commit()?;
             Ok(Some(Event {
                 cursor: seq.to_string(),
@@ -977,12 +1042,16 @@ mod tests {
                 })
                 .unwrap();
         }
+        store
+            .put_runtime("test", "qr:active-login", b"sealed-qr")
+            .unwrap();
         store.control("test", |db| { db.execute_batch("CREATE TRIGGER reject_restart_event BEFORE INSERT ON events WHEN NEW.kind='operation.updated' BEGIN SELECT RAISE(ABORT,'event unavailable'); END;")?; Ok(()) }).unwrap();
         assert!(store.recover_interrupted_operations("test").is_err());
         assert_eq!(
             store.operation("test", "active-sync").unwrap().state,
             "running"
         );
+        assert!(store.runtime("test", "qr:active-login").unwrap().is_some());
         store
             .control("test", |db| {
                 db.execute_batch("DROP TRIGGER reject_restart_event;")?;
@@ -994,6 +1063,7 @@ mod tests {
             store.operation("test", "active-login").unwrap().result["code"],
             "operation_interrupted"
         );
+        assert!(store.runtime("test", "qr:active-login").unwrap().is_none());
         assert_eq!(store.operation("test", "done").unwrap().state, "succeeded");
         assert_eq!(store.operation("test", "logout").unwrap().state, "running");
         assert_eq!(store.recover_interrupted_operations("test").unwrap(), 0);
@@ -1064,6 +1134,41 @@ mod tests {
         store.acknowledge("test", "consumer", 0).unwrap();
         assert!(store.acknowledge("test", "consumer", 2).is_err());
         assert_eq!(store.read_version("test", "thread").unwrap(), "0");
+    }
+    #[test]
+    fn newest_events_read_the_end_of_a_trimmed_log() {
+        let (_t, store) = setup();
+        assert!(store.newest_events("test", 1).unwrap().is_empty());
+        let limit = crate::EVENT_LIMIT;
+        store
+            .control("test", |db| {
+                let tx = db.transaction()?;
+                for n in 1..=limit + 5 {
+                    tx.execute(
+                        "INSERT INTO events VALUES(?1,'account.push',?2,'2026-01-01T00:00:00+00:00')",
+                        params![n, format!("{{\"n\":{n}}}")],
+                    )?;
+                }
+                crate::trim_events(&tx)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        // The oldest kept event is 6, so cursor 0 has expired.
+        let error = store.events("test", 0, 1).unwrap_err();
+        assert_eq!(error.to_string(), "event_cursor_expired");
+        assert_eq!(store.events("test", 5, 1).unwrap()[0].cursor, "6");
+        let newest = store.newest_events("test", 3).unwrap();
+        let cursors: Vec<_> = newest.iter().map(|e| e.cursor.as_str()).collect();
+        let head = limit + 5;
+        assert_eq!(
+            cursors,
+            [head - 2, head - 1, head].map(|n| n.to_string()),
+            "newest events are returned oldest first"
+        );
+        assert_eq!(newest[2].data["n"], head);
+        assert!(store.newest_events("test", 0).is_err());
+        assert!(store.newest_events("test", 201).is_err());
     }
     #[test]
     fn read_generation_and_recovery_intent_are_compare_and_swap() {
@@ -1258,7 +1363,7 @@ mod runtime_prefix_tests {
             .stage_sync("test", "old", b"old sealed commands", b"message cursor")
             .unwrap();
         store.control("test", |db| {
-            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;PRAGMA user_version=7;")?;
+            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE contact_mutations;DROP TABLE retired_keys;PRAGMA user_version=7;")?;
             Ok(())
         }).unwrap();
         drop(store);

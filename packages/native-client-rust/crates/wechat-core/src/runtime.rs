@@ -1,3 +1,11 @@
+#[path = "contact_classification.rs"]
+mod contact_classification;
+#[path = "contact_privacy_state.rs"]
+mod contact_privacy_state;
+#[path = "contact_requests.rs"]
+pub(crate) mod contact_requests;
+pub use contact_requests::{ContactMutation, ContactRequestQuery, ContactUpdate};
+pub use wechat_protocol::{ContactPrivacySettings, MAX_CONTACT_REMARK_BYTES};
 #[path = "checkpoint.rs"]
 mod checkpoint;
 #[path = "contact_remarks.rs"]
@@ -20,6 +28,8 @@ mod sync_projection;
 pub use metadata::MetadataAction;
 #[path = "actions.rs"]
 mod actions;
+#[path = "big_xml.rs"]
+pub(crate) mod big_xml;
 #[path = "bootstrap.rs"]
 mod bootstrap;
 #[path = "identity.rs"]
@@ -63,6 +73,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use wechat_protocol::{AccountState, DeviceProfile, LoginStatus, NativeOptions};
 use wechat_store::{vault::Vault, Operation, SendIntent, Store};
 
+// Limit how many commands the writer can apply without releasing the account lock.
+const SYNC_REPLAY_CHUNK_SIZE: usize = 8;
+
 fn contact_lookup_item(contact: &wechat_protocol::wire::ContactRecord) -> Value {
     let display_name = [contact.remark.as_deref(), contact.nickname.as_deref()]
         .into_iter()
@@ -92,6 +105,45 @@ pub(crate) fn authorization(state: &AccountState) -> Result<[u8; 32]> {
         &state.short_host,
     ))?)
     .into())
+}
+
+struct TickOutcome {
+    push_connected: bool,
+    heartbeat_interval: Option<u64>,
+    retry_delay: Option<u64>,
+}
+
+fn poll_heartbeat_due(next_poll_heartbeat: Option<Instant>, now: Instant) -> bool {
+    next_poll_heartbeat.is_none_or(|deadline| now >= deadline)
+}
+
+fn next_worker_tick_schedule(
+    outcome: TickOutcome,
+    next_poll_heartbeat: Option<Instant>,
+    now: Instant,
+) -> (u64, Option<Instant>) {
+    if outcome.push_connected {
+        return (outcome.retry_delay.map_or(5, |retry| retry.min(5)), None);
+    }
+    if let Some(interval) = outcome.heartbeat_interval {
+        let next_deadline = now + Duration::from_secs(interval);
+        let delay = outcome
+            .retry_delay
+            .map_or(interval, |retry| retry.min(interval));
+        return (delay, Some(next_deadline));
+    }
+    let remaining = next_poll_heartbeat
+        .map(|deadline| {
+            deadline
+                .saturating_duration_since(now)
+                .as_secs()
+                .clamp(1, 30)
+        })
+        .unwrap_or(5);
+    let delay = outcome
+        .retry_delay
+        .map_or(remaining, |retry| retry.min(remaining));
+    (delay, next_poll_heartbeat)
 }
 
 pub struct Core {
@@ -153,6 +205,8 @@ pub struct CoreShared {
     pub(crate) cancels: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     pub(crate) workers: Mutex<std::collections::BTreeSet<String>>,
     pub(crate) push_health: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    /// Wakes an account loop before its next scheduled tick (up to 30 seconds away).
+    pub(crate) account_wakers: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
     pub(crate) official_profiles: AsyncMutex<()>,
     pub stopping: AtomicBool,
     pub(crate) read_pools: Mutex<BTreeMap<String, Arc<crate::read_view::ReadPool>>>,
@@ -327,7 +381,7 @@ impl Core {
         Self::with_upstream(
             store,
             storage_key,
-            Arc::new(crate::upstream::NativeUpstream),
+            Arc::new(crate::upstream::NativeUpstream::new()?),
         )
     }
     /// Alternative upstreams still use the same account actors, vault and projection journals.
@@ -366,6 +420,7 @@ impl Core {
                 sticker_metadata: Default::default(),
                 native_accounts: Mutex::new(BTreeMap::new()),
                 long_links: Mutex::new(BTreeMap::new()),
+                account_wakers: Mutex::new(BTreeMap::new()),
 
                 call_epochs: Mutex::new(BTreeMap::new()),
                 upstream,
@@ -409,6 +464,7 @@ impl Core {
             core.store.recover_media_jobs(&account.id)?;
             core.store.recover_message_recalls(&account.id)?;
             core.store.recover_group_mutations(&account.id)?;
+            core.store.recover_contact_mutations(&account.id)?;
             core.recover_logout(&account.id)?;
             core.store.recover_interrupted_operations(&account.id)?;
             core.store.recover_call_sessions(&account.id)?;
@@ -420,7 +476,10 @@ impl Core {
             let _ = core.recover_saved_login(&account.id);
             let _ = core.recover_outgoing_recall_projections(&account.id);
             let _ = core.repair_group_mutations(&account.id);
+            let _ = core.repair_contact_mutations(&account.id);
             let _ = core.refresh_incoming_groups(&account.id, false);
+            let _ = core.refresh_big_xml(&account.id, false);
+            let _ = core.settle_stale_streaming_voices(&account.id, chrono::Utc::now().timestamp());
         }
         Ok(core)
     }
@@ -567,6 +626,14 @@ impl Core {
     }
     pub async fn lock_account(&self, account: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         Ok(self.gate(account)?.lock_owned().await)
+    }
+    /// Take this before the account lock and keep it across yields so only one
+    /// task can advance the receive cursor and replay its commands.
+    pub(super) async fn lock_sync_replay(
+        &self,
+        account: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.lock_operation(account, "sync_replay").await
     }
     pub(crate) async fn download_permit(&self, account: &str) -> Result<DownloadPermit> {
         self.store.account(account)?;
@@ -819,6 +886,9 @@ impl Core {
         if op.kind == "message_recall" {
             bail!("operation_cannot_cancel");
         }
+        if op.kind == "contact_mutation" {
+            return self.store.cancel_contact_mutation(account, id);
+        }
         if op.kind == "group_mutation" {
             return self.store.cancel_group_mutation(account, id);
         }
@@ -840,6 +910,9 @@ impl Core {
             op.state = "cancelled".into();
             op.updated_at = now();
             self.store.save_operation(&op)?;
+            if op.kind == "login" {
+                let _ = self.store.clear_runtime(account, &format!("qr:{id}"));
+            }
         }
         Ok(op)
     }
@@ -945,6 +1018,9 @@ impl Core {
             if let Err(error) = outcome {
                 let _ = core.progress(&worker_op, "failed", login_failure_result(&error));
             }
+            let _ = core
+                .store
+                .clear_runtime(&worker_op.account_id, &format!("qr:{}", worker_op.id));
             if let Ok(mut map) = core.cancels.lock() {
                 map.remove(&active_key);
                 map.remove(&worker_op.id);
@@ -1276,6 +1352,7 @@ impl Core {
             .await
     }
     async fn sync_session(self: &Arc<Self>, account: &str, fence: SessionFence) -> Result<Value> {
+        let replay = self.lock_sync_replay(account).await?;
         let guard = self.lock_account(account).await?;
         let core = self.clone();
         let account = account.to_owned();
@@ -1301,9 +1378,63 @@ impl Core {
             )?;
 
             core.bind_call_authorization(&account, &state)?;
-            core.commit_sync_batch(&account, batch, "shortlink", "manual_or_fallback")
+            // A sync response can rotate credentials. Fence replay against the accepted state.
+            let replay_fence = core.session_fence(&account)?;
+            let result = core.commit_sync_batch_with_yield(
+                &account,
+                batch,
+                "shortlink",
+                "manual_or_fallback",
+                Some(&mut || {
+                    core.yield_sync_writer(&account, &mut permit, &replay_fence, desired.as_deref())
+                }),
+            )?;
+            drop(replay);
+            match core.refresh_big_xml_with_permit(
+                &account,
+                true,
+                Some(&mut permit),
+                Some(&replay_fence),
+                desired.as_deref(),
+            ) {
+                Ok(_) => {}
+                Err(error) if session_auth::authentication_required(&error) => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+            let _ = core.settle_stale_streaming_voices(&account, chrono::Utc::now().timestamp());
+            Ok(result)
         })
         .await
+    }
+
+    /// Rejoin the account lock queue and revalidate the session before writing again.
+    pub(super) fn yield_sync_writer(
+        &self,
+        account: &str,
+        permit: &mut crate::account_network::AccountNetworkPermit,
+        fence: &SessionFence,
+        desired: Option<&[u8]>,
+    ) -> Result<()> {
+        permit.transfer(self, account, || Ok(()))?;
+        self.check_sync_replay_session(account, fence, desired)
+    }
+
+    /// Reject replay from a writer superseded by logout, disconnect or reauthentication.
+    fn check_sync_replay_session(
+        &self,
+        account: &str,
+        fence: &SessionFence,
+        desired: Option<&[u8]>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.stopping.load(Ordering::SeqCst)
+                && self.store.runtime(account, "desired")?.as_deref() == desired,
+            "session_superseded"
+        );
+        self.session_state(account, fence)?;
+        Ok(())
     }
     pub async fn lookup_contacts(
         self: &Arc<Self>,
@@ -1326,8 +1457,8 @@ impl Core {
                     .context("auth_required")?;
                 let desired = core.store.runtime(&account, "desired")?;
                 let contacts = permit.transfer(&core, &account, || {
-                    core.native_request(&account, &mut state, |request| {
-                        request.lookup_contacts(&ids)
+                    core.native_request(&account, &mut state, async |request| {
+                        request.lookup_contacts(&ids).await
                     })
                 })?;
                 core.save_network_state(&account, &state, &expected, &fence, desired.as_deref())?;
@@ -1352,7 +1483,7 @@ impl Core {
                 let mut state = core.session_state(&account, &fence)?;
                 let expected = core.store.runtime(&account, "account-state")?.context("auth_required")?;
                 let desired = core.store.runtime(&account, "desired")?;
-                let roster = permit.transfer(&core, &account, || core.native_request(&account, &mut state, |request| request.lookup_room(&room, version)))?;
+                let roster = permit.transfer(&core, &account, || core.native_request(&account, &mut state, async |request| request.lookup_room(&room, version).await))?;
                 core.save_network_state(&account, &state, &expected, &fence, desired.as_deref())?;
                 Ok(json!({"id":roster.room_id,"version":roster.version,"items":roster.members.into_iter().map(|m|json!({"id":m.username,"nickname":m.nickname,"roomDisplayName":m.room_display_name})).collect::<Vec<_>>(),"profileProjection":"pending"}))
             }).await
@@ -1685,7 +1816,8 @@ impl Core {
             if !core.store.claim_send(&account, &id)? {
                 return Ok(());
             }
-            let mut admission_revoked = false;
+            // Set by the pre-submission guard, which may run on another thread.
+            let admission_revoked = Arc::new(AtomicBool::new(false));
             let result = if let Some(quote) = &payload.quote {
                 native
                     .send_quote(
@@ -1735,6 +1867,12 @@ impl Core {
                         server_message_id: result.server_message_id,
                     })
             } else if let Some((_, fence)) = &plain_authority {
+                let (guard_core, guard_account, guard_fence, revoked) = (
+                    core.clone(),
+                    account.clone(),
+                    fence.clone(),
+                    admission_revoked.clone(),
+                );
                 permit.transfer(&core, &account, || {
                     let reply = native.send_text_guarded(
                         &mut state,
@@ -1742,29 +1880,31 @@ impl Core {
                         &payload.text,
                         payload.created_at,
                         payload.client_id,
-                        &mut || {
-                            let check = (|| -> Result<()> {
+                        Box::new(move || {
+                            let (core, account, fence) =
+                                (&guard_core, &guard_account, &guard_fence);
+                            let check = crate::async_bridge::blocking_section(|| -> Result<()> {
                                 let current = core
                                     .store
-                                    .runtime(&account, "account-state")?
+                                    .runtime(account, "account-state")?
                                     .context("auth_required")?;
-                                core.session_state(&account, fence)?;
+                                core.session_state(account, fence)?;
                                 anyhow::ensure!(
                                     !core.stopping.load(Ordering::Acquire)
-                                        && core.store.runtime(&account, "desired")?.as_deref()
+                                        && core.store.runtime(account, "desired")?.as_deref()
                                             == Some(b"connected")
                                         && core.store.saved_login_authorization_current(
-                                            &account,
+                                            account,
                                             &current,
                                             fence.logout_epoch.as_deref(),
                                         )?,
                                     "text_send_admission_revoked",
                                 );
                                 Ok(())
-                            })();
-                            admission_revoked = check.is_err();
+                            });
+                            revoked.store(check.is_err(), Ordering::Release);
                             check
-                        },
+                        }),
                     );
                     Ok(reply.map(|result| SendReceipt {
                         accepted: result.accepted,
@@ -1793,7 +1933,7 @@ impl Core {
             // but cannot erase an authenticated, accepted send receipt.
             let authorization_saved = match &plain_authority {
                 Some((expected, fence)) => {
-                    !admission_revoked
+                    !admission_revoked.load(Ordering::Acquire)
                         && core
                             .save_network_state(
                                 &account,
@@ -1825,7 +1965,7 @@ impl Core {
                     None,
                     Some("service_rejected"),
                 )?,
-                Err(_) if admission_revoked => core.store.update_send(
+                Err(_) if admission_revoked.load(Ordering::Acquire) => core.store.update_send(
                     &account,
                     &id,
                     "failed",
@@ -1920,37 +2060,85 @@ impl Core {
         Ok(done)
     }
     pub fn recover_projection(&self, account: &str) -> Result<Value> {
+        self.prepare_projection_recovery(account)?;
+        self.project_pending(account)
+    }
+
+    /// Serialize online recovery with sync and allow queued reads between chunks.
+    pub async fn recover_projection_online(self: &Arc<Self>, account: &str) -> Result<Value> {
+        let replay = self.lock_sync_replay(account).await?;
+        let guard = self.lock_account(account).await?;
+        let core = self.clone();
+        let account = account.to_owned();
+        blocking(move || {
+            let _replay = replay;
+            let mut permit = crate::account_network::AccountNetworkPermit {
+                guard: Some(guard),
+                runtime: tokio::runtime::Handle::current(),
+            };
+            let fence = core.session_fence(&account)?;
+            let desired = core.store.runtime(&account, "desired")?;
+            core.prepare_projection_recovery(&account)?;
+            core.project_pending_with_yield(
+                &account,
+                false,
+                Some(&mut || {
+                    core.yield_sync_writer(&account, &mut permit, &fence, desired.as_deref())
+                }),
+            )
+        })
+        .await
+    }
+
+    /// Keep online and offline recovery in the same order.
+    fn prepare_projection_recovery(&self, account: &str) -> Result<()> {
         self.repair_group_mutations(account)?;
+        self.repair_contact_mutations(account)?;
         self.refresh_incoming_groups(account, false)?;
+        self.refresh_big_xml(account, false)?;
+        self.settle_stale_streaming_voices(account, chrono::Utc::now().timestamp())?;
         if self.store.pending_sync(account)?.is_empty() {
             self.store.retry_blocked(account)?;
         }
-        self.project_pending(account)
+        Ok(())
     }
     fn project_pending(&self, account: &str) -> Result<Value> {
-        self.project_pending_with_media(account, false)
+        self.project_pending_with_yield(account, false, None)
     }
-    pub(crate) fn project_pending_with_media(
+
+    /// Finish each command and its receipt within one chunk so recovery can skip it.
+    pub(super) fn project_pending_with_yield(
         &self,
         account: &str,
         download_voice: bool,
+        mut yield_writer: Option<&mut dyn FnMut() -> Result<()>>,
     ) -> Result<Value> {
         let mut projected = 0;
         let mut unsupported = 0;
-        self.account_state(account)?;
+        let state = self.account_state(account)?;
         self.project_contact_pending(account)?;
         self.reconcile_recall_markers(account)?;
         let sent = self.recover_text_projections(account)?;
-        for (batch_id, encrypted) in self.store.pending_sync(account)? {
-            let plain =
-                self.vault
-                    .open_record(account, &format!("apply:{batch_id}"), &encrypted)?;
-            let batch: wechat_protocol::wire::SyncBatch = serde_json::from_slice(&plain)?;
-            let origin = self
-                .store
-                .runtime(account, &format!("apply-origin:{batch_id}"))?
-                .and_then(|v| String::from_utf8(v).ok())
-                .unwrap_or_else(|| "catchup".into());
+        let pending = self.store.pending_sync(account)?;
+        // Mask staged recalls before a queued reader can see their original content.
+        if yield_writer.is_some() {
+            self.mask_pending_sync_recalls(account, &pending, &state.own_username)?;
+        }
+        let mut commands_in_turn = 0;
+        // Small batches share the budget. Commands with receipts cost nothing.
+        let mut count_work = || -> Result<()> {
+            if commands_in_turn == SYNC_REPLAY_CHUNK_SIZE {
+                if let Some(yield_writer) = yield_writer.as_mut() {
+                    yield_writer()?;
+                }
+                commands_in_turn = 0;
+            }
+            commands_in_turn += 1;
+            Ok(())
+        };
+        for (batch_id, encrypted) in pending {
+            let batch = self.load_sync_batch(account, &batch_id, &encrypted)?;
+            let origin = self.sync_batch_origin(account, &batch_id)?;
             let mut complete = true;
             let mut blockers = Vec::new();
             let mut blocked_count = 0usize;
@@ -1959,6 +2147,7 @@ impl Core {
                 if self.store.runtime(account, &receipt)?.is_some() {
                     continue;
                 }
+                count_work()?;
                 let outcome = if download_voice {
                     self.apply_received_sync_command(account, command, &receipt, &origin)
                 } else {
@@ -1971,7 +2160,16 @@ impl Core {
                         unsupported += 1;
                         blocked_count += 1;
                         if blockers.len() < 50 {
-                            blockers.push(sync_projection::projection_blocker(&error).unwrap_or_else(||json!({"commandId":command.id,"reason":"unsupported_or_unavailable_profile"})));
+                            blockers.push(sync_projection::projection_blocker(&error).unwrap_or_else(|| {
+                                // Only an identifier-shaped error code is
+                                // reported; free text could carry account data.
+                                let message = error.to_string();
+                                let code = (!message.is_empty()
+                                    && message.len() <= 64
+                                    && message.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+                                .then_some(message);
+                                json!({"commandId":command.id,"reason":"unsupported_or_unavailable_profile","errorCode":code})
+                            }));
                         }
                     }
                 }
@@ -1989,6 +2187,54 @@ impl Core {
         Ok(
             json!({"projectedCommands":projected,"projectedSends":sent,"pendingCommands":unsupported,"pendingBatches":self.store.pending_sync_count(account)?}),
         )
+    }
+
+    /// Open the original journal entry for both masking and replay.
+    fn load_sync_batch(
+        &self,
+        account: &str,
+        id: &str,
+        encrypted: &[u8],
+    ) -> Result<wechat_protocol::wire::SyncBatch> {
+        let plain = self
+            .vault
+            .open_record(account, &format!("apply:{id}"), encrypted)?;
+        Ok(serde_json::from_slice(&plain)?)
+    }
+
+    /// Mask recalls even when their commands are several batches beyond the first yield.
+    fn mask_pending_sync_recalls(
+        &self,
+        account: &str,
+        pending: &[(String, Vec<u8>)],
+        own: &str,
+    ) -> Result<()> {
+        // Open the reader on demand and drop it before native replay writes or yields.
+        let mut reader = None;
+        for (id, encrypted) in pending {
+            let batch = self.load_sync_batch(account, id, encrypted)?;
+            let origin = self.sync_batch_origin(account, id)?;
+            for (index, command) in batch.commands.iter().enumerate() {
+                self.mask_sync_recall_before_yield(
+                    account,
+                    command,
+                    &format!("projected:{id}:{index}"),
+                    own,
+                    &origin,
+                    &mut reader,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Use the batch origin for both staged masks and replay events.
+    fn sync_batch_origin(&self, account: &str, id: &str) -> Result<String> {
+        Ok(self
+            .store
+            .runtime(account, &format!("apply-origin:{id}"))?
+            .and_then(|value| String::from_utf8(value).ok())
+            .unwrap_or_else(|| "catchup".into()))
     }
     pub fn enable_profile_writes(
         &self,
@@ -2185,10 +2431,15 @@ impl Core {
             self.start_push_worker(&account.id)?;
             self.start_received_media_worker(&account.id);
             let core = self.clone();
+            let waker = self.account_waker(&account.id);
             tokio::spawn(async move {
                 let mut delay = 1;
+                let mut next_poll_heartbeat: Option<Instant> = None;
                 loop {
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        _ = waker.notified() => {}
+                    }
                     if core.stopping.load(Ordering::SeqCst)
                         || core.store.account(&account.id).is_err()
                     {
@@ -2210,12 +2461,26 @@ impl Core {
                             .as_deref()
                             != Some(core.ownership_generation.as_bytes());
                     if desired.as_deref() != Some(b"connected") || auto_disabled {
+                        next_poll_heartbeat = None;
                         delay = 2;
                         continue;
                     }
                     let _ = core.recover_read_projections(&account.id).await;
-                    match core.tick(&account.id).await {
-                        Ok(interval) => delay = interval,
+                    let allow_poll_heartbeat =
+                        poll_heartbeat_due(next_poll_heartbeat, Instant::now());
+                    match core
+                        .tick_with_poll_heartbeat(&account.id, allow_poll_heartbeat)
+                        .await
+                    {
+                        Ok(outcome) => {
+                            let (next_delay, next_deadline) = next_worker_tick_schedule(
+                                outcome,
+                                next_poll_heartbeat,
+                                Instant::now(),
+                            );
+                            delay = next_delay;
+                            next_poll_heartbeat = next_deadline;
+                        }
                         Err(error) => {
                             let code = if authentication_required(&error) {
                                 "auth_required"
@@ -2228,6 +2493,7 @@ impl Core {
                                 "account.connection",
                                 &json!({"state":code}),
                             );
+                            next_poll_heartbeat = None;
                             delay = (delay * 2).clamp(5, 60);
                         }
                     }
@@ -2236,96 +2502,172 @@ impl Core {
         }
         Ok(())
     }
+    /// The account loop's wake signal. A wake while a tick runs is kept, so the
+    /// next tick follows right after it.
+    pub(crate) fn account_waker(&self, account: &str) -> Arc<tokio::sync::Notify> {
+        self.account_wakers
+            .lock()
+            .map(|mut wakers| wakers.entry(account.to_owned()).or_default().clone())
+            .unwrap_or_default()
+    }
+    /// Run the account's next tick now instead of at its scheduled interval.
+    pub(crate) fn wake_account(&self, account: &str) {
+        self.account_waker(account).notify_one();
+    }
+    #[cfg(test)]
     async fn tick(self: &Arc<Self>, account: &str) -> Result<u64> {
+        let outcome = self.tick_with_poll_heartbeat(account, true).await?;
+        Ok(outcome
+            .heartbeat_interval
+            .or(outcome.retry_delay)
+            .unwrap_or(5))
+    }
+    async fn tick_with_poll_heartbeat(
+        self: &Arc<Self>,
+        account: &str,
+        allow_poll_heartbeat: bool,
+    ) -> Result<TickOutcome> {
         self.session_request(account, "polling", |fence| {
-            self.tick_session(account, fence)
+            self.tick_session(account, fence, allow_poll_heartbeat)
         })
         .await
     }
-    async fn tick_session(self: &Arc<Self>, account: &str, fence: SessionFence) -> Result<u64> {
-        if self.push_connected(account) {
-            // The persistent connection owns account heartbeats and incoming
-            // sync while healthy. Keep local recovery and queued sends moving;
-            // a failed push connection immediately restores bounded polling.
+    async fn tick_session(
+        self: &Arc<Self>,
+        account: &str,
+        fence: SessionFence,
+        allow_poll_heartbeat: bool,
+    ) -> Result<TickOutcome> {
+        // The persistent push connection owns account heartbeats and incoming
+        // sync while healthy. Recheck push_connected after acquiring the replay
+        // lock and running local housekeeping so a tick that waited for initial
+        // push catch-up never sends a stale polling heartbeat after push is up.
+        // Holding `replay` across the bounded `GROUPS_PER_PASS` batch keeps
+        // source-batch resumption serialized with live sync while FIFO mutex
+        // ordering lets live sync run between passes and `permit.transfer`
+        // keeps reads, sends and disconnect unblocked around every RPC.
+        let (push_connected, retry_delay, heartbeat) = {
+            let replay = self.lock_sync_replay(account).await?;
             let guard = self.lock_account(account).await?;
             let core = self.clone();
             let owned = account.to_owned();
-            blocking(move || {
-                let _guard = guard;
-                let _ = core.recover_text_projections(&owned)?;
-                if core.refresh_incoming_groups(&owned, true)? > 0 {
-                    core.project_pending(&owned)?;
-                }
-                core.refresh_contact_remarks(&owned, true)?;
-                if core.store.pending_sync_count(&owned)? == 0 {
-                    core.publish_profile_checkpoint(&owned)?;
-                }
-                Ok(())
-            })
-            .await?;
-            self.drain_queued_sends(account).await?;
-            return Ok(5);
-        }
-        let heartbeat = {
-            let guard = self.lock_account(account).await?;
-            let core = self.clone();
-            let account = account.to_string();
             blocking(move || {
                 let mut permit = crate::account_network::AccountNetworkPermit {
                     guard: Some(guard),
                     runtime: tokio::runtime::Handle::current(),
                 };
-                let _ = core.recover_text_projections(&account)?;
-                if core.refresh_incoming_groups(&account, true)? > 0 {
-                    core.project_pending(&account)?;
+                core.session_state(&owned, &fence)?;
+                let _ = core.recover_text_projections(&owned)?;
+                if core.refresh_incoming_groups_with_permit(
+                    &owned,
+                    true,
+                    Some(&mut permit),
+                    Some(&fence),
+                    Some(b"connected"),
+                )? > 0
+                {
+                    core.project_pending_with_yield(
+                        &owned,
+                        false,
+                        Some(&mut || {
+                            core.yield_sync_writer(&owned, &mut permit, &fence, Some(b"connected"))
+                        }),
+                    )?;
                 }
-                core.refresh_contact_remarks(&account, true)?;
-                if core.store.pending_sync_count(&account)? == 0 {
-                    let _ = core.publish_profile_checkpoint(&account);
+                core.refresh_contact_remarks(&owned, true)?;
+                if core.store.pending_sync_count(&owned)? == 0 {
+                    if core.push_connected(&owned) {
+                        core.publish_profile_checkpoint(&owned)?;
+                    } else {
+                        let _ = core.publish_profile_checkpoint(&owned);
+                    }
+                }
+                // BigXml expansion and heartbeat do not advance the replay journal; release the replay lock before I/O.
+                drop(replay);
+                if core.refresh_big_xml_with_permit(
+                    &owned,
+                    true,
+                    Some(&mut permit),
+                    Some(&fence),
+                    Some(b"connected"),
+                )? > 0
+                    && core.store.pending_sync_count(&owned)? == 0
+                {
+                    if core.push_connected(&owned) {
+                        core.publish_profile_checkpoint(&owned)?;
+                    } else {
+                        let _ = core.publish_profile_checkpoint(&owned);
+                    }
+                }
+                let _ = core.settle_stale_streaming_voices(&owned, chrono::Utc::now().timestamp());
+                let retry_delay = core.next_incoming_group_retry_delay(&owned, 30)?;
+                if core.push_connected(&owned) {
+                    return Ok((true, retry_delay, None));
+                }
+                if !allow_poll_heartbeat {
+                    return Ok((false, retry_delay, None));
                 }
                 let expected = core
                     .store
-                    .runtime(&account, "account-state")?
+                    .runtime(&owned, "account-state")?
                     .context("auth_required")?;
-                let mut state = core.session_state(&account, &fence)?;
-                let cursor = core.cursor(&account)?;
-                let native = core.account_upstream(&account)?;
+                let mut state = core.session_state(&owned, &fence)?;
+                let cursor = core.cursor(&owned)?;
+                let native = core.account_upstream(&owned)?;
                 let beat =
-                    permit.transfer(&core, &account, || native.heartbeat(&mut state, &cursor))?;
-                core.save_network_state(&account, &state, &expected, &fence, Some(b"connected"))?;
+                    permit.transfer(&core, &owned, || native.heartbeat(&mut state, &cursor))?;
+                core.save_network_state(&owned, &state, &expected, &fence, Some(b"connected"))?;
                 core.store.put_runtime(
-                    &account,
+                    &owned,
                     "validated-generation",
                     core.ownership_generation.as_bytes(),
                 )?;
 
-                core.bind_call_authorization(&account, &state)?;
-                Ok(beat)
+                core.bind_call_authorization(&owned, &state)?;
+                Ok((false, retry_delay, Some(beat)))
             })
             .await?
         };
-        if self.stopping.load(Ordering::SeqCst)
-            || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
-        {
-            return Ok(5);
-        }
-        if heartbeat.selector & 7 != 0
-            || self.store.runtime(account, "history-caught-up")?.is_none()
-        {
-            for _ in 0..8 {
-                if self.stopping.load(Ordering::SeqCst)
-                    || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
-                {
-                    break;
-                }
-                let result = self.sync(account).await?;
-                if result["continuation"] != true {
-                    break;
+        if let Some(heartbeat) = heartbeat {
+            if self.stopping.load(Ordering::SeqCst)
+                || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
+            {
+                return Ok(TickOutcome {
+                    push_connected: false,
+                    heartbeat_interval: None,
+                    retry_delay,
+                });
+            }
+            if !self.push_connected(account)
+                && (heartbeat.selector & 7 != 0
+                    || self.store.runtime(account, "history-caught-up")?.is_none())
+            {
+                for _ in 0..8 {
+                    if self.stopping.load(Ordering::SeqCst)
+                        || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
+                        || self.push_connected(account)
+                    {
+                        break;
+                    }
+                    let result = self.sync(account).await?;
+                    if result["continuation"] != true {
+                        break;
+                    }
                 }
             }
+            self.drain_queued_sends(account).await?;
+            return Ok(TickOutcome {
+                push_connected: self.push_connected(account),
+                heartbeat_interval: Some((heartbeat.next_interval as u64).clamp(5, 30)),
+                retry_delay,
+            });
         }
         self.drain_queued_sends(account).await?;
-        Ok((heartbeat.next_interval as u64).clamp(5, 30))
+        Ok(TickOutcome {
+            push_connected,
+            heartbeat_interval: None,
+            retry_delay,
+        })
     }
     async fn drain_queued_sends(self: &Arc<Self>, account: &str) -> Result<()> {
         for id in self.store.queued_sends(account)? {
@@ -2408,6 +2750,12 @@ fn login_failure_result(error: &anyhow::Error) -> Value {
         }
     });
     let mut result = json!({"code":code,"retryable":false});
+    // Name the step and code WeChat refused, so a report of a failed sign-in
+    // shows which rejection ended it. Codes only; never the response body.
+    if let Some(failure) = wechat_protocol::ServiceRejected::find(error) {
+        result["service"] = json!(login_service_name(failure.service));
+        result["serviceCode"] = json!(failure.code);
+    }
     if let Some(
         wechat_profile::ProfileError::KeyMismatch(relative)
         | wechat_profile::ProfileError::KeyUnavailable(relative)
@@ -2426,6 +2774,20 @@ fn login_failure_result(error: &anyhow::Error) -> Value {
         }
     }
     result
+}
+/// Stable name for the sign-in step that returned a service code.
+fn login_service_name(service: wechat_protocol::Service) -> &'static str {
+    use wechat_protocol::Service;
+    match service {
+        Service::Heartbeat => "heartbeat",
+        Service::AutomaticAuthentication => "automatic_authentication",
+        Service::SavedDeviceLogin => "saved_device_login",
+        Service::QrLogin => "qr_login",
+        Service::LoginPoll => "login_poll",
+        Service::AccountAuthentication => "account_authentication",
+        Service::NativeEnvelope => "native_envelope",
+        _ => "other",
+    }
 }
 fn white_png(bytes: &[u8]) -> Result<Vec<u8>> {
     use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
@@ -2532,17 +2894,18 @@ pub(crate) mod tests {
                 _: &str,
                 _: u32,
                 _: u32,
-                before_submit: &mut dyn FnMut() -> Result<()>,
+                before_submit: crate::upstream::TextSendGuard,
             ) -> Result<wechat_protocol::wire::TextSendResult> {
+                let mut before_submit = Some(before_submit);
                 if self.submitted_before_pause {
-                    before_submit()?;
+                    before_submit.take().unwrap()()?;
                 }
                 self.paused.notify_one();
                 self.resume
                     .lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))?;
-                if !self.submitted_before_pause {
+                if let Some(before_submit) = before_submit {
                     before_submit()?;
                 }
                 state.cookie = vec![3];
@@ -2857,6 +3220,34 @@ pub(crate) mod tests {
             assert!(!saved_trust_rejected(&anyhow::anyhow!("{message}")));
         }
         assert!(!auth_rejected(&rejected(Service::SavedDeviceLogin, -2017)));
+    }
+    #[test]
+    fn login_failures_report_the_refusing_step_and_code() {
+        use wechat_protocol::{Service, ServiceRejected};
+        // A saved-login refusal that does not permit QR fallback still names
+        // its step and code, so a failed sign-in report shows the cause.
+        let error = anyhow::Error::new(ServiceRejected::new(Service::SavedDeviceLogin, -100))
+            .context("saved login failed");
+        let result = login_failure_result(&error);
+        assert_eq!(result["code"], "login_failed");
+        assert_eq!(result["service"], "saved_device_login");
+        assert_eq!(result["serviceCode"], -100);
+        assert_eq!(result["retryable"], false);
+        let error = anyhow::Error::new(ServiceRejected::new(
+            Service::Heartbeat,
+            ServiceRejected::SESSION_REJECTED,
+        ));
+        let result = login_failure_result(&error);
+        assert_eq!(result["code"], "auth_required");
+        assert_eq!(result["service"], "heartbeat");
+        assert_eq!(result["serviceCode"], -13);
+        let error = anyhow::Error::new(ServiceRejected::new(Service::CdnDownload, 7));
+        assert_eq!(login_failure_result(&error)["service"], "other");
+        // Text that only looks like a rejection carries no code.
+        let result = login_failure_result(&anyhow::anyhow!("Saved-device login returned -100"));
+        assert_eq!(result["code"], "login_failed");
+        assert!(result.get("service").is_none());
+        assert!(result.get("serviceCode").is_none());
     }
     #[tokio::test]
     async fn share_intents_are_encrypted_idempotent_and_never_requeued_after_uncertain_restart() {
@@ -4211,9 +4602,9 @@ pub(crate) mod tests {
                 username: "room@chatroom".into(),
                 members: vec![wechat_profile::NativeMemberPatch {
                     username: "synthetic_self".into(),
-                    display: None,
-                    flags: None,
-                    opaque: None,
+                    display: wechat_profile::NativeFieldPatch::Keep,
+                    flags: wechat_profile::NativeFieldPatch::Keep,
+                    opaque: wechat_profile::NativeFieldPatch::Keep,
                 }],
                 complete_roster: true,
                 administrator_ids: None,
@@ -4560,7 +4951,7 @@ pub(crate) mod tests {
         core.install_login_state("fresh", &accepted, None).unwrap();
         let created = core.ensure_managed_profile("fresh", &accepted).unwrap();
         assert_eq!(created["state"], "created");
-        assert_eq!(created["databases"], 8);
+        assert_eq!(created["databases"], 9);
         assert!(store
             .runtime("fresh", "profile-bootstrap")
             .unwrap()
@@ -4577,5 +4968,171 @@ pub(crate) mod tests {
         let core = Core::new(store, None).unwrap();
         assert!(core.profile_reader("fresh").is_ok());
         assert_eq!(core.account_state("fresh").unwrap().uin, 1);
+    }
+    #[test]
+    fn cancelling_login_clears_qr_image_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
+        store.create_account("one").unwrap();
+        let core = Core::new(store.clone(), None).unwrap();
+        let timestamp = now();
+        let op = Operation {
+            id: "login-cancel".into(),
+            account_id: "one".into(),
+            kind: "login".into(),
+            state: "awaiting_scan".into(),
+            result: json!({}),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        store.save_operation(&op).unwrap();
+        let key = format!("qr:{}", op.id);
+        let sealed = core.vault.seal("one", &key, b"synthetic-png").unwrap();
+        store.put_runtime("one", &key, &sealed).unwrap();
+        assert_eq!(core.qr("one", &op.id).unwrap(), b"synthetic-png");
+
+        let cancelled = core.cancel_operation("one", &op.id).unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(store.runtime("one", &key).unwrap().is_none());
+        assert!(core.qr("one", &op.id).is_err());
+    }
+    #[test]
+    fn worker_tick_schedule_covers_push_heartbeat_and_early_wake_branches() {
+        let t0 = Instant::now();
+        // No deadline yet allows an initial polling heartbeat.
+        assert!(poll_heartbeat_due(None, t0));
+
+        // Polling heartbeat arms the next deadline and honors shorter retry delays.
+        let (delay, deadline) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: Some(30),
+                retry_delay: None,
+            },
+            None,
+            t0,
+        );
+        assert_eq!(delay, 30);
+        assert_eq!(deadline, Some(t0 + Duration::from_secs(30)));
+        assert!(!poll_heartbeat_due(deadline, t0 + Duration::from_secs(10)));
+        assert!(poll_heartbeat_due(deadline, t0 + Duration::from_secs(30)));
+
+        let (delay, deadline_with_retry) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: Some(30),
+                retry_delay: Some(10),
+            },
+            None,
+            t0,
+        );
+        assert_eq!(delay, 10);
+        assert_eq!(deadline_with_retry, Some(t0 + Duration::from_secs(30)));
+
+        // Early wake before the deadline keeps the deadline and sleeps the smaller
+        // of remaining heartbeat time or retry delay (without overshooting deadline).
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            deadline,
+            t0 + Duration::from_secs(12),
+        );
+        assert_eq!(delay, 18);
+        assert_eq!(kept, deadline);
+
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: Some(5),
+            },
+            deadline,
+            t0 + Duration::from_secs(12),
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(kept, deadline);
+
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: Some(25),
+            },
+            deadline,
+            t0 + Duration::from_secs(20),
+        );
+        assert_eq!(delay, 10);
+        assert_eq!(kept, deadline);
+
+        // Sub-second remaining time clamps to 1s so the loop never busy-spins, and
+        // once elapsed the next tick is allowed to send a polling heartbeat again.
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            deadline,
+            t0 + Duration::from_millis(29_500),
+        );
+        assert_eq!(delay, 1);
+        assert_eq!(kept, deadline);
+        assert!(poll_heartbeat_due(
+            kept,
+            t0 + Duration::from_millis(29_500) + Duration::from_secs(delay)
+        ));
+
+        // Early wake with no armed deadline falls back to 5s.
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            None,
+            t0,
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(kept, None);
+
+        // Push-connected ticks clear any polling deadline and clamp retry delay to 5s.
+        let (delay, cleared) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: true,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            deadline,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(cleared, None);
+
+        let (delay, cleared) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: true,
+                heartbeat_interval: None,
+                retry_delay: Some(2),
+            },
+            deadline,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(delay, 2);
+        assert_eq!(cleared, None);
+
+        let (delay, cleared) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: true,
+                heartbeat_interval: None,
+                retry_delay: Some(10),
+            },
+            deadline,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(cleared, None);
     }
 }

@@ -15,9 +15,11 @@ mod media_loopback;
 
 #[derive(Clone, Copy)]
 struct ReadyMedia {
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     key: [u8; 32],
     frames_per_packet: u8,
+    merge_mode: bool,
+    ack_preconnect: bool,
 }
 
 const OWN: &str = "synthetic_self";
@@ -42,6 +44,7 @@ enum Case {
     HoldPreAuth,
     HoldJoinReply,
     LostOwnerExit,
+    UnsupportedJoinMedia,
 }
 #[derive(Default)]
 struct Gate {
@@ -70,6 +73,7 @@ impl Gate {
 }
 struct Host {
     case: Case,
+    video_mode: bool,
     ready_media: Option<ReadyMedia>,
     routes: Mutex<Vec<(CallHostRoute, Option<u32>)>>,
     gate: Gate,
@@ -78,17 +82,22 @@ struct Host {
     hold_acked_poll: AtomicBool,
     reject_poll_gate: Gate,
     exit_members: Mutex<Vec<u32>>,
+    join_av_statuses: Mutex<Vec<u64>>,
+    switch_av_statuses: Mutex<Vec<u64>>,
 }
 impl Host {
-    fn new(case: Case, ready_media: Option<ReadyMedia>) -> Arc<Self> {
+    fn with_video_mode(case: Case, ready_media: Option<ReadyMedia>, video_mode: bool) -> Arc<Self> {
         Arc::new(Self {
             case,
+            video_mode,
             ready_media,
             routes: Mutex::new(vec![]),
             sync_held: AtomicBool::new(false),
             hold_acked_poll: AtomicBool::new(false),
             reject_poll_gate: Gate::default(),
             exit_members: Mutex::new(vec![]),
+            join_av_statuses: Mutex::new(vec![]),
+            switch_av_statuses: Mutex::new(vec![]),
             gate: Gate::default(),
             post_join_gate: Gate::default(),
         })
@@ -182,6 +191,26 @@ impl TestCallIo for Host {
         {
             self.gate.wait()?;
         }
+        if route == CallHostRoute::Transfer && command == Some(3361) {
+            let frame = TaskFrame::decode(p::data(&fields, 5)?, 3361)?;
+            let clear = wechat_protocol::calls::app_frame::lz4_decode(&frame.payload, 64 * 1024)?;
+            let cloud = p::decode(&clear)?;
+            let join = p::decode(p::data(&cloud, 2)?)?;
+            self.join_av_statuses
+                .lock()
+                .unwrap()
+                .push(p::scalar(&join, 6)?);
+        }
+        if route == CallHostRoute::Transfer && command == Some(3197) {
+            let frame = TaskFrame::decode(p::data(&fields, 5)?, 3197)?;
+            let clear = wechat_protocol::calls::app_frame::lz4_decode(&frame.payload, 64 * 1024)?;
+            let cloud = p::decode(&clear)?;
+            let switch_av = p::decode(p::data(&cloud, 2)?)?;
+            self.switch_av_statuses
+                .lock()
+                .unwrap()
+                .push(p::scalar(&switch_av, 6)?);
+        }
         if route == CallHostRoute::Transfer && command == Some(3380) {
             let frame = TaskFrame::decode(p::data(&fields, 5)?, 3380)?;
             let clear = wechat_protocol::calls::app_frame::lz4_decode(&frame.payload, 64 * 1024)?;
@@ -203,17 +232,31 @@ impl TestCallIo for Host {
                 }
                 Ok(auth_reply())
             }
-            CallHostRoute::RingingAck => Ok(ack_reply(
-                self.own_member(),
+            CallHostRoute::RingingAck => Ok(ack_reply_with_media(
+                if self.ready_media.is_some_and(|m| m.ack_preconnect) {
+                    3
+                } else {
+                    self.own_member()
+                },
                 if matches!(self.case, Case::OtherDevice) {
                     1
                 } else {
                     3
                 },
+                self.ready_media.filter(|m| m.ack_preconnect),
             )),
             CallHostRoute::LiveSync => Ok(host_reply(&p::bytes(2, b"cursor"))),
             CallHostRoute::Transfer => match command {
-                Some(3361) => Ok(join_reply_with_media(3, self.ready_media)),
+                Some(3361) => Ok(join_reply_with_media(
+                    3,
+                    self.ready_media,
+                    self.video_mode,
+                    matches!(self.case, Case::UnsupportedJoinMedia),
+                )),
+                Some(3197) => Ok(wrapped_reply(
+                    3197,
+                    &p::message(&[p::uint(1, ROOM), p::uint(2, ROOM_KEY), p::uint(3, 3)])?,
+                )),
                 Some(3380) => Ok(wrapped_reply(
                     3380,
                     &p::message(&[p::uint(1, ROOM), p::uint(2, ROOM_KEY), p::uint(3, 3)])?,
@@ -256,7 +299,31 @@ fn members(sequence: u32, own_member: u16, own_status: u32) -> Vec<u8> {
     ])
     .unwrap()
 }
-fn ack_reply(own_member: u16, own_status: u32) -> Vec<u8> {
+fn ack_reply_with_media(
+    own_member: u16,
+    own_status: u32,
+    preconnect_media: Option<ReadyMedia>,
+) -> Vec<u8> {
+    let strategy = if let Some(media) = preconnect_media {
+        let address = p::message(&[
+            p::bytes(1, media.endpoint.ip().to_string().as_bytes()),
+            p::uint(2, u64::from(media.endpoint.port())),
+        ])
+        .unwrap();
+        let mut strategy_fields = vec![
+            p::uint(14, 0),
+            p::bytes(
+                15,
+                &p::message(&[p::uint(1, 1), p::bytes(4, &address)]).unwrap(),
+            ),
+        ];
+        if media.merge_mode {
+            strategy_fields.push(p::uint(16, 1));
+        }
+        p::message(&strategy_fields).unwrap()
+    } else {
+        p::uint(14, 0)
+    };
     // AckRsp6 is MemList(seq1/member2), unlike LiveSync's item10 payload.
     host_reply(&p::bytes(
         1,
@@ -274,7 +341,7 @@ fn ack_reply(own_member: u16, own_status: u32) -> Vec<u8> {
                     members(1, own_member, own_status)
                 },
             ),
-            p::bytes(7, &p::uint(14, 0)),
+            p::bytes(7, &strategy),
         ])
         .unwrap(),
     ))
@@ -299,9 +366,19 @@ fn wrapped_reply(command: u32, body: &[u8]) -> Vec<u8> {
     .unwrap();
     host_reply(&p::message(&[p::uint(1, 0), p::bytes(2, &frame)]).unwrap())
 }
-fn join_reply_with_media(own_member: u16, media: Option<ReadyMedia>) -> Vec<u8> {
+fn join_reply_with_media(
+    own_member: u16,
+    media: Option<ReadyMedia>,
+    video_mode: bool,
+    unsupported_media: bool,
+) -> Vec<u8> {
     let format = (u64::from(media.map_or(2, |media| media.frames_per_packet)) << 8) | 6;
-    let engine = p::message(&[p::uint(5, 17), p::uint(6, format), p::uint(7, 0x800000)]).unwrap();
+    let engine = p::message(&[
+        p::uint(5, if unsupported_media { 99 } else { 17 }),
+        p::uint(6, format),
+        p::uint(7, 0x800000),
+    ])
+    .unwrap();
     let channel = p::message(&[p::uint(1, 2), p::uint(2, 3)]).unwrap();
     let capabilities = p::message(&[
         p::uint(1, 1),
@@ -312,7 +389,7 @@ fn join_reply_with_media(own_member: u16, media: Option<ReadyMedia>) -> Vec<u8> 
     ])
     .unwrap();
     let endpoint = media.map_or_else(
-        || SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 6000),
+        || SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 6000)),
         |media| media.endpoint,
     );
     let address = p::message(&[
@@ -320,7 +397,7 @@ fn join_reply_with_media(own_member: u16, media: Option<ReadyMedia>) -> Vec<u8> 
         p::uint(2, u64::from(endpoint.port())),
     ])
     .unwrap();
-    let strategy = p::message(&[
+    let mut strategy_fields = vec![
         p::bytes(10, &media.map_or([7; 32], |media| media.key)),
         p::bytes(13, &capabilities),
         p::uint(14, 0),
@@ -328,11 +405,15 @@ fn join_reply_with_media(own_member: u16, media: Option<ReadyMedia>) -> Vec<u8> 
             15,
             &p::message(&[p::uint(1, 1), p::bytes(4, &address)]).unwrap(),
         ),
-    ])
-    .unwrap();
-    // Only the dedicated localhost fixture supplies a ready media endpoint.
-    // Other actor fixtures still cannot start a media socket.
-    let av_status = u64::from(media.is_some());
+    ];
+    if media.is_some_and(|m| m.merge_mode) {
+        strategy_fields.push(p::uint(16, 1));
+    }
+    let strategy = p::message(&strategy_fields).unwrap();
+    // Only the dedicated localhost fixture supplies a ready media endpoint,
+    // except UnsupportedJoinMedia which sets av_status=1 so Join reaches
+    // profile_for_mode and fails with UnsupportedCallMedia before media starts.
+    let av_status = u64::from(media.is_some() || unsupported_media);
     let av = p::message(&[
         p::uint(3, 1),
         p::bytes(
@@ -352,7 +433,7 @@ fn join_reply_with_media(own_member: u16, media: Option<ReadyMedia>) -> Vec<u8> 
             p::uint(2, ROOM_KEY),
             p::uint(3, u64::from(own_member)),
             p::bytes(4, &strategy),
-            p::uint(8, 2),
+            p::uint(8, if video_mode { 1 } else { 2 }),
             p::bytes(9, &av),
             p::uint(11, 99),
             p::bytes(12, b"join-cursor"),
@@ -373,6 +454,12 @@ impl Fixture {
         Self::with_media(case, None)
     }
     fn with_media(case: Case, ready_media: Option<ReadyMedia>) -> Self {
+        Self::with_options(case, ready_media, false)
+    }
+    fn new_video(case: Case) -> Self {
+        Self::with_options(case, None, true)
+    }
+    fn with_options(case: Case, ready_media: Option<ReadyMedia>, video_mode: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
         store.create_account("one").unwrap();
@@ -407,7 +494,7 @@ impl Fixture {
         if ready_media.is_some() {
             inner.config.peer_idle_timeout = Duration::from_millis(500);
         }
-        let host = Host::new(case, ready_media);
+        let host = Host::with_video_mode(case, ready_media, video_mode);
         Arc::get_mut(&mut backend.inner).unwrap().test_io = Some(host.clone());
         let backend = Arc::new(backend);
         Core::configure_calls(&core, backend.clone()).unwrap();
@@ -434,7 +521,7 @@ impl Fixture {
                 p::uint(1, ROOM),
                 p::uint(2, ROOM_KEY),
                 p::uint(3, 0),
-                p::uint(4, 2),
+                p::uint(4, if self.host.video_mode { 1 } else { 2 }),
                 p::bytes(5, b"peer-open"),
                 p::bytes(6, b"self-open"),
                 p::bytes(7, PEER.as_bytes()),
@@ -525,6 +612,7 @@ impl Fixture {
                     request_id: "ready".into(),
                     ready: true,
                     format: CallAudioFormat::default(),
+                    video: None,
                     scope: Some(CallReadyScope::All),
                 },
             )
@@ -672,6 +760,8 @@ async fn incoming_call_can_answer_then_exit_without_media() {
                 request_id: "answer".into(),
                 call_id: offer.call_id.clone(),
                 expected_revision: offer.revision,
+                camera_enabled: None,
+                muted: None,
             },
         )
         .await
@@ -805,6 +895,8 @@ async fn incoming_answer_interrupts_submitted_poll_and_joins_once() {
                 request_id: "answer".into(),
                 call_id: offer.call_id.clone(),
                 expected_revision: offer.revision,
+                camera_enabled: None,
+                muted: None,
             },
         )
         .await
@@ -1014,6 +1106,8 @@ async fn held_owner_action_with_cancel(case: Case, member: u32) {
             request_id: "owner".into(),
             call_id: offer.call_id.clone(),
             expected_revision: offer.revision,
+            camera_enabled: None,
+            muted: None,
         }
     };
     f.core
@@ -1142,6 +1236,60 @@ async fn held_owner_action_with_cancel(case: Case, member: u32) {
         );
     }
     assert!(!f.core.store.has_unresolved_call("one").unwrap());
+    // Pre-submit fencing (`CallRpcNotSubmitted`) never sent the Transfer, so the
+    // cached AppSession must stay intact for the next call.
+    assert!(f
+        .backend
+        .inner
+        .app_sessions
+        .lock()
+        .unwrap()
+        .contains_key("one"));
+}
+
+#[tokio::test]
+async fn incoming_join_unsupported_media_preserves_cached_app_session() {
+    let f = Fixture::new(Case::UnsupportedJoinMedia);
+    let mut client = f.client().await;
+    f.stage(false, 0);
+    let offer = f.offer().await;
+    f.core
+        .call_service("one")
+        .unwrap()
+        .command(
+            &client.client_id,
+            CallCommand::Answer {
+                request_id: "answer-unsupported".into(),
+                call_id: offer.call_id.clone(),
+                expected_revision: offer.revision,
+                camera_enabled: None,
+                muted: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result(&mut client, "answer-unsupported").await,
+        CallCommandStatus::Accepted
+    );
+    f.finished().await;
+    assert_eq!(
+        f.host.seen(),
+        [
+            (CallHostRoute::AppAuth, None),
+            (CallHostRoute::RingingAck, None),
+            (CallHostRoute::Transfer, Some(3361)),
+            (CallHostRoute::Transfer, Some(3380)),
+        ]
+    );
+    assert!(!f.core.store.has_unresolved_call("one").unwrap());
+    assert!(f
+        .backend
+        .inner
+        .app_sessions
+        .lock()
+        .unwrap()
+        .contains_key("one"));
 }
 
 #[tokio::test]
@@ -1271,6 +1419,8 @@ async fn held_join_reply_change(case: Case, change: JoinReplyChange) {
                 request_id: "answer".into(),
                 call_id: offer.call_id.clone(),
                 expected_revision: offer.revision,
+                camera_enabled: None,
+                muted: None,
             },
         )
         .await
@@ -1400,4 +1550,151 @@ async fn later_owner_loss_does_not_clear_preexisting_uncertainty() {
         JoinReplyChange::UncertainThenDisconnect,
     )
     .await;
+}
+
+#[tokio::test]
+async fn incoming_video_answer_camera_off_joins_with_video_bit_then_switches_av_on_first_frame() {
+    let f = Fixture::new_video(Case::Normal);
+    let mut client = f.client().await;
+    f.stage(false, 0);
+    let offer = f.offer().await;
+    assert_eq!(offer.call_type, CallType::Video);
+    f.core
+        .call_service("one")
+        .unwrap()
+        .command(
+            &client.client_id,
+            CallCommand::Answer {
+                request_id: "answer-cam-off".into(),
+                call_id: offer.call_id.clone(),
+                expected_revision: offer.revision,
+                camera_enabled: Some(false),
+                muted: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result(&mut client, "answer-cam-off").await,
+        CallCommandStatus::Accepted
+    );
+
+    // Wait until Join(3361) completes.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while f.host.join_av_statuses.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "timed out waiting for Join");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Join must advertise av_status = 3 so the relay forwards initial IRequests,
+    // while keeping local camera capture/send disabled.
+    assert_eq!(f.host.join_av_statuses.lock().unwrap().as_slice(), &[3]);
+    let worker = f.backend.inner.active.lock().unwrap().clone().unwrap();
+    assert!(!worker.camera_enabled.load(Ordering::Acquire));
+    assert!(worker.initial_camera_off_pending.load(Ordering::Acquire));
+    assert!(f.host.switch_av_statuses.lock().unwrap().is_empty());
+
+    // Simulate the first decoded/passthrough inbound video frame arriving.
+    worker.rx_video_keyframe_seen.store(true, Ordering::Release);
+    let sw_deadline = Instant::now() + Duration::from_secs(2);
+    while f.host.switch_av_statuses.lock().unwrap().is_empty()
+        || worker.initial_camera_off_pending.load(Ordering::Acquire)
+    {
+        assert!(
+            Instant::now() < sw_deadline,
+            "timed out waiting for deferred SwitchAV(camera=false)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(f.host.switch_av_statuses.lock().unwrap().as_slice(), &[1]);
+    assert!(!worker.initial_camera_off_pending.load(Ordering::Acquire));
+
+    // Cleanly hang up the joined call.
+    let rev = f.snapshot().await.current_call.unwrap().revision;
+    f.core
+        .call_service("one")
+        .unwrap()
+        .command(
+            &client.client_id,
+            CallCommand::Hangup {
+                request_id: "hangup".into(),
+                call_id: offer.call_id,
+                expected_revision: rev,
+            },
+        )
+        .await
+        .unwrap();
+    f.finished().await;
+}
+
+#[tokio::test]
+async fn deferred_initial_camera_off_extends_grace_while_packets_arrive_and_cancels_on_toggle() {
+    let f = Fixture::new_video(Case::Normal);
+    let _client = f.client().await;
+    f.stage(false, 0);
+    let _offer = f.offer().await;
+    let worker = f.backend.inner.active.lock().unwrap().clone().unwrap();
+
+    assert!(!worker.initial_camera_off_due());
+    worker.schedule_initial_camera_off();
+    // Before media arms the grace window, not due yet.
+    assert!(!worker.initial_camera_off_due());
+    worker.arm_initial_camera_off(Duration::from_millis(20), Duration::from_millis(80));
+    // While inbound video packets are arriving without a keyframe yet, the
+    // shorter idle grace does not fire SwitchAV prematurely.
+    worker.rx_video_packets_seen.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!worker.initial_camera_off_due());
+
+    // A mute-only DirectCommand during the startup grace preserves wire camera=true
+    // and keeps `initial_camera_off_pending` armed.
+    let (reply_tx, reply_rx) = oneshot::channel();
+    worker
+        .direct_commands
+        .lock()
+        .unwrap()
+        .push_back(DirectCommand {
+            sets_camera: false,
+            reply: reply_tx,
+        });
+    let mut sent_cameras = Vec::new();
+    drain_direct_switch_av(&worker, &mut |cam| {
+        sent_cameras.push(cam);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sent_cameras, vec![true]);
+    assert!(reply_rx.await.unwrap().is_ok());
+    assert!(worker.initial_camera_off_pending.load(Ordering::Acquire));
+
+    // Once recovery_deadline elapses, deferred SwitchAV becomes due.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(worker.initial_camera_off_due());
+
+    // A transient CallRpcNotSubmitted keeps deferred camera-off armed for retry.
+    drain_direct_switch_av(&worker, &mut |cam| {
+        sent_cameras.push(cam);
+        Err(CallRpcNotSubmitted.into())
+    })
+    .unwrap();
+    assert_eq!(sent_cameras, vec![true, false]);
+    assert!(worker.initial_camera_off_pending.load(Ordering::Acquire));
+
+    // A real post-handoff failure clears pending (no blind retry) and keeps the
+    // active call running instead of propagating an actor-terminating error.
+    drain_direct_switch_av(&worker, &mut |_| {
+        Err(anyhow::anyhow!("synthetic post-handoff SwitchAV failure"))
+    })
+    .unwrap();
+    assert!(!worker.initial_camera_off_pending.load(Ordering::Acquire));
+
+    // Explicit camera toggle cancels a pending deferred SwitchAV.
+    worker.schedule_initial_camera_off();
+    worker.rx_video_keyframe_seen.store(true, Ordering::Release);
+    assert!(worker.initial_camera_off_due());
+    worker.cancel_initial_camera_off();
+    assert!(!worker.initial_camera_off_due());
+
+    // Cancel the synthetic offer cleanly before dropping the fixture.
+    f.stage(true, 0);
+    f.finished().await;
 }

@@ -278,12 +278,37 @@ pub struct NativeContact {
     pub remark: Option<String>,
     /// The custom WeChat ID the contact chose, which they can change. Null when none is saved.
     pub alias: Option<String>,
-    /// Relationship to this account. It currently always reports `unknown`, including for saved
-    /// friends.
+    /// Relationship evidence: `friend` when membership is established, `non_contact` when
+    /// known flags do not establish membership, or `unknown` when flags are unavailable.
     pub relation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub classification: Option<wechat_core::PeerClassification>,
+    /// Current relationship settings, when available for this friend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub privacy: Option<NativeContactPrivacySettings>,
+    /// Version to send as `expectedVersion` when changing this contact's privacy
+    /// or remark. It changes when the privacy or the relationship changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub privacy_version: Option<String>,
+    /// True while an accepted relationship edit is awaiting contact sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub privacy_pending: Option<bool>,
+    /// True while the remark is being fetched from WeChat after it changed, from
+    /// this account or another device. Edits are still accepted meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remark_pending: Option<bool>,
+    /// Why a friend has no `privacy` or `privacyVersion`, so it can't be edited yet:
+    /// `contact_privacy_unresolved` (refresh the contact),
+    /// `ordinary_contact_required` (not supported for this contact),
+    /// `profile_identity_unavailable` or `contact_flags_unresolved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub privacy_unavailable: Option<String>,
 }
 /// A group chat saved in the account's profile.
 #[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -550,8 +575,8 @@ pub struct NativeEvent {
     /// Position of the event in the log, a decimal number written as a string that only increases.
     /// Pass the last one you handled as `after` to resume.
     pub cursor: String,
-    /// Kind of event, such as `message.committed`, `thread.updated`, `group.updated`,
-    /// `operation.updated` or `send.updated`.
+    /// Kind of event, such as `message.committed`, `message.updated`, `thread.updated`,
+    /// `group.updated`, `operation.updated` or `send.updated`.
     pub kind: String,
     /// Details of the event. The fields depend on `kind`; for example `message.committed` carries
     /// `messageId` and `threadId`.
@@ -728,6 +753,13 @@ pub fn typescript() -> String {
         wechat_core::call_types::CallProtocolErrorCode::decl(),
         wechat_core::call_types::CallCapabilities::decl(),
         wechat_core::call_types::CallAudioFormat::decl(),
+        wechat_core::call_types::CallVideoCodec::decl(),
+        wechat_core::call_types::CallVideoMode::decl(),
+        wechat_core::call_types::CallVideoCapabilities::decl(),
+        wechat_core::call_types::CallVideoFormat::decl(),
+        wechat_core::call_types::CallTicketSocket::decl(),
+        wechat_core::call_types::CallTicketRequest::decl(),
+        wechat_core::call_types::CallTicketResponse::decl(),
         wechat_core::call_types::CallTarget::decl(),
         wechat_core::call_types::CallKind::decl(),
         wechat_core::call_types::CallType::decl(),
@@ -746,7 +778,7 @@ pub fn typescript() -> String {
         wechat_core::call_types::CallCommandStatus::decl(),
         wechat_core::call_types::CallErrorCode::decl(),
         wechat_core::call_types::CallTrackDirection::decl(),
-        wechat_core::call_types::CallAudioTrack::decl(),
+        wechat_core::call_types::CallTrack::decl(),
         wechat_core::call_types::CallEvent::decl(),
         wechat_core::call_types::CallMediaCommand::decl(),
         NativeMentions::decl(),
@@ -771,6 +803,17 @@ pub fn typescript() -> String {
         NativeGroupMember::decl(),
         NativeGroupMemberLookup::decl(),
         NativeGroupCreateRequest::decl(),
+        NativeContactSearchRequest::decl(),
+        NativeContactSearch::decl(),
+        NativeContactPrivacySettings::decl(),
+        NativeContactUpdate::decl(),
+        NativeContactRequestAccept::decl(),
+        NativeContactRequestSend::decl(),
+        NativeContactRequestVersion::decl(),
+        NativeContactRequestMessage::decl(),
+        NativeContactRequest::decl(),
+        NativeContactRequestPage::decl(),
+        NativeContactRequestQuery::decl(),
         NativeGroupNameRequest::decl(),
         NativeGroupMembersRequest::decl(),
         NativeGroupMyNameRequest::decl(),
@@ -1077,4 +1120,179 @@ mod read_contract_tests {
             assert!(serde_json::from_value::<NativeReadRequest>(value).is_err());
         }
     }
+}
+
+/// Live WeChat contact discovery input. Email and broad nickname search are not supported.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeContactSearchRequest {
+    /// Exact WeChat ID query. Phone lookup has not been verified.
+    pub query: String,
+}
+/// Sanitized discovery preview with a short-lived account/session-bound send reference.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeContactSearch {
+    /// Display query for the discovered identity.
+    pub display_name: String,
+    /// Opaque send reference when verification material is available; null for matches without it.
+    pub recipient_ref: Option<String>,
+    /// Unix seconds after which a new discovery is required.
+    #[ts(type = "number")]
+    pub expires_at: i64,
+    /// Always `wechat` for this endpoint.
+    pub source: String,
+    /// Existing request conversation for the resolved identity, when retained locally.
+    pub request: Option<NativeContactRequest>,
+    /// Canonical saved contact ID when membership is established for this identity.
+    pub contact_id: Option<String>,
+}
+/// Send one greeting to a resolved person.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeContactRequestSend {
+    /// Exact reference returned by discovery on this account.
+    pub recipient_ref: String,
+    /// Greeting supplied by the owner; no automatic default is inserted.
+    pub message: String,
+    /// Initial relationship privacy; omission keeps the supported default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub privacy: Option<NativeContactPrivacySettings>,
+}
+/// Relationship privacy selected by the account owner.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeContactPrivacySettings {
+    /// Restrict this relationship to chats.
+    pub chats_only: bool,
+    /// Hide this account's Moments posts from this person.
+    pub hide_my_posts: bool,
+    /// Hide this person's Moments posts from this account.
+    pub hide_their_posts: bool,
+}
+/// Update supported contact settings after inspecting their current version.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeContactUpdate {
+    /// Desired relationship settings; unrelated contact flags are preserved.
+    /// Send either `privacy` or `remark` in one request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub privacy: Option<NativeContactPrivacySettings>,
+    /// New personal remark: a string sets it, `null` clears it, and omitting
+    /// it keeps the current remark. Outer whitespace is removed.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "string | null")]
+    #[schemars(with = "Option<String>")]
+    pub remark: Option<Option<String>>,
+    /// Version from the contact's `privacyVersion` on this account.
+    pub expected_version: String,
+}
+/// Keep an explicit `null` (clear) distinct from an omitted field (unchanged).
+fn present_value<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+/// Accept the inspected request with optional initial relationship privacy.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeContactRequestAccept {
+    /// Current request version returned by get/list.
+    pub expected_version: String,
+    /// Initial relationship privacy; omission keeps the supported default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub privacy: Option<NativeContactPrivacySettings>,
+}
+/// Precondition for accepting or locally deleting the inspected request.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeContactRequestVersion {
+    /// Current request version returned by get/list.
+    pub expected_version: String,
+}
+/// One saved verification-history entry without protocol tickets or XML.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeContactRequestMessage {
+    /// Original server ID as a decimal string; sent entries may use zero.
+    pub server_id: String,
+    /// Verification text, treated as untrusted display data.
+    pub message: String,
+    /// Original event time in Unix seconds.
+    #[ts(type = "number")]
+    pub created_at: i64,
+    /// Incoming or outgoing.
+    pub direction: String,
+}
+/// One per-peer canonical request conversation with a current action/version.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeContactRequest {
+    /// Opaque request identity.
+    pub id: String,
+    /// Saved peer identity; does not itself establish friendship.
+    pub peer_id: String,
+    /// Saved contact label or retained peer identity.
+    pub display_name: String,
+    /// Incoming or outgoing current row direction.
+    pub direction: String,
+    /// Current verification text.
+    pub message: String,
+    /// Current row time in Unix seconds.
+    #[ts(type = "number")]
+    pub updated_at: i64,
+    /// Exact version for accept/delete preconditions.
+    pub version: String,
+    /// Whether current canonical membership establishes a contact.
+    pub is_contact: bool,
+    /// Whether the current incoming request can be accepted locally.
+    pub actionable: bool,
+    /// Incoming request needing attention in navigation badges.
+    pub attention: bool,
+    /// `contact`, `request_received` or `request_sent`; history is not server pending proof.
+    pub state: String,
+    /// Retained per-message verification history.
+    pub history: Vec<NativeContactRequestMessage>,
+}
+/// One page of per-peer request conversations.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeContactRequestPage {
+    /// Canonical request rows in update-time order.
+    pub items: Vec<NativePageItem<NativeContactRequest>>,
+    /// Opaque continuation, or null after the final page.
+    pub next_cursor: Option<String>,
+    /// Version of this filtered result collection.
+    pub source_generation: String,
+    /// Local profile coverage description.
+    #[ts(type = "unknown")]
+    pub coverage: Value,
+    /// Incoming actionable rows needing attention across all filters.
+    pub pending_incoming_count: u32,
+    /// Event boundary of the retained list, for continuing the existing account event stream.
+    pub as_of_event_cursor: String,
+}
+/// Request-list filters. Both directions are included when omitted.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeContactRequestQuery {
+    /// Incoming or outgoing direction.
+    pub direction: Option<String>,
+    /// Include only current acceptance candidates when true.
+    pub actionable: Option<bool>,
+    /// Match saved labels, peer identities or verification text.
+    pub search: Option<String>,
+    /// Page size, from 1 to 200; default 50.
+    pub limit: Option<usize>,
+    /// Exact continuation from the same query.
+    pub cursor: Option<String>,
 }

@@ -10,9 +10,7 @@ use wechat_protocol::calls::incoming::{ConferenceJoinContext, NotificationPayloa
 mod receive;
 
 fn participant(member: wechat_calls::session::ConferenceMember) -> CallParticipant {
-    use crate::call_types::{
-        CallMembership, CallParticipantStatus, CallParticipantStatusKind as Kind,
-    };
+    use crate::call_types::{CallMembership, CallParticipantStatus};
     let membership = match member.status {
         1 => CallMembership::Joined,
         2 | 3 => CallMembership::Invited,
@@ -23,25 +21,16 @@ fn participant(member: wechat_calls::session::ConferenceMember) -> CallParticipa
         participant_id: format!("member-{}", member.member_id),
         contact_id: member.username,
         membership,
-        status: Some(CallParticipantStatus {
-            code: member.status,
-            kind: match member.status {
-                0 => Kind::Undefined,
-                1 => Kind::Joined,
-                2 => Kind::Invited,
-                3 => Kind::Acknowledged,
-                4 => Kind::Left,
-                5 => Kind::Cancelled,
-                6 => Kind::Busy,
-                7 => Kind::Rejected,
-                8 => Kind::NoResponse,
-                _ => Kind::Unknown,
-            },
-        }),
+        status: Some(CallParticipantStatus::from_code(member.status)),
         microphone_enabled: if membership == CallMembership::Left {
             None
         } else {
             member.microphone_enabled
+        },
+        camera_enabled: if membership == CallMembership::Left {
+            None
+        } else {
+            member.camera_enabled
         },
     }
 }
@@ -264,17 +253,22 @@ pub(super) struct Command {
 
 pub(super) enum CommandAction {
     Invite(Vec<String>),
-    Mute(bool),
+    Mute,
+    Camera,
 }
 pub(super) enum CommandResult {
     Invitations(Vec<CallInvitationResult>),
     Muted,
+    Camera,
 }
 
 pub(super) struct RunInput {
     pub(super) admitted: oneshot::Sender<std::result::Result<BackendOutcome, CallServiceError>>,
     pub(super) probe: ProbeMode,
+    pub(super) prefer_live98: bool,
     pub(super) audio: Receiver<QueuedAudio>,
+    pub(super) video: Receiver<QueuedVideo>,
+    pub(super) keyframe_rx: Receiver<u32>,
     pub(super) request_id: String,
 }
 
@@ -320,7 +314,10 @@ pub(super) fn run(
     let RunInput {
         admitted,
         probe,
+        prefer_live98,
         audio,
+        video,
+        keyframe_rx,
         request_id,
     } = input;
     let core = transport.core.upgrade().context("Conference core closed")?;
@@ -382,8 +379,9 @@ pub(super) fn run(
         &format!("call-conference-phase:{call_id}"),
         b"join",
     )?;
+    let camera_enabled = worker.camera_enabled.load(Ordering::Acquire);
     let joined = if let Some(pending) = pending {
-        session.join(
+        session.join_with_mode(
             transport,
             &mut state,
             authority,
@@ -392,10 +390,11 @@ pub(super) fn run(
                 cloud_group_id: &pending.context.context_id,
                 join_id: unix_ms()?,
             },
+            camera_enabled,
             tasks.next()?,
         )
     } else {
-        session.create(
+        session.create_with_mode(
             transport,
             &mut state,
             authority,
@@ -407,6 +406,7 @@ pub(super) fn run(
                     .context("Conference invitees missing")?,
                 invite_id: unix_ms()?,
             },
+            camera_enabled,
             tasks.next()?,
         )
     };
@@ -491,7 +491,10 @@ pub(super) fn run(
             &mut session,
             &mut tasks,
             probe,
+            prefer_live98,
             audio,
+            video,
+            keyframe_rx,
         );
         if let Err(error) = &observation {
             record_failure(&core, worker, error);
@@ -753,6 +756,7 @@ mod tests {
                     request_id: "ready".into(),
                     ready: true,
                     format: CallAudioFormat::default(),
+                    video: None,
                     scope: Some(CallReadyScope::Outgoing),
                 },
             )
@@ -772,6 +776,8 @@ mod tests {
                     request_id: "join".into(),
                     invitation_id: invitation.invitation_id,
                     invitation_revision: invitation.revision,
+                    camera_enabled: None,
+                    muted: None,
                 },
             )
             .await

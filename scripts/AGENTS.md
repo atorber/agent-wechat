@@ -13,6 +13,7 @@ from the working directory.
 | --- | --- |
 | A test or tool for one package | That package: `packages/client-ui/scripts/`, `packages/openclaw-extension/test/smoke/` or `packages/native-client-rust/scripts/`. Never `packages/cli/scripts/`: npm publishes that folder. |
 | CI runner setup, caching and artifact handoff | `ci/` |
+| Remote Boat sandbox setup and incremental build runner | `boat/` (see `scripts/boat/boat.md`) |
 | Versioning, release builds, packaging, release notes and publication | `release/` |
 | A smoke test that spans packages or checks a built executable, npm package, image or service unit | `smoke/` |
 | Translation checks | `i18n/` (`pnpm i18n`) |
@@ -25,7 +26,7 @@ repeat it or add a `native-` prefix. Put a script's unit test beside it as
 
 ## Paths
 
-Scripts in `ci/`, `release/` and `smoke/` sit two levels below the repository
+Scripts in `ci/`, `boat/`, `release/` and `smoke/` sit two levels below the repository
 root. Build paths from the script's own location at that depth:
 
 | Language | Repository root |
@@ -52,7 +53,7 @@ to its job:
 | Tests | Workflow and job |
 | --- | --- |
 | `release/*.test.mjs`, except `preflight`, `merge` and `image` | `ci.yml` `release-tools`; `release/crates.test.mjs` also runs in `rust-crates.yml` |
-| `ci/*.test.*`, `release/build.test.py`, `release/{preflight,merge,image}.test.mjs`, `smoke/media-assertions.test.mjs` | `ci.yml` `helpers` |
+| `ci/*.test.*`, `boat/*.test.mjs`, `release/build.test.py`, `release/{preflight,merge,image}.test.mjs`, `smoke/media-assertions.test.mjs` | `ci.yml` `helpers` |
 | `interfaces/*.test.mjs` | `interfaces.yml` |
 | `i18n/*.test.mjs` | `ci.yml` `ts` and `docs` |
 
@@ -79,6 +80,11 @@ through their unit tests.
 | `release/sync-version.mjs` | Rewrites package manifests, the desktop Tauri config and Cargo lockfiles. `pnpm version-packages` runs it. |
 | `ci/install-npm.sh`, `release/trigger.mjs`, `release/crates-release.mjs trigger` | Need GitHub Actions files such as `GITHUB_PATH`, `GITHUB_ENV`, `GITHUB_OUTPUT` or `GITHUB_EVENT_PATH`, and fail without them |
 | `ci/media-runtime.mjs DIR` | Downloads the desktop's pinned media helpers listed in `packages/desktop/media-assets.json` |
+| `ci/wait-artifact.mjs NAME --target T --job JOB` | Reads the current workflow run's jobs and artifacts through the GitHub API with `GH_TOKEN` until job `JOB` for target `T` succeeds and `NAME` is listed, or that job fails. Needs `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`, so it only works inside a workflow job. |
+| `ci/claude-review-comment.mjs` | Creates or replaces the Claude review summary comment on a pull request. Only `claude-code-review.yml` calls it, through `actions/github-script`. |
+| `ci/ui-videos-comment.mjs` | Commits recorded UI videos under `refs/ui-videos/pr-<number>`, keeping earlier ones, and creates or updates the UI videos comment on a pull request. Only the `videos` job of `ui-screenshots.yml` calls it, through `actions/github-script`. |
+| `boat/run.mjs` | Creates, forks, resumes, stops, or deletes remote Boat sandboxes and runs commands inside them (use `--dry-run` to inspect without calling `boat`). |
+| `boat/setup.sh` | Runs inside a Boat sandbox to install missing apt packages, pinned Rust/Node/pnpm toolchains, and workspace dependencies. |
 
 ## Smoke tests
 
@@ -90,6 +96,7 @@ logs in to WeChat or sends a message.
 | `node scripts/smoke/platform.mjs /abs/path/to/wx` | A built `wx` |
 | `node scripts/smoke/package.mjs DIR` | `pnpm install`, and artifacts from `release/build.sh` or `release/portable-build.mjs` in `DIR` |
 | `node scripts/smoke/simulator.mjs` | Binaries from `cargo build --workspace --profile test`; `pnpm native:simulator:smoke` builds and runs it |
+| `node scripts/smoke/soak.mjs` | `wx-dev` from `cargo build --profile test -p wechat-simulator`. `SOAK_ROUNDS`, `SOAK_SEED`, `SOAK_CHECKPOINT_EVERY` and `SOAK_IDLE_SECONDS` size the run; CI runs 6 rounds on pull requests and 60 nightly (`soak.yml`). |
 | `node --experimental-strip-types scripts/smoke/calls-api.mjs` | `pnpm build` and the same Rust binaries. `WX_BINARY` and `WX_CALLS_FIXTURE_BINARY` override their paths. |
 | `python3 scripts/smoke/container.py IMAGE` | Docker and an image from `pnpm build:image` |
 | `python3 scripts/smoke/service.py /abs/path/to/wx` | `systemd-analyze` with a running user session |

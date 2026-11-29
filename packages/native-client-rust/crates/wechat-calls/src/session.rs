@@ -9,7 +9,7 @@ use wechat_protocol::calls::{
     app_session::{AppAuthority, AppSession, PendingAppAuth},
     host_policy::CallHostRoute,
     personal::{self, VoiceInputs, VoiceRoom},
-    relay::SelectedRelay,
+    relay::{RelayTarget, SelectedRelay},
     signaling::{CallOperation, CommonRequest, CommonResponse},
 };
 use wechat_protocol::{
@@ -19,7 +19,7 @@ use wechat_protocol::{
 use zeroize::Zeroizing;
 
 mod parameters;
-pub use parameters::independent_voice_parameters;
+pub use parameters::{independent_video_parameters, independent_voice_parameters};
 
 mod conference;
 pub use conference::{
@@ -146,6 +146,7 @@ struct PersonalControl {
     identity: VoiceRoom,
     peer: String,
     origin: ControlOrigin,
+    peer_status: Option<u32>,
     peer_joined: Option<bool>,
     terminal: Option<RemoteTermination>,
     invitation_pending: bool,
@@ -168,6 +169,7 @@ struct ActiveRoom {
     channel: Vec<u8>,
     av_sequence: u32,
     av: AvSnapshot,
+    video_mode: bool,
     media_taken: bool,
 }
 
@@ -175,6 +177,10 @@ pub struct NegotiatedMedia {
     pub relay: SelectedRelay,
     pub peer_member: u16,
     pub frames_per_packet: u8,
+    /// True when the call negotiated a video-capable room (`room_type = 1`).
+    pub video_enabled: bool,
+    /// Server-intersected peer video decoder capability mask (`Cap11` field 33).
+    pub video_dec_cap_mask: u32,
 }
 
 /// One generic app session with at most one personal call. It is not Clone and
@@ -192,6 +198,8 @@ pub struct NativePersonalSession {
     control: Option<PersonalControl>,
     host_tasks: BTreeSet<u32>,
     sdk_tasks: BTreeSet<u32>,
+    video_mode: bool,
+    av_timestamp: u64,
 }
 impl NativePersonalSession {
     /// Perform exactly one generic7994 request after the host has journaled its
@@ -205,16 +213,44 @@ impl NativePersonalSession {
         parameters: VoiceParameters,
     ) -> Result<Self> {
         ensure!(host_task != 0, "Missing app auth task");
+        Self::validate_parameters(&parameters)?;
+        let pending = PendingAppAuth::new(authority, device32)?;
+        let request = common(state, host_task, &pending.request_body()?)?;
+        let reply = client.call_rpc(state, CallHostRoute::AppAuth, &request)?;
+        let app = pending.complete(&reply, authority)?;
+        let mut session = Self::idle(state, authority, parameters, app);
+        session.host_tasks.insert(host_task);
+        Ok(session)
+    }
+
+    /// Start an idle direct call with an app identity already verified for this authority.
+    pub fn from_authenticated(
+        state: &AccountState,
+        authority: AppAuthority,
+        app: AppSession,
+        parameters: VoiceParameters,
+    ) -> Result<Self> {
+        Self::validate_parameters(&parameters)?;
+        app.validate_authority(authority)?;
+        Ok(Self::idle(state, authority, parameters, app))
+    }
+
+    fn validate_parameters(parameters: &VoiceParameters) -> Result<()> {
         parameters.inputs().validate()?;
         ensure!(
             number(&fields(&parameters.group)?, 5, None)? == 1,
             "Selected caller sync requires group mode1"
         );
-        let pending = PendingAppAuth::new(authority, device32)?;
-        let request = common(state, host_task, &pending.request_body()?)?;
-        let reply = client.call_rpc(state, CallHostRoute::AppAuth, &request)?;
-        let app = pending.complete(&reply, authority)?;
-        Ok(Self {
+        Ok(())
+    }
+
+    fn idle(
+        state: &AccountState,
+        authority: AppAuthority,
+        parameters: VoiceParameters,
+        app: AppSession,
+    ) -> Self {
+        Self {
             ignored_controls: 0,
             app,
             authority,
@@ -223,15 +259,36 @@ impl NativePersonalSession {
             phase: PersonalPhase::Idle,
             active: None,
             control: None,
-            host_tasks: BTreeSet::from([host_task]),
+            host_tasks: BTreeSet::new(),
             sdk_tasks: BTreeSet::new(),
-        })
+            video_mode: false,
+            av_timestamp: 0,
+        }
     }
+
+    /// The verified app identity bound to this call.
+    pub fn app_session(&self) -> &AppSession {
+        &self.app
+    }
+
     pub fn ignored_control_count(&self) -> u64 {
         self.ignored_controls
     }
     pub fn phase(&self) -> PersonalPhase {
         self.phase
+    }
+    /// Latest authenticated signaling status code reported for the direct peer
+    /// (for example `2` invited, `3` acknowledged/ringing, `1` joined, `4` left,
+    /// `6` busy, `7` rejected, `8` no response).
+    pub fn peer_member_status(&self) -> Option<u32> {
+        self.active
+            .as_ref()
+            .and_then(|room| room.members.get(&room.peer).map(|member| member.status))
+            .or_else(|| {
+                self.control
+                    .as_ref()
+                    .and_then(|control| control.peer_status)
+            })
     }
     /// Current authenticated remote microphone state while joined. This is
     /// independent of membership, codec selection and whether media is audible.
@@ -244,11 +301,41 @@ impl NativePersonalSession {
         if member.status != 1 {
             return None;
         }
-        match room.av.get(&member.member)?.0 {
-            0 => Some(true),
-            1 => Some(false),
-            _ => None,
+        let status = room.av.get(&member.member)?.0;
+        if room.video_mode {
+            (status <= 3).then_some(status & 1 == 0)
+        } else {
+            match status {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            }
         }
+    }
+
+    /// Current authenticated remote camera state while joined in a video call.
+    pub fn peer_camera_enabled(&self) -> Option<bool> {
+        if self.phase != PersonalPhase::Joined {
+            return None;
+        }
+        let room = self.active.as_ref()?;
+        if !room.video_mode {
+            return None;
+        }
+        let member = room.members.get(&room.peer)?;
+        if member.status != 1 {
+            return None;
+        }
+        let status = room.av.get(&member.member)?.0;
+        (status <= 3).then_some(status & 2 != 0)
+    }
+
+    /// Latest server-intersected peer video decoder capability mask (`Cap11` field 33).
+    pub fn video_dec_cap_mask(&self) -> u32 {
+        self.active
+            .as_ref()
+            .map(|room| engine_video_dec_cap_mask(&room.engine))
+            .unwrap_or(0)
     }
     /// Allocated control identity survives a later media-admission failure. It
     /// does not by itself authorize Cancel or Exit; the current phase still must
@@ -318,14 +405,39 @@ impl NativePersonalSession {
         invite_id: u64,
         tasks: TaskIds,
     ) -> Result<()> {
+        self.invite_with_mode(
+            client,
+            state,
+            current,
+            peer,
+            personal::CallMediaMode::Voice,
+            invite_id,
+            tasks,
+        )
+    }
+
+    /// Place a direct voice or video invitation selecting the wire `room_type`
+    /// and initial `av_status`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn invite_with_mode(
+        &mut self,
+        client: &impl PersonalTransport,
+        state: &mut AccountState,
+        current: AppAuthority,
+        peer: &str,
+        mode: personal::CallMediaMode,
+        invite_id: u64,
+        tasks: TaskIds,
+    ) -> Result<()> {
         self.check(state, current)?;
         ensure!(
             self.phase == PersonalPhase::Idle && peer != self.own_username,
             "Personal session busy or invalid peer"
         );
         self.reserve(tasks)?;
+        self.video_mode = matches!(mode, personal::CallMediaMode::Video { .. });
         self.phase = PersonalPhase::Inviting;
-        let result = self.invite_once(client, state, peer, invite_id, tasks);
+        let result = self.invite_once(client, state, peer, mode, invite_id, tasks);
         let understood_media_error = result
             .as_ref()
             .is_err_and(|error| error.is::<UnsupportedCallMedia>())
@@ -344,11 +456,18 @@ impl NativePersonalSession {
         client: &impl PersonalTransport,
         state: &mut AccountState,
         peer: &str,
+        mode: personal::CallMediaMode,
         invite_id: u64,
         tasks: TaskIds,
     ) -> Result<()> {
-        let request =
-            personal::invite(&self.parameters.inputs(), peer, invite_id, tasks.sdk, None)?;
+        let request = personal::invite_with_mode(
+            &self.parameters.inputs(),
+            peer,
+            mode,
+            invite_id,
+            tasks.sdk,
+            None,
+        )?;
         let body = self.host(
             client,
             state,
@@ -379,6 +498,7 @@ impl NativePersonalSession {
             },
             peer: peer.to_owned(),
             origin: ControlOrigin::Outgoing { invite_id },
+            peer_status: None,
             peer_joined: None,
             terminal: None,
             invitation_pending: false,
@@ -408,11 +528,11 @@ impl NativePersonalSession {
                     .is_none_or(|peer| peer.member != own_member),
             "Initial personal member identity mismatch"
         );
-        let peer_joined = members.get(peer).is_some_and(|peer| peer.status == 1);
-        let pending = members
-            .get(peer)
-            .is_some_and(|peer| matches!(peer.status, 2 | 3));
+        let peer_status = members.get(peer).map(|peer| peer.status);
+        let peer_joined = peer_status == Some(1);
+        let pending = matches!(peer_status, Some(2 | 3));
         let control = self.control.as_mut().expect("allocated control");
+        control.peer_status = peer_status;
         control.peer_joined = Some(peer_joined);
         control.invitation_pending = pending;
         if pending {
@@ -481,6 +601,7 @@ impl NativePersonalSession {
             channel,
             av_sequence,
             av,
+            video_mode: self.video_mode,
             media_taken: false,
         };
         self.active = Some(active);
@@ -673,7 +794,7 @@ impl NativePersonalSession {
                             continue;
                         }
                         ensure!(
-                            !next.media_taken || terminal.is_some(),
+                            !next.media_taken || next.video_mode || terminal.is_some(),
                             "Post-start call capability reconfiguration unsupported"
                         );
                         next.cap_sequence = sequence;
@@ -695,7 +816,7 @@ impl NativePersonalSession {
                         ensure!(
                             !next.media_taken
                                 || terminal.is_some()
-                                || microphone_update(&next, &av, &self.own_username),
+                                || av_update_allowed(&next, &av, &self.own_username),
                             "Post-start call AV reconfiguration unsupported"
                         );
                         next.av_sequence = sequence;
@@ -719,11 +840,9 @@ impl NativePersonalSession {
         if let Some(action) = terminal {
             next.cookies = response.cookies.unwrap_or_default();
             let control = self.control.as_mut().expect("personal control");
-            control.peer_joined = Some(
-                next.members
-                    .get(&next.peer)
-                    .is_some_and(|member| member.status == 1),
-            );
+            let peer_status = next.members.get(&next.peer).map(|member| member.status);
+            control.peer_status = peer_status;
+            control.peer_joined = Some(peer_status == Some(1));
             control.invitation_pending = invitation_pending;
             control.pending_recipients = pending_recipients;
             control.terminal = Some(action);
@@ -748,15 +867,14 @@ impl NativePersonalSession {
         if media_result.is_ok() {
             next.cookies = response.cookies.unwrap_or_default();
         }
-        let joined = next
-            .members
-            .get(&next.peer)
-            .is_some_and(|member| member.status == 1);
-        self.control
+        let peer_status = next.members.get(&next.peer).map(|member| member.status);
+        let joined = peer_status == Some(1);
+        let control = self
+            .control
             .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Missing allocated control"))?
-            .peer_joined = Some(joined);
-        let control = self.control.as_mut().expect("personal control");
+            .ok_or_else(|| anyhow::anyhow!("Missing allocated control"))?;
+        control.peer_status = peer_status;
+        control.peer_joined = Some(joined);
         control.invitation_pending = invitation_pending;
         control.pending_recipients = pending_recipients;
         self.phase = if (joined || !invitation_pending) && local_status == 1 {
@@ -771,6 +889,61 @@ impl NativePersonalSession {
             SyncProgress::Waiting
         })
     }
+    /// List valid UDP relay candidates from the currently admitted Strategy.
+    pub fn relay_candidates(&self) -> Result<Vec<(usize, usize, std::net::SocketAddr)>> {
+        let active = self
+            .active
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing personal room"))?;
+        SelectedRelay::strategy_candidates(&active.strategy)
+    }
+    /// List valid UDP relay candidates from the Invite strategy while the peer is ringing.
+    pub fn ringing_relay_candidates(&self) -> Result<Vec<(usize, usize, std::net::SocketAddr)>> {
+        ensure!(
+            self.phase == PersonalPhase::Ringing,
+            "Personal ringing relay unavailable"
+        );
+        self.relay_candidates()
+    }
+
+    /// Extract a check-in target while ringing, without admitting media or requiring a media key.
+    /// Returns `Ok(None)` if the selected ringing relay is unavailable.
+    pub fn ringing_relay_target(
+        &self,
+        state: &AccountState,
+        current: AppAuthority,
+        connection_index: usize,
+        udp_index: usize,
+    ) -> Result<Option<RelayTarget>> {
+        self.check(state, current)?;
+        ensure!(
+            self.phase == PersonalPhase::Ringing,
+            "Personal ringing relay unavailable"
+        );
+        self.ringing_relay_target_for_active(connection_index, udp_index, "Missing personal room")
+    }
+
+    pub(super) fn ringing_relay_target_for_active(
+        &self,
+        connection_index: usize,
+        udp_index: usize,
+        missing_room: &'static str,
+    ) -> Result<Option<RelayTarget>> {
+        let active = self
+            .active
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!(missing_room))?;
+        Ok(RelayTarget::from_strategy(
+            active.identity.room,
+            active.identity.room_key,
+            active.identity.own_member as u16,
+            &active.strategy,
+            connection_index,
+            udp_index,
+        )
+        .ok())
+    }
+
     /// Move one admitted media context out only after current roster/capability/AV
     /// state agrees. This never constructs a synthetic callee Join response.
     pub fn take_media(
@@ -800,11 +973,93 @@ impl NativePersonalSession {
             udp_index,
         )?;
         active.media_taken = true;
+        let video_dec_cap_mask = if active.video_mode {
+            engine_video_dec_cap_mask(&active.engine)
+        } else {
+            0
+        };
         Ok(NegotiatedMedia {
             relay,
             peer_member: active.members[&active.peer].member,
             frames_per_packet: (profile_shape(&active.engine, &active.channel)?[1] >> 8) as u8,
+            video_enabled: active.video_mode,
+            video_dec_cap_mask,
         })
+    }
+
+    /// Submit a direct-call `SwitchAV` (`3197`) request toggling local microphone
+    /// and/or camera status while joined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_av(
+        &mut self,
+        client: &impl PersonalTransport,
+        state: &mut AccountState,
+        current: AppAuthority,
+        microphone_enabled: bool,
+        camera_enabled: bool,
+        timestamp: u64,
+        tasks: TaskIds,
+    ) -> Result<()> {
+        self.check(state, current)?;
+        ensure!(
+            self.phase == PersonalPhase::Joined && timestamp > self.av_timestamp,
+            "Personal SwitchAV unavailable or stale timestamp"
+        );
+        let active = self
+            .active
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing personal room"))?;
+        let identity = active.identity;
+        let own_member = identity.own_member as u16;
+        let peer_member = active
+            .original_members
+            .get(&active.peer)
+            .context("Missing direct peer member")?
+            .member;
+        let request = personal::switch_av(
+            &self.parameters.inputs(),
+            identity,
+            microphone_enabled,
+            camera_enabled,
+            timestamp,
+            tasks.sdk,
+        )?;
+        let parameters = AppFrameParameters {
+            sdk_version: self.parameters.sdk_version()?,
+            cloud_device_id: &self.parameters.cloud_device_id,
+            host_client_version: state.device.client_version as u32,
+            app_config_version: self.parameters.app_config_version,
+        };
+        let body = app_frame::prepare_transfer(
+            &self.app,
+            current,
+            CallOperation::SwitchAv,
+            request.body.as_deref().context("Missing SwitchAV body")?,
+            &parameters,
+        )?;
+        self.reserve(tasks)?;
+        self.av_timestamp = timestamp;
+        let reply = self.host(client, state, CallHostRoute::Transfer, &body, tasks.host)?;
+        let reply =
+            app_frame::decode_transfer_reply(&self.app, current, CallOperation::SwitchAv, &reply)?;
+        let values = fields(&reply)?;
+        // Proto3 omits zero-valued scalar fields (`own_member == 0` on the caller).
+        ensure!(
+            number(&values, 1, None)? == identity.room
+                && number(&values, 2, None)? == identity.room_key
+                && number(&values, 3, Some(0))? == u64::from(identity.own_member),
+            "Personal SwitchAV response context mismatch"
+        );
+        if let Some(raw_av) = p::optional_data(&values, 4)? {
+            let (sequence, parsed) = av(raw_av, own_member, peer_member)?;
+            if let Some(room) = self.active.as_mut() {
+                if sequence > room.av_sequence {
+                    room.av_sequence = sequence;
+                    room.av = parsed;
+                }
+            }
+        }
+        Ok(())
     }
     /// Cancel the original unanswered personal invitation once. This selected
     /// client owns one original pending peer; no unrelated recipients are added.
@@ -1226,21 +1481,37 @@ fn cap(raw: &[u8]) -> Result<(u32, Vec<u8>, Vec<u8>)> {
 }
 fn av(raw: &[u8], own: u16, peer: u16) -> Result<(u32, AvSnapshot)> {
     let values = fields(raw)?;
-    only(&values, &[1, 3, 4])?;
+    only(&values, &[1, 2, 3, 4])?;
+    for field in values.iter().filter(|f| matches!(f.number, 1 | 2)) {
+        match &field.value {
+            Value::Varint(v) => {
+                u32::try_from(*v)?;
+            }
+            Value::Bytes(packed) => {
+                ensure!(packed.len() <= 256, "AV member list too large");
+            }
+            _ => bail!("Invalid AV member list wire type"),
+        }
+    }
     let sequence = u32::try_from(number(&values, 3, Some(0))?)?;
     let mut members = BTreeMap::new();
     for raw in repeated(&values, 4, 2)? {
         let values = fields(raw)?;
-        only(&values, &[1, 2, 3])?;
-        let member = u16::try_from(number(&values, 1, None)?)?;
+        only(&values, &[1, 2, 3, 4, 5])?;
+        // Proto3 omits zero-valued scalar fields (`member_id == 0` or `status == 0`
+        // when both microphone and camera are off).
+        let member = u16::try_from(number(&values, 1, Some(0))?)?;
         ensure!(
             [own, peer].contains(&member) && !members.contains_key(&member),
             "Unexpected AV member"
         );
+        for tag in [4, 5] {
+            u32::try_from(number(&values, tag, Some(0))?)?;
+        }
         members.insert(
             member,
             (
-                u32::try_from(number(&values, 2, None)?)?,
+                u32::try_from(number(&values, 2, Some(0))?)?,
                 p::optional_data(&values, 3)?
                     .map(|info| {
                         ensure!(info.len() <= 1024, "Microphone metadata too large");
@@ -1258,9 +1529,16 @@ fn profile_shape(engine: &[u8], channel: &[u8]) -> Result<[u64; 6]> {
     let mut seen = BTreeSet::new();
     for field in &ef {
         ensure!(
-            (1..=42).contains(&field.number) && field.number != 41 && seen.insert(field.number),
+            (1..=42).contains(&field.number) && seen.insert(field.number),
             "Unsupported engine capability shape"
         );
+        if field.number == 41 {
+            let Value::Bytes(raw) = &field.value else {
+                bail!("Invalid engine capability wire type")
+            };
+            ensure!(raw.len() <= 1024, "Engine InitVCap too large");
+            continue;
+        }
         let Value::Varint(value) = field.value else {
             bail!("Invalid engine capability wire type")
         };
@@ -1280,29 +1558,69 @@ fn profile_shape(engine: &[u8], channel: &[u8]) -> Result<[u64; 6]> {
         u64::from(u32::try_from(number(&cf, 2, Some(0))?)?),
     ])
 }
+fn engine_video_dec_cap_mask(engine: &[u8]) -> u32 {
+    fields(engine)
+        .ok()
+        .and_then(|ef| number(&ef, 33, Some(0)).ok())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
 fn profile(engine: &[u8], channel: &[u8]) -> Result<()> {
-    if !matches!(
-        profile_shape(engine, channel)?,
-        [17, 0x106 | 0x206, 0x800000, 0, 2, 3]
-    ) {
+    profile_for_mode(engine, channel, false)
+}
+
+fn profile_for_mode(engine: &[u8], channel: &[u8], video_mode: bool) -> Result<()> {
+    let shape = profile_shape(engine, channel)?;
+    // Channel field 1 bit 1 (`0x2`) selects the standard relay route; peer
+    // callers may also advertise bit 0 (`0x1`, P2P lite-access capability),
+    // which leaves relay check-in, ChaCha20-Poly1305 framing and codec
+    // packetization unchanged (`2 | 3`).
+    let ok = if video_mode {
+        shape[0] == 17
+            && matches!(shape[1], 0x106 | 0x206)
+            && matches!(shape[4], 2 | 3)
+            && matches!(shape[5], 0 | 3)
+    } else {
+        matches!(
+            shape,
+            [17, 0x106 | 0x206, 0x800000 | 0x4800000, 0, 2 | 3, 3]
+        )
+    };
+    if !ok {
+        if std::env::var("WX_CALL_VIDEO_TRACE").as_deref() == Ok("1") {
+            let dec_mask = engine_video_dec_cap_mask(engine);
+            eprintln!(
+                "[wechat-call-video] profile_for_mode rejected video={video_mode} shape={shape:#x?} dec_mask=0x{dec_mask:08x}"
+            );
+        }
         return Err(UnsupportedCallMedia.into());
     }
     Ok(())
 }
-/// A microphone change does not replace the already admitted media context.
-/// Keep microphone metadata opaque: it cannot reset codec, crypto or counters.
-fn microphone_update(room: &ActiveRoom, av: &AvSnapshot, own: &str) -> bool {
+/// A microphone (or video-call camera) change does not replace the already
+/// admitted media context. Keep metadata opaque: it cannot reset codec, crypto or counters.
+fn av_update_allowed(room: &ActiveRoom, av: &AvSnapshot, own: &str) -> bool {
     let Some(local) = room.members.get(own) else {
         return false;
     };
     let Some(peer) = room.members.get(&room.peer) else {
         return false;
     };
-    av.len() == 2
-        && av
-            .get(&local.member)
-            .is_some_and(|(status, info)| *status == 1 && info.is_none())
-        && av.get(&peer.member).is_some_and(|(status, _)| *status <= 1)
+    if room.video_mode {
+        av.len() == 2
+            && av
+                .get(&local.member)
+                .is_some_and(|(status, _)| *status <= 3)
+            && av.get(&peer.member).is_some_and(|(status, _)| *status <= 3)
+    } else {
+        av.len() == 2
+            && av
+                .get(&local.member)
+                .is_some_and(|(status, _)| *status <= 1)
+            && av.get(&peer.member).is_some_and(|(status, _)| *status <= 1)
+    }
 }
 fn ready(room: &ActiveRoom, own: &str) -> Result<bool> {
     // Current capability bytes are validated even while a peer/AV stream is
@@ -1317,27 +1635,42 @@ fn ready(room: &ActiveRoom, own: &str) -> Result<bool> {
         .members
         .get(&room.peer)
         .context("Missing current peer member")?;
-    if peer.status != 1
-        || room.av.len() != 2
-        || !(room.media_taken && microphone_update(room, &room.av, own)
-            || [own_id, peer.member].iter().all(|id| {
-                room.av
-                    .get(id)
-                    .is_some_and(|(status, info)| *status == 1 && info.is_none())
-            }))
-    {
+    let av_ok = if room.video_mode {
+        room.av.len() == 2
+            && [own_id, peer.member]
+                .iter()
+                .all(|id| room.av.get(id).is_some_and(|(status, _)| *status <= 3))
+    } else {
+        room.av.len() == 2
+            && (room.media_taken && av_update_allowed(room, &room.av, own)
+                || [own_id, peer.member].iter().all(|id| {
+                    room.av
+                        .get(id)
+                        .is_some_and(|(status, info)| *status == 1 && info.is_none())
+                }))
+    };
+    if peer.status != 1 || !av_ok {
         return Ok(false);
     }
-    profile(&room.engine, &room.channel)?;
+    profile_for_mode(&room.engine, &room.channel, room.video_mode)?;
     Ok(true)
 }
 fn replace_group(raw: &[u8], live_id: u64, group: &str) -> Result<Vec<u8>> {
+    replace_group_with_flag(raw, live_id, group, 0)
+}
+fn replace_group_with_flag(
+    raw: &[u8],
+    live_id: u64,
+    group: &str,
+    member_flag: u64,
+) -> Result<Vec<u8>> {
     let values = fields(raw)?;
     let mut encoded = Vec::new();
     for field in values {
         let value = match field.number {
             2 => p::uint(2, live_id),
             4 => p::bytes(4, group.as_bytes()),
+            7 => p::uint(7, member_flag),
             _ => match field.value {
                 Value::Varint(v) => p::uint(field.number, v),
                 Value::Bytes(v) => p::bytes(field.number, &v),
@@ -1356,6 +1689,30 @@ mod tests {
     pub(super) struct FakeTransport(
         pub(super) std::cell::RefCell<std::collections::VecDeque<(CallHostRoute, Vec<u8>)>>,
     );
+    pub(super) struct FakeVideoTransport(
+        pub(super) std::cell::RefCell<std::collections::VecDeque<(CallHostRoute, Vec<u8>)>>,
+    );
+    fn dispatch_fake_rpc(
+        queue: &std::cell::RefCell<std::collections::VecDeque<(CallHostRoute, Vec<u8>)>>,
+        state: &mut AccountState,
+        route: CallHostRoute,
+        request: &[u8],
+        expect_video: bool,
+    ) -> Result<Vec<u8>> {
+        let (expected, reply) = queue
+            .borrow_mut()
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("Unexpected fake call RPC"))?;
+        ensure!(route == expected, "Unexpected fake call route");
+        let request = CommonRequest::decode(request)?;
+        ensure!(
+            request.base_request.is_some() && request.body.is_some(),
+            "Missing host common wrapper"
+        );
+        source_request(route, &request, expect_video)?;
+        state.cookie = vec![route.command() as u8];
+        Ok(reply)
+    }
     impl PersonalTransport for FakeTransport {
         fn call_rpc(
             &self,
@@ -1363,26 +1720,27 @@ mod tests {
             route: CallHostRoute,
             request: &[u8],
         ) -> Result<Vec<u8>> {
-            let (expected, reply) = self
-                .0
-                .borrow_mut()
-                .pop_front()
-                .ok_or_else(|| anyhow::anyhow!("Unexpected fake call RPC"))?;
-            ensure!(route == expected, "Unexpected fake call route");
-            let request = CommonRequest::decode(request)?;
-            ensure!(
-                request.base_request.is_some() && request.body.is_some(),
-                "Missing host common wrapper"
-            );
-            source_request(route, &request)?;
-            state.cookie = vec![route.command() as u8];
-            Ok(reply)
+            dispatch_fake_rpc(&self.0, state, route, request, false)
+        }
+    }
+    impl PersonalTransport for FakeVideoTransport {
+        fn call_rpc(
+            &self,
+            state: &mut AccountState,
+            route: CallHostRoute,
+            request: &[u8],
+        ) -> Result<Vec<u8>> {
+            dispatch_fake_rpc(&self.0, state, route, request, true)
         }
     }
     /// Independent selected request contract at the actual session/transport
     /// boundary. Literal field numbers and command/path values are not obtained
     /// by serializing another production request or reading its enum accessors.
-    fn source_request(route: CallHostRoute, request: &CommonRequest) -> Result<()> {
+    fn source_request(
+        route: CallHostRoute,
+        request: &CommonRequest,
+        expect_video: bool,
+    ) -> Result<()> {
         let base = fields(
             request
                 .base_request
@@ -1441,7 +1799,7 @@ mod tests {
                 assert_eq!(number(&inner, 5, None)?, 7);
                 assert_eq!(number(&inner, 6, None)?, 9);
                 assert_eq!(number(&inner, 7, None)?, 0);
-                assert_eq!(number(&inner, 13, None)?, 1);
+                assert_eq!(number(&inner, 13, None)?, if expect_video { 3 } else { 1 });
                 let caps = fields(data(&inner, 12)?)?;
                 assert_eq!(number(&fields(data(&caps, 1)?)?, 5, None)?, 0x40000);
                 assert_eq!(data(&caps, 2)?.len(), 12);
@@ -1453,6 +1811,7 @@ mod tests {
                 let path: &[u8] = match command {
                     3361 => b"/cloudim/cloud-bin/cloudvoipmtjoin",
                     3095 => b"/cloudim/cloud-bin/cloudvoipmtreject",
+                    3197 => b"/cloudim/cloud-bin/cloudvoipmtswitchav",
                     3380 => b"/cloudim/cloud-bin/cloudvoipmtexit",
                     _ => bail!("Unexpected synthetic Cloud command"),
                 };
@@ -1469,17 +1828,30 @@ mod tests {
                 assert_eq!(data(&app_base, 2)?, b"Ldeviceid");
                 let inner = fields(data(&cloud, 2)?)?;
                 if command == 3361 {
-                    assert_eq!(number(&inner, 5, None)?, 2);
-                    assert_eq!(number(&inner, 6, None)?, 1);
+                    assert_eq!(number(&inner, 5, None)?, if expect_video { 1 } else { 2 });
+                    assert_eq!(number(&inner, 6, None)?, if expect_video { 3 } else { 1 });
                     assert_eq!(number(&inner, 8, None)?, 0);
                     assert_eq!(number(&inner, 11, None)?, 7);
                     assert_eq!(number(&inner, 12, None)?, 9);
+                } else if command == 3197 {
+                    assert_eq!(number(&inner, 3, None)?, 7);
+                    assert_eq!(number(&inner, 4, None)?, 9);
+                    assert_eq!(number(&inner, 5, None)?, 0);
+                    let av_status = number(&inner, 6, None)?;
+                    assert!(av_status <= if expect_video { 3 } else { 1 });
+                    assert!(number(&inner, 7, None)? > 0);
+                    if !expect_video {
+                        assert!(p::optional(&inner, 9)?.is_none());
+                    }
                 } else {
                     assert_eq!(number(&inner, 3, None)?, 7);
                     assert_eq!(number(&inner, 4, None)?, 9);
                     assert_eq!(number(&inner, 5, None)?, 0);
                     let reason = number(&inner, 6, None)?;
-                    if command == 3095 {
+                    if command == 3197 {
+                        assert!(reason <= 3);
+                        assert_ne!(number(&inner, 7, None)?, 0);
+                    } else if command == 3095 {
                         assert_eq!(reason, 1);
                     } else {
                         assert!([1, 5, 6, 7].contains(&reason));
@@ -1813,6 +2185,60 @@ mod tests {
         .unwrap();
         host_reply(&p::message(&[p::uint(1, 0), p::bytes(2, &frame)]).unwrap())
     }
+
+    #[test]
+    fn warm_invite_reuses_app_session_without_auth_rpc_and_checks_authority() {
+        let app = PendingAppAuth::new(authority(), [9; 32])
+            .unwrap()
+            .complete(&auth_reply(), authority())
+            .unwrap();
+        let transport = FakeTransport(std::cell::RefCell::new(
+            [
+                (CallHostRoute::Invite, invite_reply_profile(17, 1)),
+                (CallHostRoute::Transfer, exit_reply()),
+            ]
+            .into(),
+        ));
+        let mut state = state();
+        let changed = AppAuthority {
+            logout_epoch: 1,
+            ..authority()
+        };
+        assert!(NativePersonalSession::from_authenticated(
+            &state,
+            changed,
+            app.clone(),
+            parameters()
+        )
+        .is_err());
+        let mut session =
+            NativePersonalSession::from_authenticated(&state, authority(), app, parameters())
+                .unwrap();
+        assert_eq!(session.app_session().app_uin(), 17);
+        session
+            .invite_with_mode(
+                &transport,
+                &mut state,
+                authority(),
+                "peer",
+                personal::CallMediaMode::Voice,
+                123,
+                TaskIds { sdk: 1, host: 1 },
+            )
+            .unwrap();
+        assert_eq!(session.phase(), PersonalPhase::Joined);
+        session
+            .exit(
+                &transport,
+                &mut state,
+                authority(),
+                TaskIds { sdk: 2, host: 2 },
+                false,
+            )
+            .unwrap();
+        assert!(transport.0.borrow().is_empty());
+    }
+
     #[test]
     fn fake_caller_auth_invite_full_sync_media_and_exit() {
         let transport = RecordingTransport {
@@ -1886,7 +2312,7 @@ mod tests {
         let active = session.active.as_ref().unwrap();
         let mut unsupported = active.av.clone();
         unsupported.get_mut(&1).unwrap().0 = 4;
-        assert!(!microphone_update(
+        assert!(!av_update_allowed(
             active,
             &unsupported,
             &state.own_username
@@ -2096,6 +2522,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(session.phase(), PersonalPhase::Ringing);
+        let candidates = session.ringing_relay_candidates().unwrap();
+        assert_eq!(candidates, vec![(0, 0, "127.0.0.1:6000".parse().unwrap())]);
+        let ringing_target = session
+            .ringing_relay_target(&state, authority(), 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ringing_target.endpoint, candidates[0].2);
+        assert_eq!(ringing_target.connection_id, 1);
+        assert!(session
+            .ringing_relay_target(&state, authority(), 0, 1)
+            .unwrap()
+            .is_none());
+        let mut revoked = authority();
+        revoked.account_generation += 1;
+        assert!(session.ringing_relay_target(&state, revoked, 0, 0).is_err());
         assert!(!session.media_ready(&state, authority()).unwrap());
         assert!(session.take_media(&state, authority(), 0, 0).is_err());
         assert!(p::optional(
@@ -2128,13 +2569,13 @@ mod tests {
             SyncProgress::MediaReady
         );
         assert!(session.media_ready(&state, authority()).unwrap());
-        assert_eq!(
-            session
-                .take_media(&state, authority(), 0, 0)
-                .unwrap()
-                .peer_member,
-            1
-        );
+        assert!(session.ringing_relay_candidates().is_err());
+        assert!(session
+            .ringing_relay_target(&state, authority(), 0, 0)
+            .is_err());
+        let media = session.take_media(&state, authority(), 0, 0).unwrap();
+        assert!(media.relay.target() == ringing_target);
+        assert_eq!(media.peer_member, 1);
     }
     #[test]
     fn pending_capability_shapes_are_checked_before_cursor_installation() {
@@ -2255,6 +2696,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(session.control.as_ref().unwrap().terminal, Some(action));
+            assert_eq!(session.peer_member_status(), peer);
             assert!(session.active.is_none());
             assert!(!session.media_ready(&state, authority()).unwrap());
             if local {
@@ -2707,5 +3149,232 @@ mod tests {
             )
             .is_err());
         assert!(transport.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn video_av_snapshot_accepts_room_key_and_video_type_fields_and_init_vcap() {
+        let raw_av = p::message(&[
+            p::uint(1, 0),
+            p::uint(1, 1),
+            p::uint(2, 0),
+            p::uint(2, 1),
+            p::uint(3, 2),
+            p::bytes(
+                4,
+                &p::message(&[p::uint(1, 0), p::uint(2, 3), p::uint(4, 1)]).unwrap(),
+            ),
+            p::bytes(4, &p::message(&[p::uint(1, 1), p::uint(2, 3)]).unwrap()),
+        ])
+        .unwrap();
+        let (seq, parsed) = av(&raw_av, 0, 1).unwrap();
+        assert_eq!(seq, 2);
+        assert_eq!(parsed.get(&0).map(|(s, _)| *s), Some(3));
+        assert_eq!(parsed.get(&1).map(|(s, _)| *s), Some(3));
+
+        for channel_flags in [2, 3] {
+            let engine = p::message(&[
+                p::uint(5, 17),
+                p::uint(6, 0x106),
+                p::uint(7, 0x482_0000),
+                p::uint(33, 0x8808_0800),
+                p::bytes(41, &[8, 1]),
+            ])
+            .unwrap();
+            let channel = p::message(&[p::uint(1, channel_flags), p::uint(2, 3)]).unwrap();
+            assert!(profile_for_mode(&engine, &channel, true).is_ok());
+
+            let voice_engine =
+                p::message(&[p::uint(5, 17), p::uint(6, 0x106), p::uint(7, 0x480_0000)]).unwrap();
+            assert!(profile_for_mode(&voice_engine, &channel, false).is_ok());
+        }
+        for bad_flags in [0, 1, 4, 6] {
+            let engine =
+                p::message(&[p::uint(5, 17), p::uint(6, 0x106), p::uint(7, 0x482_0000)]).unwrap();
+            let channel = p::message(&[p::uint(1, bad_flags), p::uint(2, 3)]).unwrap();
+            assert!(profile_for_mode(&engine, &channel, true)
+                .unwrap_err()
+                .is::<UnsupportedCallMedia>());
+        }
+    }
+
+    #[test]
+    fn peer_member_status_tracks_ringing_and_direct_voice_switch_av_permits_mute() {
+        let av_blob = |seq: u32, own_av: u32, peer_av: u32| {
+            // Omit zero-valued proto3 scalar fields (`member == 0`, `status == 0`) and
+            // include opaque field 3 metadata on the local member after SwitchAV to
+            // exercise live server encoding on direct voice calls.
+            let mut own_fields = Vec::new();
+            if own_av != 0 {
+                own_fields.push(p::uint(2, u64::from(own_av)));
+            }
+            if seq >= 3 {
+                own_fields.push(p::bytes(3, &[]));
+            }
+            let own = p::message(&own_fields).unwrap();
+            let mut peer_fields = vec![p::uint(1, 1)];
+            if peer_av != 0 {
+                peer_fields.push(p::uint(2, u64::from(peer_av)));
+            }
+            let peer = p::message(&peer_fields).unwrap();
+            p::message(&[
+                p::uint(3, u64::from(seq)),
+                p::bytes(4, &own),
+                p::bytes(4, &peer),
+            ])
+            .unwrap()
+        };
+        let switch_reply = |seq: u32, own_av: u32, peer_av: u32| {
+            let av_bytes = av_blob(seq, own_av, peer_av);
+            // Omit field 3 (`own_member == 0`) to match proto3 server replies for caller.
+            let result =
+                p::message(&[p::uint(1, 7), p::uint(2, 9), p::bytes(4, &av_bytes)]).unwrap();
+            let cloud =
+                p::message(&[p::bytes(1, &[8, 0]), p::uint(2, 17), p::bytes(3, &result)]).unwrap();
+            let frame = app_frame::TaskFrame {
+                command: 3197,
+                integers: BTreeMap::from([
+                    (4, 0),
+                    (7, 0),
+                    (8, 0),
+                    (21, 0),
+                    (22, 17),
+                    (23, 0),
+                    (25, 0),
+                    (26, 0),
+                ]),
+                strings: BTreeMap::new(),
+                payload: cloud,
+            }
+            .encode()
+            .unwrap();
+            host_reply(&p::message(&[p::uint(1, 0), p::bytes(2, &frame)]).unwrap())
+        };
+        let av_sync = |seq: u32, own_av: u32, peer_av: u32| {
+            let av_bytes = av_blob(seq, own_av, peer_av);
+            let notify = p::message(&[
+                p::uint(3, 7),
+                p::uint(4, 9),
+                p::bytes(
+                    5,
+                    &p::message(&[p::uint(1, 12), p::bytes(2, &av_bytes)]).unwrap(),
+                ),
+            ])
+            .unwrap();
+            let cmd = p::message(&[p::uint(1, 10002), p::bytes(2, &notify)]).unwrap();
+            let item = p::message(&[p::uint(1, 1), p::bytes(2, &cmd)]).unwrap();
+            host_reply(&p::message(&[p::bytes(1, &item), p::bytes(2, b"av")]).unwrap())
+        };
+        let joined_seq3 = {
+            let roster = p::message(&[
+                p::uint(1, 7),
+                p::uint(2, 9),
+                p::uint(3, 3),
+                p::bytes(4, &member("own", 0, 1)),
+                p::bytes(4, &member("peer", 1, 1)),
+            ])
+            .unwrap();
+            let av_bytes = av_blob(2, 1, 1);
+            let notify = p::message(&[
+                p::uint(3, 7),
+                p::uint(4, 9),
+                p::bytes(
+                    5,
+                    &p::message(&[p::uint(1, 10), p::bytes(2, &roster)]).unwrap(),
+                ),
+                p::bytes(
+                    5,
+                    &p::message(&[p::uint(1, 12), p::bytes(2, &av_bytes)]).unwrap(),
+                ),
+            ])
+            .unwrap();
+            let cmd = p::message(&[p::uint(1, 10002), p::bytes(2, &notify)]).unwrap();
+            let item = p::message(&[p::uint(1, 1), p::bytes(2, &cmd)]).unwrap();
+            host_reply(&p::message(&[p::bytes(1, &item), p::bytes(2, b"joined")]).unwrap())
+        };
+        let transport = RecordingTransport {
+            inner: FakeTransport(std::cell::RefCell::new(std::collections::VecDeque::from([
+                (CallHostRoute::AppAuth, auth_reply()),
+                (CallHostRoute::Invite, invite_reply()),
+                (
+                    CallHostRoute::LiveSync,
+                    roster_sync(2, Some(1), Some(3), false),
+                ),
+                (CallHostRoute::LiveSync, joined_seq3),
+                (CallHostRoute::Transfer, switch_reply(3, 0, 1)),
+                (CallHostRoute::LiveSync, av_sync(4, 0, 0)),
+                (CallHostRoute::Transfer, switch_reply(5, 1, 0)),
+            ]))),
+            requests: Default::default(),
+        };
+        let mut state = state();
+        let mut session = caller_with(&transport, &mut state);
+        // After invite, peer starts at status 2 (invited).
+        assert_eq!(session.peer_member_status(), Some(2));
+        // After ringing poll, peer advances to status 3 (acknowledged).
+        assert_eq!(
+            session
+                .poll(
+                    &transport,
+                    &mut state,
+                    authority(),
+                    TaskIds { sdk: 2, host: 3 }
+                )
+                .unwrap(),
+            SyncProgress::Waiting
+        );
+        assert_eq!(session.peer_member_status(), Some(3));
+        // After join, peer advances to status 1 (joined).
+        assert_eq!(
+            session
+                .poll(
+                    &transport,
+                    &mut state,
+                    authority(),
+                    TaskIds { sdk: 3, host: 4 }
+                )
+                .unwrap(),
+            SyncProgress::MediaReady
+        );
+        assert_eq!(session.peer_member_status(), Some(1));
+        let _media = session.take_media(&state, authority(), 0, 0).unwrap();
+        // Direct voice call can submit SwitchAV mute (audio=false, video=false) and receive AV=0 update cleanly.
+        session
+            .switch_av(
+                &transport,
+                &mut state,
+                authority(),
+                false,
+                false,
+                1000,
+                TaskIds { sdk: 4, host: 5 },
+            )
+            .unwrap();
+        assert_eq!(session.peer_microphone_muted(), Some(false));
+        // Peer muting on a direct voice call arrives via LiveSync AV=0 while local AV is also 0.
+        assert_eq!(
+            session
+                .poll(
+                    &transport,
+                    &mut state,
+                    authority(),
+                    TaskIds { sdk: 5, host: 6 }
+                )
+                .unwrap(),
+            SyncProgress::MediaReady
+        );
+        assert_eq!(session.peer_microphone_muted(), Some(true));
+        // Direct voice call can unmute back (audio=true, video=false).
+        session
+            .switch_av(
+                &transport,
+                &mut state,
+                authority(),
+                true,
+                false,
+                1001,
+                TaskIds { sdk: 6, host: 7 },
+            )
+            .unwrap();
+        assert_eq!(session.peer_microphone_muted(), Some(true));
     }
 }

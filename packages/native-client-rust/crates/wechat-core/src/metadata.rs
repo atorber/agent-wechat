@@ -580,10 +580,11 @@ impl Core {
         let mut rejected_slots = 0;
         let mut apply = |record: &ContactRecord, exact_lookup: bool| -> Result<()> {
             self.invalidate_contact_pinning(account, record, id)?;
-            ensure!(
-                !self.contact_pin_superseded(account, record, id)?,
-                "contact_pin_projection_superseded"
-            );
+            if self.contact_pin_superseded(account, record, id)? {
+                self.store.discard_metadata(account, id)?;
+                bail!("contact_pin_projection_superseded");
+            }
+            self.invalidate_contact_privacy(account, record, id)?;
             self.invalidate_contact_notifications(account, record, id)?;
             let mut patch = self.upstream.contact_patch(record)?;
             if exact_lookup {
@@ -612,6 +613,7 @@ impl Core {
             } else {
                 wechat_profile::apply_contact_patch(&location, &keys, &patch, &options)?;
             }
+            self.settle_contact_privacy_projection(account, record, &patch, id)?;
             self.settle_contact_notifications(account, record, &patch, false, id)?;
             self.settle_contact_pinning(account, record, &patch, pin_projection.is_some(), id)?;
             if pin_projection.is_some_and(|projection| projection.changed) {
@@ -646,10 +648,11 @@ impl Core {
         let kind = match receipt.body {
             ReceiptBody::Contacts { requested, reply } => {
                 for record in &reply.value.contacts {
-                    let index = requested
-                        .iter()
-                        .position(|id| id == &record.username)
-                        .context("unrequested_metadata_identity")?;
+                    let Some(index) = requested.iter().position(|name| name == &record.username)
+                    else {
+                        self.store.discard_metadata(account, id)?;
+                        bail!("unrequested_metadata_identity");
+                    };
                     if reply.value.results.is_empty() || reply.value.results.get(index) == Some(&0)
                     {
                         apply(record, true)?;
@@ -707,10 +710,10 @@ impl Core {
                 profile_revision,
             } => {
                 let current = self.group_revision(account, &reply.value.room_id)?;
-                ensure!(
-                    current == profile_revision || current.as_deref() == Some(id.as_bytes()),
-                    "group_projection_superseded"
-                );
+                if current != profile_revision && current.as_deref() != Some(id.as_bytes()) {
+                    self.store.discard_metadata(account, id)?;
+                    bail!("group_projection_superseded");
+                }
                 self.project_metadata_roster(&location, &keys, &reply, &options, complete)?;
                 self.mark_group_revision(account, &reply.value.room_id, id)?;
                 self.store.append_event_once(account,&format!("group-members:{id}"),"group.updated",&json!({"groupId":reply.value.room_id,"source":"metadata_refresh","membersRefreshed":true,"profileProjection":"partial"}))?;
@@ -723,10 +726,10 @@ impl Core {
                 profile_revision,
             } => {
                 let current = self.group_revision(account, &group_id)?;
-                ensure!(
-                    current == profile_revision || current.as_deref() == Some(id.as_bytes()),
-                    "group_projection_superseded"
-                );
+                if current != profile_revision && current.as_deref() != Some(id.as_bytes()) {
+                    self.store.discard_metadata(account, id)?;
+                    bail!("group_projection_superseded");
+                }
                 self.project_group_detail(account, &group_id, &raw, 0, id)?;
                 self.mark_group_revision(account, &group_id, id)?;
                 self.store.append_event_once(account,&format!("group-detail:{id}"),"group.updated",&json!({"groupId":group_id,"source":"metadata_refresh","profileProjection":"partial"}))?;
@@ -1087,8 +1090,10 @@ impl Core {
                 pending
             } else {
                 let mut state = self.account_state(account)?;
-                let reply = self.native_request(account, &mut state, |request| {
-                    request.init_contacts_receipt(sequences.0, sequences.1)
+                let reply = self.native_request(account, &mut state, async |request| {
+                    request
+                        .init_contacts_receipt(sequences.0, sequences.1)
+                        .await
                 })?;
                 self.save_state(account, &state)?;
                 let id =
@@ -1184,8 +1189,8 @@ impl Core {
             }
             self.metadata_check(account, operation, deadline)?;
             let mut state = self.account_state(account)?;
-            let page = self.native_request(account, &mut state, |request| {
-                request.group_inventory(&cursor)
+            let page = self.native_request(account, &mut state, async |request| {
+                request.group_inventory(&cursor).await
             })?;
             self.save_state(account, &state)?;
             let more = page.more;
@@ -1254,19 +1259,11 @@ impl Core {
                 options,
             )?;
         }
-        // f4 contains changed member rows. A separate, count-checked f6/f7
-        // list establishes the whole roster, even when f4 is a delta.
-        let mut members = value
-            .members
-            .iter()
-            .map(|m| wechat_profile::NativeMemberPatch {
-                flags: Some(m.flags),
-                opaque: m.opaque.clone(),
-                username: m.username.clone(),
-                display: m.room_display_name.clone(),
-            })
-            .collect::<Vec<_>>();
-        let complete = if let Some(ids) = &value.full_member_ids {
+        // f4 contains changed member rows whose known fields replace saved
+        // values (omitted wire fields clear saved values). A separate,
+        // count-checked f6/f7 list establishes the whole roster while
+        // preserving saved entries for members omitted from f4.
+        let members = if let Some(ids) = &value.full_member_ids {
             let reader = wechat_profile::ProfileReader::open(
                 location.clone(),
                 keys.clone(),
@@ -1297,34 +1294,65 @@ impl Core {
                     break;
                 }
             }
+            let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+            let mut by_name = std::collections::HashMap::new();
+            for member in &value.members {
+                if id_set.contains(member.username.as_str()) {
+                    ensure!(
+                        by_name.insert(member.username.as_str(), member).is_none(),
+                        "duplicate_group_roster_member"
+                    );
+                }
+            }
             ensure!(
                 ids.iter()
-                    .all(|id| old.contains(id) || members.iter().any(|m| &m.username == id)),
+                    .all(|id| old.contains(id) || by_name.contains_key(id.as_str())),
                 "group_roster_base_incomplete"
             );
-            members = ids
-                .iter()
-                .map(|id| {
-                    members
-                        .iter()
-                        .find(|m| &m.username == id)
-                        .cloned()
-                        .unwrap_or(wechat_profile::NativeMemberPatch {
-                            flags: None,
-                            opaque: None,
-                            username: id.clone(),
-                            display: None,
-                        })
+            ids.iter()
+                .map(|id| match by_name.get(id.as_str()) {
+                    Some(m) => wechat_profile::NativeMemberPatch {
+                        username: id.clone(),
+                        display: m.room_display_name.clone().map_or(
+                            wechat_profile::NativeFieldPatch::Clear,
+                            wechat_profile::NativeFieldPatch::Set,
+                        ),
+                        flags: wechat_profile::NativeFieldPatch::Set(m.flags),
+                        opaque: m.opaque.clone().map_or(
+                            wechat_profile::NativeFieldPatch::Clear,
+                            wechat_profile::NativeFieldPatch::Set,
+                        ),
+                    },
+                    None => wechat_profile::NativeMemberPatch {
+                        username: id.clone(),
+                        display: wechat_profile::NativeFieldPatch::Keep,
+                        flags: wechat_profile::NativeFieldPatch::Keep,
+                        opaque: wechat_profile::NativeFieldPatch::Keep,
+                    },
                 })
-                .collect();
-            true
+                .collect()
         } else {
-            false
+            value
+                .members
+                .iter()
+                .map(|m| wechat_profile::NativeMemberPatch {
+                    username: m.username.clone(),
+                    display: m.room_display_name.clone().map_or(
+                        wechat_profile::NativeFieldPatch::Clear,
+                        wechat_profile::NativeFieldPatch::Set,
+                    ),
+                    flags: wechat_profile::NativeFieldPatch::Set(m.flags),
+                    opaque: m.opaque.clone().map_or(
+                        wechat_profile::NativeFieldPatch::Clear,
+                        wechat_profile::NativeFieldPatch::Set,
+                    ),
+                })
+                .collect()
         };
         let patch = wechat_profile::NativeRosterPatch {
             username: value.room_id.clone(),
             members,
-            complete_roster: complete,
+            complete_roster: value.full_member_ids.is_some(),
             administrator_ids: value.administrator_ids.clone(),
         };
         wechat_profile::apply_native_roster_patch(location, keys, &patch, options)?;
@@ -1771,17 +1799,18 @@ mod tests {
         );
     }
     #[test]
-    fn pin_unknown_masks_and_controls_remain_pending_and_old_settlement_keeps_new_unknown() {
+    fn pin_unknown_masks_and_controls_stay_unapplied_and_old_settlement_keeps_new_unknown() {
         let (_temp, core) = pin_fixture();
         for (receipt, command) in [
             ("pin-controlled", direct_contact(0x800, 0x800, true)),
             ("pin-unknown-mask", direct_contact(0x801, 0x801, false)),
         ] {
-            assert!(core
-                .apply_sync_command("one", &command, receipt, "contact_sync")
-                .is_err());
+            core.apply_sync_command("one", &command, receipt, "contact_sync")
+                .unwrap();
             assert!(direct_pinned(&core).is_null());
-            assert!(core.store.runtime("one", receipt).unwrap().is_none());
+            // Acknowledged unapplied; a background lookup supplies the pin.
+            assert!(core.store.runtime("one", receipt).unwrap().is_some());
+            assert!(core.remark_refresh_pending("one", "peer").unwrap());
         }
         let known = wechat_protocol::wire::decode_contact_record(
             &direct_contact(u64::from(u32::MAX), 259, false).payload,
@@ -1810,14 +1839,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(direct_pinned(&core), false);
-        assert!(core
-            .apply_sync_command(
-                "one",
-                &direct_contact(0x801, 0x801, false),
-                "pin-unknown-mask",
-                "catchup"
-            )
-            .is_err());
+        core.apply_sync_command(
+            "one",
+            &direct_contact(0x801, 0x801, false),
+            "pin-unknown-mask",
+            "catchup",
+        )
+        .unwrap();
         assert_eq!(direct_pinned(&core), false);
     }
     #[test]
@@ -1909,25 +1937,39 @@ mod tests {
                 &serde_json::to_vec(&invalidation).unwrap(),
             )
             .unwrap();
+        core.apply_sync_command(
+            "one",
+            &direct_contact(0x801, 0x801, false),
+            "pin-new-unknown",
+            "contact_sync",
+        )
+        .unwrap();
+        // The older record is superseded: acknowledged without applying,
+        // and the contact is looked up in the background instead.
+        core.apply_sync_command(
+            "one",
+            &direct_contact(u64::from(u32::MAX), 259, false),
+            "pin-interrupted",
+            "catchup",
+        )
+        .unwrap();
         assert!(core
-            .apply_sync_command(
-                "one",
-                &direct_contact(0x801, 0x801, false),
-                "pin-new-unknown",
-                "contact_sync"
-            )
-            .is_err());
-        assert_eq!(
-            core.apply_sync_command(
-                "one",
-                &direct_contact(u64::from(u32::MAX), 259, false),
-                "pin-interrupted",
-                "catchup"
-            )
-            .unwrap_err()
-            .to_string(),
-            "contact_pin_projection_superseded"
-        );
+            .store
+            .runtime("one", "pin-interrupted")
+            .unwrap()
+            .is_some());
+        assert!(core.remark_refresh_pending("one", "peer").unwrap());
+        // It stays findable as not applied, with its raw bytes kept.
+        assert!(core
+            .store
+            .runtime("one", "skipped-control:pin-interrupted")
+            .unwrap()
+            .is_some());
+        assert!(core
+            .store
+            .runtime("one", "sync-control:pin-interrupted")
+            .unwrap()
+            .is_some());
         assert_eq!(
             core.group_revision("one", "peer").unwrap().as_deref(),
             Some(b"pin-new-unknown".as_slice())
@@ -2021,12 +2063,152 @@ mod tests {
         );
         assert_eq!(direct_pinned(&core), true);
         assert_eq!(saved_sort(&core), SqlValue::Integer("400".into()));
+        // A permanently superseded receipt is retired instead of looping in recovery.
+        assert!(core.store.pending_metadata("one").unwrap().is_empty());
+        assert_eq!(core.recover_metadata("one").unwrap(), 0);
+        let step = core
+            .store
+            .retention_step("one", wechat_store::unix_seconds(), 0)
+            .unwrap();
+        assert!(step.runtime_removed >= 1);
         assert!(core
             .store
-            .pending_metadata("one")
+            .runtime("one", "metadata-receipt:pin-stale")
             .unwrap()
-            .iter()
-            .any(|(id, _)| id == "pin-stale"));
+            .is_none());
+    }
+    #[test]
+    fn superseded_group_metadata_receipts_retire_instead_of_looping_in_recovery() {
+        let (_temp, core) = super::super::groups::tests::fixture();
+        super::super::groups::tests::make_group(&core);
+        let room = "synthetic@chatroom";
+        let prior = core.group_revision("one", room).unwrap();
+        let stage = |id: &str, body: ReceiptBody| {
+            let receipt = MetadataReceipt {
+                body,
+                received_at: Some(100),
+            };
+            core.store
+                .stage_metadata(
+                    "one",
+                    id,
+                    &core
+                        .vault
+                        .seal(
+                            "one",
+                            &format!("metadata:{id}"),
+                            &serde_json::to_vec(&receipt).unwrap(),
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+        };
+        stage(
+            "stale-roster",
+            ReceiptBody::Roster {
+                reply: MetadataReply {
+                    value: RoomRoster {
+                        room_id: room.into(),
+                        version: 1,
+                        owner: None,
+                        members: vec![],
+                        full_member_ids: None,
+                        administrator_ids: None,
+                    },
+                    raw: vec![],
+                },
+                complete: false,
+                profile_revision: prior.clone(),
+            },
+        );
+        stage(
+            "stale-detail",
+            ReceiptBody::GroupDetail {
+                group_id: room.into(),
+                raw: vec![],
+                profile_revision: prior,
+            },
+        );
+        // A newer group update moves the revision forward.
+        core.mark_group_revision("one", room, "newer-group-change")
+            .unwrap();
+        let events_before = core.store.events("one", 0, 200).unwrap().len();
+        assert_eq!(core.recover_metadata("one").unwrap(), 0);
+        assert!(core.store.pending_metadata("one").unwrap().is_empty());
+        assert_eq!(
+            core.store.events("one", 0, 200).unwrap().len(),
+            events_before
+        );
+        let step = core
+            .store
+            .retention_step("one", wechat_store::unix_seconds(), 0)
+            .unwrap();
+        assert_eq!(step.runtime_removed, 2);
+        assert!(core
+            .store
+            .runtime("one", "metadata-receipt:stale-roster")
+            .unwrap()
+            .is_none());
+        assert!(core
+            .store
+            .runtime("one", "metadata-receipt:stale-detail")
+            .unwrap()
+            .is_none());
+    }
+    #[test]
+    fn unrequested_contact_metadata_receipt_retires_instead_of_looping_in_recovery() {
+        let (_temp, core) = pin_fixture();
+        let record = wechat_protocol::wire::decode_contact_record(
+            &direct_contact(u64::from(u32::MAX), 259, false).payload,
+        )
+        .unwrap();
+        let receipt = MetadataReceipt {
+            body: ReceiptBody::Contacts {
+                requested: vec!["other".into()],
+                reply: MetadataReply {
+                    value: ContactLookup {
+                        contacts: vec![record],
+                        results: vec![0],
+                    },
+                    raw: vec![],
+                },
+            },
+            received_at: Some(100),
+        };
+        core.store
+            .stage_metadata(
+                "one",
+                "unrequested-contact",
+                &core
+                    .vault
+                    .seal(
+                        "one",
+                        "metadata:unrequested-contact",
+                        &serde_json::to_vec(&receipt).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            core.apply_metadata_receipt("one", "unrequested-contact", false)
+                .unwrap_err()
+                .to_string(),
+            "unrequested_metadata_identity"
+        );
+        assert!(core.store.pending_metadata("one").unwrap().is_empty());
+        assert_eq!(core.recover_metadata("one").unwrap(), 0);
+        assert_eq!(
+            core.store
+                .retention_step("one", wechat_store::unix_seconds(), 0)
+                .unwrap()
+                .runtime_removed,
+            1
+        );
+        assert!(core
+            .store
+            .runtime("one", "metadata-receipt:unrequested-contact")
+            .unwrap()
+            .is_none());
     }
     #[test]
     fn received_direct_mute_is_saved_before_event_and_replay_preserves_newer_state() {
@@ -2097,14 +2279,13 @@ mod tests {
                     .put_runtime("one", "contact-fields:legacy-mute", b"1")
                     .unwrap();
             }
-            assert_eq!(
-                core.apply_sync_command("one", &command, receipt, "live")
-                    .unwrap_err()
-                    .to_string(),
-                "contact_update_control_unresolved"
-            );
+            // Acknowledged without applying the uncertain mute; a background
+            // lookup supplies the current value.
+            core.apply_sync_command("one", &command, receipt, "live")
+                .unwrap();
             assert!(direct_muted(&core).is_null());
-            assert!(core.store.runtime("one", receipt).unwrap().is_none());
+            assert!(core.store.runtime("one", receipt).unwrap().is_some());
+            assert!(core.remark_refresh_pending("one", "peer").unwrap());
         }
     }
     #[test]
@@ -2112,9 +2293,8 @@ mod tests {
         let (_temp, core) = super::super::groups::tests::fixture();
         assert_eq!(direct_muted(&core), false);
         let unresolved = direct_contact(0x200, 0x200, true);
-        assert!(core
-            .apply_sync_command("one", &unresolved, "uncertain", "contact_sync")
-            .is_err());
+        core.apply_sync_command("one", &unresolved, "uncertain", "contact_sync")
+            .unwrap();
         assert!(direct_muted(&core).is_null());
         core.apply_sync_command(
             "one",
@@ -2124,9 +2304,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(direct_muted(&core), false);
-        assert!(core
-            .apply_sync_command("one", &unresolved, "uncertain", "contact_sync")
-            .is_err());
+        core.apply_sync_command("one", &unresolved, "uncertain", "contact_sync")
+            .unwrap();
         assert_eq!(direct_muted(&core), false);
         // An unknown field control also prevents stale saved flags becoming a
         // known unmuted state, without replacing the original profile flag.
@@ -2135,9 +2314,8 @@ mod tests {
         let control = p::message(&[p::uint(1, 1), p::bytes(2, &info)]).unwrap();
         let mut command = direct_contact(u64::from(u32::MAX), 3, false);
         command.payload.extend(p::bytes(89, &control));
-        assert!(core
-            .apply_sync_command("one", &command, "unknown-control", "contact_sync")
-            .is_err());
+        core.apply_sync_command("one", &command, "unknown-control", "contact_sync")
+            .unwrap();
         assert!(direct_muted(&core).is_null());
         let record = wechat_protocol::wire::decode_contact_record(
             &direct_contact(u64::from(u32::MAX), 3, false).payload,
@@ -2151,7 +2329,49 @@ mod tests {
         assert_eq!(direct_muted(&core), false);
     }
     #[test]
-    fn missing_flag_baseline_stays_pending_after_later_refresh() {
+    fn a_background_lookup_keeps_a_controlled_flag_and_the_mute_stays_uncertain() {
+        let (_temp, mut core) = super::super::groups::tests::fixture();
+        // The pushed update controls the flag (field 8), so it is acknowledged
+        // without applying the mute and an exact lookup is queued.
+        let controlled = direct_contact(u64::from(u32::MAX), 3 | 0x200, true);
+        core.apply_sync_command("one", &controlled, "pushed", "contact_sync")
+            .unwrap();
+        assert!(direct_muted(&core).is_null());
+        assert!(core.remark_refresh_pending("one", "peer").unwrap());
+        struct CurrentContact(Vec<u8>);
+        impl crate::upstream::Upstream for CurrentContact {
+            fn kind(&self) -> crate::upstream::UpstreamKind {
+                crate::upstream::UpstreamKind::Native
+            }
+            fn lookup_contacts_raw(&self, _: &mut AccountState, ids: &[String]) -> Result<Vec<u8>> {
+                assert_eq!(ids, ["peer"]);
+                p::message(&[
+                    p::bytes(1, &p::int32(1, 0)),
+                    p::uint(2, 1),
+                    p::bytes(3, &self.0),
+                    p::uint(4, 0),
+                ])
+            }
+        }
+        // The lookup reply carries the same control. Without the stored field
+        // versions the official client compares, its flag can't be ordered, so
+        // the saved flag is kept, as the official client does when its stored
+        // version is at least the reply's. The mute stays uncertain, which
+        // keeps notifications suppressed, and the lookup is done.
+        Arc::get_mut(&mut Arc::get_mut(&mut core).unwrap().shared)
+            .unwrap()
+            .upstream = Arc::new(CurrentContact(controlled.payload.clone()));
+        assert_eq!(core.refresh_contact_remarks("one", true).unwrap(), 1);
+        assert!(direct_muted(&core).is_null());
+        assert!(!core.remark_refresh_pending("one", "peer").unwrap());
+        assert!(core
+            .store
+            .runtime("one", "contact-notifications-unresolved:peer")
+            .unwrap()
+            .is_some());
+    }
+    #[test]
+    fn missing_flag_baseline_is_not_overwritten_by_an_old_incomplete_mute() {
         let (_temp, core) = super::super::groups::tests::fixture();
         let (loc, keys) = core.profile_location_keys("one").unwrap();
         wechat_profile::apply_contact_patch(
@@ -2165,9 +2385,8 @@ mod tests {
         )
         .unwrap();
         let command = direct_contact(0x200, 0x200, false);
-        assert!(core
-            .apply_sync_command("one", &command, "incomplete-mute", "live")
-            .is_err());
+        core.apply_sync_command("one", &command, "incomplete-mute", "live")
+            .unwrap();
         assert!(direct_muted(&core).is_null());
         core.apply_sync_command(
             "one",
@@ -2176,9 +2395,8 @@ mod tests {
             "live",
         )
         .unwrap();
-        assert!(core
-            .apply_sync_command("one", &command, "incomplete-mute", "live")
-            .is_err());
+        core.apply_sync_command("one", &command, "incomplete-mute", "live")
+            .unwrap();
         assert_eq!(direct_muted(&core), false);
     }
     #[test]

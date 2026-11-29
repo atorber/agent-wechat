@@ -1,9 +1,10 @@
 //! Contact and device pickers run separately from media polling.
 use super::*;
+use anyhow::Context;
 use std::collections::BTreeSet;
-use tokio::task::JoinHandle;
+use tokio::{task::JoinHandle, time::timeout};
 use wechat_audio::{AudioDevice, AudioSession};
-use wechat_core::call_types::CallKind;
+use wechat_core::call_types::{CallKind, CallView};
 
 struct Candidate {
     id: String,
@@ -160,12 +161,12 @@ impl Interaction {
                 return Ok(UiAction::None);
             }
             let query = line.strip_prefix("i ").unwrap_or(line).to_owned();
-            let remote = Remote {
-                http: remote.http.clone(),
-                base: remote.base.clone(),
-                token: remote.token.clone(),
-                account: remote.account.clone(),
-            };
+            let remote = Remote::from_parts(
+                remote.http.clone(),
+                remote.base.clone(),
+                remote.bearer_token(),
+                remote.account.clone(),
+            );
             let existing = call
                 .into_iter()
                 .flat_map(|call| call.participants.iter())
@@ -295,6 +296,7 @@ mod tests {
                 membership: wechat_core::call_types::CallMembership::Joined,
                 status: None,
                 microphone_enabled: Some(true),
+                camera_enabled: None,
             }],
         };
         let remote = super::super::tests::remote(address);

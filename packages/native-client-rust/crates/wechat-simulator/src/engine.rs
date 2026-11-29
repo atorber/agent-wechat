@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Cursor, path::Path, sync::Mutex};
+use std::{collections::BTreeMap, io::Cursor, path::Path, sync::Mutex};
 use wechat_protocol::{
     protobuf as p,
     wire::{Heartbeat, SyncBatch, SyncCommand},
@@ -14,6 +14,8 @@ const INITIAL_TIME: u32 = 1_700_000_000;
 const PAGE_SIZE: usize = 32;
 const SERVER_ID_BASE: u64 = 9_007_199_254_740_993;
 
+#[path = "contact_engine.rs"]
+mod contacts;
 #[path = "group_engine.rs"]
 mod groups;
 #[path = "media_engine.rs"]
@@ -22,6 +24,8 @@ mod media;
 /// This database is synthetic remote state, never the hub's registry/profile.
 pub struct Engine {
     db: Mutex<Connection>,
+    /// Requests the hub made since this process started, by `op`.
+    requests: Mutex<BTreeMap<&'static str, u64>>,
 }
 impl Engine {
     pub fn open(path: &Path) -> Result<Self> {
@@ -73,7 +77,19 @@ impl Engine {
         CREATE TABLE IF NOT EXISTS contact_notifications(account TEXT NOT NULL, username TEXT NOT NULL, muted INTEGER NOT NULL, PRIMARY KEY(account,username));
         CREATE TABLE IF NOT EXISTS thread_pins(account TEXT NOT NULL, username TEXT NOT NULL, pinned INTEGER NOT NULL, PRIMARY KEY(account,username));
         CREATE TABLE IF NOT EXISTS group_faults(account TEXT PRIMARY KEY, fault TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS saved_login_faults(account TEXT PRIMARY KEY, code INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS contact_settings(account TEXT NOT NULL, username TEXT NOT NULL, remark TEXT NOT NULL DEFAULT '', privacy INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,username));
+        CREATE TABLE IF NOT EXISTS metadata_faults(account TEXT NOT NULL, kind TEXT NOT NULL, remaining INTEGER NOT NULL, PRIMARY KEY(account,kind));
         INSERT OR IGNORE INTO groups(account,room,name,members) SELECT account,room,name,members FROM group_creations;")?;
+        // Member and detail versions advance when another member changes a group.
+        let versioned: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('groups') WHERE name='version')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !versioned {
+            db.execute_batch("ALTER TABLE groups ADD COLUMN version INTEGER NOT NULL DEFAULT 1")?;
+        }
         // Upgrade only synthetic fixture snapshots from the earlier UI preview.
         // Existing messages, group identities and membership stay intact.
         if db
@@ -123,9 +139,18 @@ impl Engine {
             }
             db.execute("INSERT OR REPLACE INTO meta VALUES('group-fixtures',2)", [])?;
         }
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self {
+            db: Mutex::new(db),
+            requests: Mutex::default(),
+        })
     }
     pub(crate) fn request(&self, request: Request) -> Result<Value> {
+        *self
+            .requests
+            .lock()
+            .map_err(|_| anyhow::anyhow!("simulator_unavailable"))?
+            .entry(request.op())
+            .or_default() += 1;
         let mut db = self
             .db
             .lock()
@@ -144,10 +169,19 @@ impl Engine {
             Request::GroupMutation { session, request } => Ok(serde_json::to_value(
                 groups::mutate(&mut db, &session, &request)?,
             )?),
+            Request::ContactMutation { session, request } => Ok(serde_json::to_value(
+                contacts::mutate(&mut db, &session, &request)?,
+            )?),
             Request::GroupDetail { session, room } => {
+                check_session(&db, &session)?;
+                validate_destination(&db, &session.account, &room)?;
+                take_metadata_fault(&db, &session.account, MetadataKind::GroupDetail)?;
                 Ok(serde_json::to_value(groups::detail(&db, &session, &room)?)?)
             }
             Request::Room { session, room } => {
+                check_session(&db, &session)?;
+                validate_destination(&db, &session.account, &room)?;
+                take_metadata_fault(&db, &session.account, MetadataKind::Room)?;
                 Ok(serde_json::to_value(groups::roster(&db, &session, &room)?)?)
             }
             Request::Read {
@@ -191,6 +225,10 @@ impl Engine {
             Request::Contacts { session, ids } => {
                 check_session(&db, &session)?;
                 ensure!(!ids.is_empty() && ids.len() <= 200, "invalid_contact_batch");
+                for username in &ids {
+                    validate_destination(&db, &session.account, username)?;
+                }
+                take_metadata_fault(&db, &session.account, MetadataKind::Contacts)?;
                 let mut fields = vec![p::bytes(1, &p::uint(1, 0)), p::uint(2, ids.len() as u64)];
                 for username in &ids {
                     validate_destination(&db, &session.account, username)?;
@@ -227,6 +265,18 @@ impl Engine {
                 ensure!(computer_name.len() <= 100, "invalid_computer_name");
                 device.validate()?;
                 seed(&mut db, &account)?;
+                if saved {
+                    let refusal = db
+                        .query_row(
+                            "SELECT code FROM saved_login_faults WHERE account=?1",
+                            [&account],
+                            |r| r.get::<_, i32>(0),
+                        )
+                        .optional()?;
+                    if let Some(code) = refusal {
+                        return Err(SavedLoginRefused(code).into());
+                    }
+                }
                 Ok(serde_json::to_value(start_login(
                     &mut db,
                     &account,
@@ -485,6 +535,84 @@ impl Engine {
                 )?;
             }
 
+            Control::GroupChange {
+                account,
+                room,
+                name,
+                announcement,
+            } => {
+                ensure!(
+                    name.as_ref()
+                        .is_none_or(|v| !v.is_empty() && v.len() <= 256)
+                        && announcement.as_ref().is_none_or(|v| v.len() <= 4096)
+                        && (name.is_some() || announcement.is_some()),
+                    "invalid_group_change"
+                );
+                seed(&mut db, &account)?;
+                let tx = db.transaction()?;
+                let changed = tx.execute(
+                    "UPDATE groups SET name=coalesce(?3,name),announcement=coalesce(?4,announcement),version=version+1 WHERE account=?1 AND room=?2 AND joined=1",
+                    params![account, room, name, announcement],
+                )?;
+                ensure!(changed == 1, "unknown_synthetic_peer");
+                append(
+                    &tx,
+                    &account,
+                    &SyncCommand {
+                        id: 2,
+                        payload: groups::contact(&tx, &account, &room)?,
+                    },
+                )?;
+                notify(&tx, &account, 1)?;
+                tx.commit()?;
+            }
+            Control::SeedGroups { account, count } => {
+                ensure!((1..=200).contains(&count), "invalid_group_seed_count");
+                seed(&mut db, &account)?;
+                let tx = db.transaction()?;
+                let existing: u64 = tx.query_row(
+                    "SELECT COUNT(*) FROM groups WHERE account=?1",
+                    [&account],
+                    |r| r.get(0),
+                )?;
+                let members = serde_json::to_string(&["sim_mei", "sim_daniel"])?;
+                let mut rooms = Vec::with_capacity(count as usize);
+                for offset in 1..=u64::from(count) {
+                    let number = existing + offset;
+                    let room = format!("simseed_{number:04}@chatroom");
+                    let name = format!("Seeded group {number}");
+                    // Version 2 emits member (53) and detail (64) version signals so
+                    // the hub queues a background refresh after projecting the sync record.
+                    tx.execute(
+                        "INSERT INTO groups(account,room,name,members,version) VALUES(?1,?2,?3,?4,2)",
+                        params![account, room, name, members],
+                    )?;
+                    append(
+                        &tx,
+                        &account,
+                        &SyncCommand {
+                            id: 2,
+                            payload: groups::contact(&tx, &account, &room)?,
+                        },
+                    )?;
+                    rooms.push(room);
+                }
+                notify(&tx, &account, 1)?;
+                tx.commit()?;
+                return Ok(json!({"ok":true,"clock":clock(&db)?,"groups":rooms}));
+            }
+            Control::MetadataFault {
+                account,
+                kind,
+                count,
+            } => {
+                ensure!(count <= 100, "metadata_fault_limit");
+                seed(&mut db, &account)?;
+                db.execute(
+                    "INSERT OR REPLACE INTO metadata_faults VALUES(?1,?2,?3)",
+                    params![account, kind.name(), count],
+                )?;
+            }
             Control::ReceiveMedia {
                 account,
                 peer,
@@ -567,6 +695,18 @@ impl Engine {
                     notify(&tx, &account, 1)?;
                 }
                 tx.commit()?;
+            }
+            Control::SavedLoginFault { account, code } => {
+                seed(&mut db, &account)?;
+                match code {
+                    Some(code) => db.execute(
+                        "INSERT OR REPLACE INTO saved_login_faults VALUES(?1,?2)",
+                        params![account, code],
+                    )?,
+                    None => {
+                        db.execute("DELETE FROM saved_login_faults WHERE account=?1", [account])?
+                    }
+                };
             }
             Control::SendFault { account, fault } => {
                 seed(&mut db, &account)?;
@@ -694,9 +834,18 @@ impl Engine {
                 [&id],
                 |r| r.get(0),
             )?;
-            accounts.push(json!({"id":id,"generation":generation,"revoked":revoked,"notifications":notification,"head":head(&db,&id)?,"acceptedSends":accepted,"acceptedMediaSends":media_accepted,"groupCount":db.query_row("SELECT COUNT(*) FROM groups WHERE account=?1",[&id],|r|r.get::<_,u64>(0))?}));
+            let faults = db
+                .prepare("SELECT kind,remaining FROM metadata_faults WHERE account=?1")?
+                .query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            accounts.push(json!({"id":id,"generation":generation,"revoked":revoked,"notifications":notification,"head":head(&db,&id)?,"acceptedSends":accepted,"acceptedMediaSends":media_accepted,"groupCount":db.query_row("SELECT COUNT(*) FROM groups WHERE account=?1",[&id],|r|r.get::<_,u64>(0))?,"metadataFaults":faults}));
         }
-        Ok(json!({"scenario":"basic","clock":clock(&db)?,"accounts":accounts}))
+        let requests = self
+            .requests
+            .lock()
+            .map_err(|_| anyhow::anyhow!("simulator_unavailable"))?
+            .clone();
+        Ok(json!({"scenario":"basic","clock":clock(&db)?,"accounts":accounts,"requests":requests}))
     }
 }
 
@@ -772,6 +921,15 @@ fn notify(db: &Connection, account: &str, count: u32) -> Result<()> {
         )? == 1,
         "unknown_synthetic_account"
     );
+    Ok(())
+}
+/// Fail this lookup if a [`Control::MetadataFault`] still has failures left.
+fn take_metadata_fault(db: &Connection, account: &str, kind: MetadataKind) -> Result<()> {
+    let taken = db.execute(
+        "UPDATE metadata_faults SET remaining=remaining-1 WHERE account=?1 AND kind=?2 AND remaining>0",
+        params![account, kind.name()],
+    )?;
+    ensure!(taken == 0, "simulated_metadata_unavailable");
     Ok(())
 }
 fn append(db: &Connection, account: &str, command: &SyncCommand) -> Result<()> {
@@ -1261,6 +1419,42 @@ mod tests {
     }
 
     #[test]
+    fn saved_login_fault_refuses_only_saved_sign_ins_until_cleared() {
+        let scratch = wechat_platform::private_tempdir("simulator-saved-login-").unwrap();
+        let engine = Engine::open(&scratch.path().join("remote.sqlite")).unwrap();
+        let start = |saved| {
+            engine.request(Request::StartLogin {
+                account: "personal".into(),
+                device: device(),
+                computer_name: "Synthetic computer".into(),
+                saved,
+            })
+        };
+        engine
+            .control(Control::SavedLoginFault {
+                account: "personal".into(),
+                code: Some(-999),
+            })
+            .unwrap();
+        let error = start(true).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SavedLoginRefused>(),
+            Some(&SavedLoginRefused(-999))
+        );
+        assert_eq!(error.to_string(), SAVED_LOGIN_REFUSED);
+        // A QR sign-in still issues a challenge with a code to scan.
+        let qr = start(false).unwrap();
+        assert!(!qr["qr_png"].as_array().unwrap().is_empty());
+        engine
+            .control(Control::SavedLoginFault {
+                account: "personal".into(),
+                code: None,
+            })
+            .unwrap();
+        assert!(start(true).is_ok());
+    }
+
+    #[test]
     fn synthetic_qr_png_round_trips_through_an_independent_decoder() {
         for id in ["sim-personal-1", "sim-account-with-a-long-name-100"] {
             let png = qr_png(id).unwrap();
@@ -1526,5 +1720,239 @@ mod tests {
                 cursor: vec![]
             })
             .is_err());
+    }
+
+    #[test]
+    fn contact_remark_and_privacy_edits_are_served_by_lookups_and_sync() {
+        let scratch = wechat_platform::private_tempdir("simulator-contact-edit-").unwrap();
+        let engine = Engine::open(&scratch.path().join("remote.sqlite")).unwrap();
+        let session = login(&engine, "personal");
+        let mutate = |request: &wechat_protocol::ContactRpc| {
+            engine
+                .request(Request::ContactMutation {
+                    session: session.clone(),
+                    request: request.clone(),
+                })
+                .map(|reply| serde_json::from_value::<Vec<u8>>(reply).unwrap())
+        };
+        let remark = |raw: &[u8]| {
+            let fields = p::decode(raw).unwrap();
+            let remark = p::decode(p::data(&fields, 10).unwrap()).unwrap();
+            String::from_utf8(p::data(&remark, 1).unwrap().to_vec()).unwrap()
+        };
+        let before = refreshed_contact(&engine, &session, "sim_mei");
+        assert_eq!(remark(&before.raw), "");
+        let rpc = wechat_protocol::contact_remark_request(&before, "Mei (book club)").unwrap();
+        let reply = mutate(&rpc).unwrap();
+        let decoded = wechat_protocol::decode_group_mutation(
+            &wechat_protocol::GroupRpc {
+                cgi: rpc.cgi,
+                path: rpc.path.clone(),
+                body: rpc.body.clone(),
+                opcode: Some(2),
+            },
+            &reply,
+            &[],
+        )
+        .unwrap();
+        assert!(decoded.accepted);
+        assert_eq!(
+            remark(&refreshed_contact(&engine, &session, "sim_mei").raw),
+            "Mei (book club)"
+        );
+
+        let state = authorization("personal", session.generation, device()).unwrap();
+        let head = engine.snapshot().unwrap()["accounts"][0]["head"]
+            .as_u64()
+            .unwrap();
+        let wanted = wechat_protocol::ContactPrivacySettings {
+            chats_only: false,
+            hide_my_posts: true,
+            hide_their_posts: true,
+        };
+        let rpc = wechat_protocol::contact_privacy_request(
+            &state,
+            "sim_mei",
+            &Default::default(),
+            &wanted,
+        )
+        .unwrap();
+        let reply =
+            wechat_protocol::decode_contact_privacy_reply(&rpc, &mutate(&rpc).unwrap()).unwrap();
+        assert!(reply.accepted && reply.item_codes == [0, 0]);
+        let after = refreshed_contact(&engine, &session, "sim_mei");
+        let fields = p::decode(&after.raw).unwrap();
+        assert_eq!(p::scalar(&fields, 8).unwrap(), 1 | 0x100 | 0x10000);
+        assert_eq!(remark(&after.raw), "Mei (book club)");
+        // The change arrives as one full contact update through sync.
+        let synced = engine
+            .request(Request::Sync {
+                session: session.clone(),
+                cursor: encode_cursor(head).unwrap(),
+            })
+            .unwrap();
+        assert_eq!(synced["commands"].as_array().unwrap().len(), 1);
+
+        // A remark write copied from a stale record no longer matches the flags.
+        let stale = wechat_protocol::contact_remark_request(&before, "Stale").unwrap();
+        assert!(mutate(&stale).is_err());
+        let cleared = wechat_protocol::contact_remark_request(&after, "").unwrap();
+        mutate(&cleared).unwrap();
+        assert_eq!(
+            remark(&refreshed_contact(&engine, &session, "sim_mei").raw),
+            ""
+        );
+        let group_like = wechat_protocol::contact_remark_request(
+            &refreshed_contact(&engine, &session, "filehelper"),
+            "No",
+        );
+        assert!(group_like.map_or(true, |rpc| mutate(&rpc).is_err()));
+    }
+
+    #[test]
+    fn group_roster_omits_display_name_when_empty_and_includes_it_when_set() {
+        let scratch = wechat_platform::private_tempdir("simulator-group-roster-").unwrap();
+        let engine = Engine::open(&scratch.path().join("remote.sqlite")).unwrap();
+        let session = login(&engine, "personal");
+        let state = authorization("personal", session.generation, device()).unwrap();
+        let run_group = |action: &wechat_protocol::GroupMutation| -> Vec<u8> {
+            let rpcs = wechat_protocol::group_mutation_requests(&state, action, false).unwrap();
+            let mut last = vec![];
+            for rpc in rpcs {
+                let raw = engine
+                    .request(Request::GroupMutation {
+                        session: session.clone(),
+                        request: rpc,
+                    })
+                    .unwrap();
+                last = serde_json::from_value(raw).unwrap();
+            }
+            last
+        };
+        let create_reply = run_group(&wechat_protocol::GroupMutation::Create {
+            members: vec!["sim_mei".into(), "sim_daniel".into()],
+            name: Some("Roster test".into()),
+        });
+        let room = wechat_protocol::observed_created_group(&create_reply).unwrap();
+        let fetch_roster = || {
+            let raw: Vec<u8> = serde_json::from_value(
+                engine
+                    .request(Request::Room {
+                        session: session.clone(),
+                        room: room.clone(),
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            wechat_protocol::wire::decode_room(&raw, &room).unwrap()
+        };
+
+        // Initially no member has a group display name, so wire field 3 is omitted for all.
+        let initial = fetch_roster();
+        assert!(initial
+            .members
+            .iter()
+            .all(|member| member.room_display_name.is_none()));
+
+        // Setting own display name includes wire field 3 for self only.
+        run_group(&wechat_protocol::GroupMutation::MyName {
+            group_id: room.clone(),
+            display_name: "Team lead".into(),
+        });
+        let named = fetch_roster();
+        let self_member = named
+            .members
+            .iter()
+            .find(|member| member.username == "sim_personal")
+            .unwrap();
+        assert_eq!(self_member.room_display_name.as_deref(), Some("Team lead"));
+        assert!(named
+            .members
+            .iter()
+            .filter(|member| member.username != "sim_personal")
+            .all(|member| member.room_display_name.is_none()));
+
+        // Clearing own display name omits wire field 3 again.
+        run_group(&wechat_protocol::GroupMutation::MyName {
+            group_id: room.clone(),
+            display_name: String::new(),
+        });
+        let cleared = fetch_roster();
+        assert!(cleared
+            .members
+            .iter()
+            .all(|member| member.room_display_name.is_none()));
+    }
+
+    #[test]
+    fn seed_groups_appends_versioned_contacts_and_serves_rosters_and_details() {
+        let scratch = wechat_platform::private_tempdir("simulator-seed-groups-").unwrap();
+        let engine = Engine::open(&scratch.path().join("remote.sqlite")).unwrap();
+        assert!(engine
+            .control(Control::SeedGroups {
+                account: "personal".into(),
+                count: 0,
+            })
+            .is_err());
+        assert!(engine
+            .control(Control::SeedGroups {
+                account: "personal".into(),
+                count: 201,
+            })
+            .is_err());
+        let seeded = engine
+            .control(Control::SeedGroups {
+                account: "personal".into(),
+                count: 5,
+            })
+            .unwrap();
+        let rooms: Vec<String> = seeded["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(rooms.len(), 5);
+        let session = login(&engine, "personal");
+        let batch: SyncBatch = serde_json::from_value(
+            engine
+                .request(Request::Sync {
+                    session: session.clone(),
+                    cursor: vec![],
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        // 4 base contacts + 1 initial message + 5 seeded group ModContact records.
+        assert_eq!(batch.commands.len(), 10);
+        for room in &rooms {
+            let contact = refreshed_contact(&engine, &session, room);
+            let fields = p::decode(&contact.raw).unwrap();
+            assert_eq!(p::scalar(&fields, 53).unwrap(), 2);
+            assert_eq!(p::scalar(&fields, 64).unwrap(), 2);
+            let roster_raw: Vec<u8> = serde_json::from_value(
+                engine
+                    .request(Request::Room {
+                        session: session.clone(),
+                        room: room.clone(),
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            let roster = wechat_protocol::wire::decode_room(&roster_raw, room).unwrap();
+            assert_eq!(roster.version, 2);
+            assert_eq!(roster.members.len(), 3);
+            let detail_raw: Vec<u8> = serde_json::from_value(
+                engine
+                    .request(Request::GroupDetail {
+                        session: session.clone(),
+                        room: room.clone(),
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            let detail = wechat_protocol::decode_group_detail(&detail_raw, room).unwrap();
+            assert_eq!(detail.version, 2);
+        }
     }
 }

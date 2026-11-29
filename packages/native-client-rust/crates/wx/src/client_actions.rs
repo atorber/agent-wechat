@@ -2,6 +2,24 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
+pub async fn catalog_list(
+    r: &Remote,
+    kind: &str,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    relation: Option<&str>,
+) -> Result<Value> {
+    r.get(&query(
+        r.path(kind)?,
+        &[
+            ("limit", limit.map(|v| v.to_string())),
+            ("cursor", cursor),
+            ("relation", relation.map(str::to_owned)),
+        ],
+    ))
+    .await
+}
+
 pub async fn catalog(
     r: &Remote,
     config: &settings::File,
@@ -42,13 +60,6 @@ pub async fn catalog(
             Ok(
                 json!({"state":"available","output":path,"byteLength":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}),
             )
-        }
-        CatalogCommand::List { limit, cursor } => {
-            r.get(&query(
-                r.path(kind)?,
-                &[("limit", limit.map(|v| v.to_string())), ("cursor", cursor)],
-            ))
-            .await
         }
         CatalogCommand::Get { id } => r.get(&r.path(&format!("{kind}/{}", encode(&id)))?).await,
         CatalogCommand::Find { query: search } => {
@@ -151,6 +162,9 @@ pub async fn catalog(
 }
 pub async fn group(r: &Remote, config: &settings::File, command: GroupCommand) -> Result<Value> {
     match command {
+        GroupCommand::List { limit, cursor } => {
+            catalog_list(r, "groups", limit, cursor, None).await
+        }
         GroupCommand::Catalog(command) => catalog(r, config, "groups", command).await,
         GroupCommand::Lookup { room, version } => {
             r.get(&query(
@@ -252,6 +266,19 @@ pub async fn mutation(
     if options.wait > 900 {
         bail!("wait must be at most 900 seconds");
     }
+    let kind = if path == "contact-requests"
+        || path.starts_with("contact-requests/")
+        || path.starts_with("contacts/")
+    {
+        "contact_mutation"
+    } else {
+        "group_mutation"
+    };
+    let collection = if kind == "contact_mutation" {
+        "contact-mutations"
+    } else {
+        "group-mutations"
+    };
     let hash = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(method.as_str(), path, &body))?)
@@ -259,7 +286,7 @@ pub async fn mutation(
     let key = options
         .idempotency_key
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (receipt_path, mut saved) = receipt(config, r, path, "group_mutation", &hash, &key, None)?;
+    let (receipt_path, mut saved) = receipt(config, r, path, kind, &hash, &key, None)?;
     eprintln!("Change receipt: {}", receipt_path.display());
     let op = if let Some(id) = saved["operationId"].as_str() {
         r.get(&r.path(&format!("operations/{}", encode(id)))?)
@@ -268,12 +295,12 @@ pub async fn mutation(
         saved["state"] = json!("submitting");
         write_replace(&receipt_path, &saved)?;
         let op=r.request(method,&r.path(path)?,Some(body),Some(&key)).await
-            .with_context(||format!("group result unavailable; retain the same idempotency key from {} and inspect group-mutations/by-idempotency-key before a new action",receipt_path.display()))?;
+            .with_context(||format!("contact/group result unavailable; retain the same idempotency key from {} and inspect {collection}/by-idempotency-key before a new action",receipt_path.display()))?;
         if op["accountId"].as_str() != Some(r.account()?)
-            || op["kind"] != "group_mutation"
+            || op["kind"] != kind
             || op["id"].as_str().is_none_or(str::is_empty)
         {
-            bail!("group operation identity unverified; inspect the saved receipt");
+            bail!("contact/group operation identity unverified; inspect the saved receipt");
         }
         saved["operationId"] = op["id"].clone();
         saved["state"] = json!("accepted_by_daemon");
@@ -282,14 +309,14 @@ pub async fn mutation(
     };
     let id = saved["operationId"]
         .as_str()
-        .context("group operation receipt missing")?;
+        .context("contact/group operation receipt missing")?;
     let mut out =
         wait_operation_checked(r, op, if options.detach { 0 } else { options.wait }, |op| {
             if op["accountId"].as_str() != Some(r.account()?)
-                || op["kind"] != "group_mutation"
+                || op["kind"] != kind
                 || op["id"] != id
             {
-                bail!("group operation identity unverified");
+                bail!("contact/group operation identity unverified");
             }
             Ok(())
         })
@@ -561,6 +588,7 @@ fn validate_recall_operation(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // Mirrors one command's mutually exclusive payload flags.
 pub async fn send(
     r: &Remote,
@@ -585,6 +613,57 @@ pub async fn send(
     detach: bool,
     wait: u64,
 ) -> Result<Value> {
+    send_with_replay_status(
+        r,
+        config,
+        thread,
+        share,
+        title,
+        description,
+        thumbnail_url,
+        text,
+        quote_message_id,
+        quote_server_id,
+        mention,
+        mention_all,
+        image,
+        file,
+        video,
+        video_quality,
+        image_quality,
+        voice,
+        key,
+        detach,
+        wait,
+    )
+    .await
+    .map(|(value, _)| value)
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors one command's mutually exclusive payload flags.
+pub async fn send_with_replay_status(
+    r: &Remote,
+    config: &settings::File,
+    thread: String,
+    share: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    thumbnail_url: Option<String>,
+    text: Option<String>,
+    quote_message_id: Option<String>,
+    quote_server_id: Option<String>,
+    mention: Vec<String>,
+    mention_all: bool,
+    image: Option<PathBuf>,
+    file: Option<PathBuf>,
+    video: Option<PathBuf>,
+    video_quality: Option<String>,
+    image_quality: Option<String>,
+    voice: Option<PathBuf>,
+    key: Option<String>,
+    detach: bool,
+    wait: u64,
+) -> Result<(Value, bool)> {
     let mentions = if mention_all || !mention.is_empty() {
         if text.is_none() || !thread.ends_with("@chatroom") {
             bail!("mentions require group --text");
@@ -716,7 +795,7 @@ pub async fn send(
             .await?;
         let mut value = value;
         value["receiptPath"] = json!(path);
-        return Ok(value);
+        return Ok((value, true));
     }
     let (mut result, resource) = if kind == "text" || kind == "share" {
         (
@@ -787,7 +866,7 @@ pub async fn send(
     write_replace(&path, &receipt)?;
     result = wait_resource(r, result, resource, if detach { 0 } else { wait }).await?;
     result["receiptPath"] = json!(path);
-    Ok(result)
+    Ok((result, false))
 }
 fn send_kind_source_limit(kind: &str) -> Result<usize> {
     use wechat_core::MediaKind;
@@ -989,12 +1068,12 @@ mod tests {
             .await
             .unwrap();
         });
-        let remote = Remote {
-            http: reqwest::Client::new(),
-            base: reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
-            token: "synthetic-token".into(),
-            account: Some("synthetic".into()),
-        };
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+            "synthetic-token",
+            Some("synthetic".into()),
+        );
         let config = settings::File {
             path: directory.path().join("client.toml"),
             settings: Default::default(),
@@ -1154,12 +1233,12 @@ mod tests {
                 }
             })).route("/v1/accounts/synthetic/sends/by-idempotency-key", axum::routing::get(|| async { Json(json!({"id":"quoted-fixture","state":"accepted"})) }))).await.unwrap();
         });
-        let remote = Remote {
-            http: reqwest::Client::new(),
-            base: reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
-            token: "synthetic-token".into(),
-            account: Some("synthetic".into()),
-        };
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+            "synthetic-token",
+            Some("synthetic".into()),
+        );
         let config = settings::File {
             path: directory.path().join("client.toml"),
             settings: Default::default(),
@@ -1293,12 +1372,12 @@ mod tests {
     #[test]
     fn video_receipt_binds_quality_before_any_network_request() {
         let temp = tempfile::tempdir().unwrap();
-        let remote = Remote {
-            http: reqwest::Client::new(),
-            base: reqwest::Url::parse("http://127.0.0.1:1/").unwrap(),
-            token: "synthetic-token".into(),
-            account: Some("synthetic".into()),
-        };
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            reqwest::Url::parse("http://127.0.0.1:1/").unwrap(),
+            "synthetic-token",
+            Some("synthetic".into()),
+        );
         let config = settings::File {
             path: temp.path().join("client.toml"),
             settings: Default::default(),
@@ -1369,12 +1448,12 @@ mod tests {
             .unwrap()
             .set_len(wechat_core::MAX_ORDINARY_SOURCE_BYTES as u64 + 1)
             .unwrap();
-        let remote = Remote {
-            http: reqwest::Client::new(),
-            base: reqwest::Url::parse("http://127.0.0.1:1/").unwrap(),
-            token: "synthetic-test-token".into(),
-            account: Some("synthetic".into()),
-        };
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            reqwest::Url::parse("http://127.0.0.1:1/").unwrap(),
+            "synthetic-test-token",
+            Some("synthetic".into()),
+        );
         let config = settings::File {
             path: temp.path().join("client.toml"),
             settings: Default::default(),

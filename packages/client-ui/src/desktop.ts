@@ -2,11 +2,26 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { connect, type Connection } from "./connection.ts";
 import type { NativeStatus } from "@agent-wechat/shared";
+import { DesktopCallTransport } from "./calls/desktop-transport.ts";
 import { desktopMultipart } from "./desktop-multipart.ts";
 import type { Route } from "./routes.ts";
 import { t } from "./i18n.ts";
 export const desktop = isTauri();
 export type DesktopSession = { id: string; endpoint: string; local: boolean; status?: NativeStatus };
+export type LocalHubState =
+  | "idle"
+  | "starting"
+  | "running"
+  | "stopped"
+  | "crashed"
+  | "failed"
+  | "official_conflict";
+export type LocalHubStatus = {
+  state: LocalHubState;
+  reason: string | null;
+  leftover: boolean;
+  portInUseByOther: boolean;
+};
 export type DesktopSettings = {
   connections: { id: string; name: string; endpoint: string; local: boolean }[];
   active: string | null;
@@ -25,7 +40,45 @@ export type DesktopSettings = {
   localHubError: string | null;
   /** A hub from an earlier run of the app holds the local port and can be stopped. */
   leftoverHub: boolean;
+  /** Live lifecycle state of this device's bundled hub. */
+  localHubStatus?: LocalHubStatus;
 };
+/** Derives a structured local hub status from `DesktopSettings`, including older stubs. */
+export function resolveLocalHubStatus(settings: DesktopSettings | null): LocalHubStatus {
+  if (settings?.localHubStatus) return settings.localHubStatus;
+  if (settings?.localHubError) {
+    return {
+      state: "failed",
+      reason: settings.localHubError,
+      leftover: !!settings.leftoverHub,
+      portInUseByOther: false,
+    };
+  }
+  return { state: "idle", reason: null, leftover: false, portInUseByOther: false };
+}
+/** Subscribes to live `desktop-hub-status` updates from the native desktop host. */
+export function desktopHubStatus(onChange: (status: LocalHubStatus) => void): () => void {
+  let stopped = false;
+  let eventReceived = false;
+  const listening = listen<LocalHubStatus>("desktop-hub-status", (event) => {
+    if (!stopped && event.payload) {
+      eventReceived = true;
+      onChange(event.payload);
+    }
+  });
+  void listening
+    .then(() => invoke<DesktopSettings>("desktop_settings"))
+    .then((settings) => {
+      if (!stopped && !eventReceived && settings) {
+        onChange(resolveLocalHubStatus(settings));
+      }
+    })
+    .catch(() => {});
+  return () => {
+    stopped = true;
+    void listening.then((unlisten) => unlisten());
+  };
+}
 export async function desktopConnect(
   session: DesktopSession,
 ): Promise<Connection> {
@@ -35,9 +88,51 @@ export async function desktopConnect(
     false,
     desktopFetch(session),
     session.status,
+    {
+      callTransportFactory: (account, client) =>
+        new DesktopCallTransport(session.id, account, client),
+    },
   );
   connection.desktopId = session.id;
   return connection;
+}
+export type DesktopCallAction = {
+  connectionId: string;
+  serverId: string;
+  accountId: string;
+  peerId: string;
+  callId: string;
+  revision: number;
+  callType: "voice" | "video";
+  action: "open" | "answer";
+};
+/** Calls `onAction` for each incoming-call OS notification click or Answer action on this hub. */
+export function desktopCallActions(
+  connection: Connection,
+  onAction: (action: DesktopCallAction) => void,
+): () => void {
+  let stopped = false;
+  const take = async () => {
+    if (!connection.desktopId) return;
+    const action = await invoke<DesktopCallAction | null>("notifications_take_call_action", {
+      connectionId: connection.desktopId,
+    });
+    if (!action || stopped || action.connectionId !== connection.desktopId) return;
+    onAction(action);
+  };
+  const listening = listen("desktop-call-action", () => {
+    void take().catch(() => {});
+  });
+  const focus = () => {
+    void take().catch(() => {});
+  };
+  window.addEventListener("focus", focus);
+  focus();
+  return () => {
+    stopped = true;
+    window.removeEventListener("focus", focus);
+    void listening.then((unlisten) => unlisten());
+  };
 }
 export type NotificationTarget = {
   connectionId: string;
@@ -71,6 +166,22 @@ export function desktopNotifications(connection: Connection, open: (route: Route
   return () => { stopped = true; window.removeEventListener("focus", focus); void listening.then((unlisten) => unlisten()); };
 }
 export const desktopInvoke = invoke;
+
+const UPLOAD_CHUNK_BYTES = 256 * 1024;
+const FRAME_DATA = 0;
+const FRAME_END = 1;
+const FRAME_ERROR = 2;
+
+async function sendUploadChunk(id: string, chunk: Uint8Array): Promise<void> {
+  const payload =
+    chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
+      ? chunk
+      : chunk.slice();
+  await invoke("http_body_chunk", payload, {
+    headers: { "x-upload-id": id },
+  });
+}
+
 export function desktopFetch(session: DesktopSession): typeof fetch {
   return async (input, init) => {
     const multipart = init?.body instanceof FormData ? desktopMultipart(init.body) : undefined;
@@ -130,12 +241,16 @@ export function desktopFetch(session: DesktopSession): typeof fetch {
             request.signal.throwIfAborted();
             const next = await reader.read();
             if (next.done) break;
-            for (let offset = 0; offset < next.value.length; offset += 65536) {
+            for (
+              let offset = 0;
+              offset < next.value.length;
+              offset += UPLOAD_CHUNK_BYTES
+            ) {
               request.signal.throwIfAborted();
-              await invoke("http_body_chunk", {
+              await sendUploadChunk(
                 id,
-                bytes: Array.from(next.value.subarray(offset, offset + 65536)),
-              });
+                next.value.subarray(offset, offset + UPLOAD_CHUNK_BYTES),
+              );
             }
           }
         } finally {
@@ -155,22 +270,48 @@ export function desktopFetch(session: DesktopSession): typeof fetch {
         },
         { highWaterMark: 0 },
       );
-      type Packet = { type: "data"; bytes: string } | { type: "end" | "error" };
-      const channel = new Channel<Packet>();
+      const channel = new Channel<ArrayBuffer | number[]>();
+      const interrupt = () => {
+        cancel();
+        controller!.error(new Error("The hub connection was interrupted"));
+      };
       channel.onmessage = (packet) => {
         if (finished) return;
-        if (packet.type === "data") {
-          const raw = atob(packet.bytes);
-          queued.push(
-            Uint8Array.from(raw, (character) => character.charCodeAt(0)),
-          );
-          pump();
-        } else if (packet.type === "end") {
-          ended = true;
-          pump();
+        let view: Uint8Array;
+        if (packet instanceof ArrayBuffer) {
+          view = new Uint8Array(packet);
+        } else if (
+          Array.isArray(packet) &&
+          packet.every(
+            (byte) =>
+              typeof byte === "number" &&
+              Number.isInteger(byte) &&
+              byte >= 0 &&
+              byte <= 255,
+          )
+        ) {
+          // Tauri's postMessage fallback delivers raw channel frames as byte arrays.
+          view = Uint8Array.from(packet);
         } else {
-          cancel();
-          controller!.error(new Error("The hub connection was interrupted"));
+          interrupt();
+          return;
+        }
+        if (view.byteLength === 0) {
+          interrupt();
+          return;
+        }
+        switch (view[0]) {
+          case FRAME_DATA:
+            queued.push(view.subarray(1));
+            pump();
+            break;
+          case FRAME_END:
+            ended = true;
+            pump();
+            break;
+          case FRAME_ERROR:
+          default:
+            interrupt();
         }
       };
       const headers = Object.fromEntries(
@@ -242,11 +383,16 @@ export async function saveDesktopFile(blob: Blob, name: string): Promise<void> {
       for (;;) {
         const next = await reader.read();
         if (next.done) break;
-        for (let offset = 0; offset < next.value.length; offset += 65536)
-          await invoke("http_body_chunk", {
+        for (
+          let offset = 0;
+          offset < next.value.length;
+          offset += UPLOAD_CHUNK_BYTES
+        ) {
+          await sendUploadChunk(
             id,
-            bytes: Array.from(next.value.subarray(offset, offset + 65536)),
-          });
+            next.value.subarray(offset, offset + UPLOAD_CHUNK_BYTES),
+          );
+        }
       }
     } finally {
       reader.releaseLock();

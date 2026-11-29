@@ -10,8 +10,13 @@ request AddCustomStickerRequest.source.assetId | string, required, when kind mes
 request AddCustomStickerRequest.source.kind | string, required, values prepared|message | prepared: Validated temporary output created by sticker preparation; message: A verified original attachment belonging to a received sticker message
 request AddCustomStickerRequest.source.messageId | string, required, when kind message | Existing message identity in this account.
 request AddCustomStickerRequest.source.preparationId | string, required, when kind prepared | ID of a completed, unexpired preparation.
+request CallTicketRequest | object, rejects unknown fields | Request body for issuing a short-lived single-use browser WebSocket ticket.
+request CallTicketRequest.callId | string, nullable | Required when `socket` is `media`; omitted when `socket` is `control`.
+request CallTicketRequest.socket | string, required, values control|media | Which calls WebSocket this ticket authorizes.
 request ContactLookupRequest | object, rejects unknown fields | Request to look up one or two contacts live on WeChat.
 request ContactLookupRequest.ids | array of string, required | One or two distinct contact IDs to look up.
+request ContactMutationKeyQuery | object, rejects unknown fields | Original key for inspecting a contact mutation.
+request ContactMutationKeyQuery.key | string, required | Original submitted idempotency key.
 request ContentQuery | object, rejects unknown fields | Options for fetching media bytes.
 request ContentQuery.representation | string, values original|preview | The file itself or its preview. Defaults to the original.
 request CreateAccountRequest | object, rejects unknown fields | Request to register a new account.
@@ -20,8 +25,9 @@ request CreateAccountRequest.id | string, nullable | Account ID. Omit it and the
 request EventAckRequest | object, rejects unknown fields | Request to record how far a consumer has read the events.
 request EventAckRequest.cursor | string, required | The cursor of the last event the consumer has handled, a decimal string.
 request EventQuery | object, rejects unknown fields | Options for reading the event log or stream.
-request EventQuery.after | string, nullable, default null | Return events after this cursor, a decimal string. Defaults to 0, the start.
+request EventQuery.after | string, nullable, default null | Return events after this cursor, a decimal string. Defaults to 0, which returns `event_cursor_expired` once older events have been dropped; use `newest` to start at the end.
 request EventQuery.limit | integer, nullable, min 0, format uint | Events per JSON page. Defaults to 100. The stream ignores it.
+request EventQuery.newest | boolean, default false | True to start at the end of the log instead of a cursor: a JSON page holds the most recent events, oldest first, and its `nextCursor` is the newest event's cursor; the stream sends only events added after it connects, unless a `Last-Event-ID` header resumes it. Cannot be combined with `after`.
 request GroupMutationKeyQuery | object, rejects unknown fields | Options for finding a group change by its idempotency key.
 request GroupMutationKeyQuery.key | string, required | The `Idempotency-Key` the group change was submitted with.
 request LoginRequest | object, rejects unknown fields | Options for signing an account in. Every field is optional.
@@ -54,6 +60,36 @@ request MoveCustomStickerRequest.position | object, required, rejects unknown fi
 request MoveCustomStickerRequest.position.afterId | string, nullable | Place immediately after this identity; null places the item first.
 request NativeAccountRemovalRequest | object, rejects unknown fields | Request to remove a signed-out account.
 request NativeAccountRemovalRequest.confirmAccountId | string, required | Must repeat the account ID from the URL, to confirm the removal.
+request NativeContactRequestAccept | object, rejects unknown fields | Accept the inspected request with optional initial relationship privacy.
+request NativeContactRequestAccept.expectedVersion | string, required | Current request version returned by get/list.
+request NativeContactRequestAccept.privacy | object, nullable, rejects unknown fields | Initial relationship privacy; omission keeps the supported default.
+request NativeContactRequestAccept.privacy.chatsOnly | boolean, required | Restrict this relationship to chats.
+request NativeContactRequestAccept.privacy.hideMyPosts | boolean, required | Hide this account's Moments posts from this person.
+request NativeContactRequestAccept.privacy.hideTheirPosts | boolean, required | Hide this person's Moments posts from this account.
+request NativeContactRequestQuery | object, rejects unknown fields | Request-list filters. Both directions are included when omitted.
+request NativeContactRequestQuery.actionable | boolean, nullable | Include only current acceptance candidates when true.
+request NativeContactRequestQuery.cursor | string, nullable | Exact continuation from the same query.
+request NativeContactRequestQuery.direction | string, nullable | Incoming or outgoing direction.
+request NativeContactRequestQuery.limit | integer, nullable, min 0, format uint | Page size, from 1 to 200; default 50.
+request NativeContactRequestQuery.search | string, nullable | Match saved labels, peer identities or verification text.
+request NativeContactRequestSend | object, rejects unknown fields | Send one greeting to a resolved person.
+request NativeContactRequestSend.message | string, required | Greeting supplied by the owner; no automatic default is inserted.
+request NativeContactRequestSend.privacy | object, nullable, rejects unknown fields | Initial relationship privacy; omission keeps the supported default.
+request NativeContactRequestSend.privacy.chatsOnly | boolean, required | Restrict this relationship to chats.
+request NativeContactRequestSend.privacy.hideMyPosts | boolean, required | Hide this account's Moments posts from this person.
+request NativeContactRequestSend.privacy.hideTheirPosts | boolean, required | Hide this person's Moments posts from this account.
+request NativeContactRequestSend.recipientRef | string, required | Exact reference returned by discovery on this account.
+request NativeContactRequestVersion | object, rejects unknown fields | Precondition for accepting or locally deleting the inspected request.
+request NativeContactRequestVersion.expectedVersion | string, required | Current request version returned by get/list.
+request NativeContactSearchRequest | object, rejects unknown fields | Live WeChat contact discovery input. Email and broad nickname search are not supported.
+request NativeContactSearchRequest.query | string, required | Exact WeChat ID query. Phone lookup has not been verified.
+request NativeContactUpdate | object, rejects unknown fields | Update supported contact settings after inspecting their current version.
+request NativeContactUpdate.expectedVersion | string, required | Version from the contact's `privacyVersion` on this account.
+request NativeContactUpdate.privacy | object, nullable, rejects unknown fields | Desired relationship settings; unrelated contact flags are preserved. Send either `privacy` or `remark` in one request.
+request NativeContactUpdate.privacy.chatsOnly | boolean, required | Restrict this relationship to chats.
+request NativeContactUpdate.privacy.hideMyPosts | boolean, required | Hide this account's Moments posts from this person.
+request NativeContactUpdate.privacy.hideTheirPosts | boolean, required | Hide this person's Moments posts from this account.
+request NativeContactUpdate.remark | string, nullable | New personal remark: a string sets it, `null` clears it, and omitting it keeps the current remark. Outer whitespace is removed.
 request NativeForgetRequest | object, rejects unknown fields | Request to delete the account's saved login credentials.
 request NativeForgetRequest.confirm | boolean, required | Must be true. It confirms that the credentials should be deleted.
 request NativeGroupCreateRequest | object, rejects unknown fields | Request to create a group chat.
@@ -100,6 +136,7 @@ request PageQuery | object, rejects unknown fields | Paging and filter options f
 request PageQuery.cursor | string, nullable | The `nextCursor` of the previous page, up to 8192 characters. Send it with the same query.
 request PageQuery.kind | string, nullable | Only list chats of this kind: `direct`, `group` or `system`.
 request PageQuery.limit | integer, nullable, min 0, format uint | Items per page, from 1 to 200.
+request PageQuery.relation | string, nullable | Contact lists only: friend (default), non_contact, unknown, or all cached people.
 request PageQuery.search | string, nullable | Text to search for, up to 256 characters. The name `query` is accepted too.
 request QrQuery | object, rejects unknown fields | Options for fetching a login QR code.
 request QrQuery.generation | integer, nullable, min 0, format uint64 | Only return the QR code if it is still this generation. A newer code fails with `login_challenge_superseded`.
@@ -167,9 +204,9 @@ response CallSnapshot.capabilities.conferenceAudio | boolean | Audio in conferen
 response CallSnapshot.capabilities.conferenceCreate | boolean | Starting a conference call in a group is available.
 response CallSnapshot.capabilities.conferenceInvite | boolean | Inviting more contacts into a connected conference call is available.
 response CallSnapshot.capabilities.conferenceJoin | boolean | Joining a conference call from an invitation is available.
-response CallSnapshot.capabilities.conferenceVideo | boolean | Video in conference calls is available. This version never sets it.
+response CallSnapshot.capabilities.conferenceVideo | boolean | Video in conference calls is available.
 response CallSnapshot.capabilities.directAudio | boolean | Direct voice calls with one contact are available.
-response CallSnapshot.capabilities.directVideo | boolean | Direct video calls are available. This version never sets it.
+response CallSnapshot.capabilities.directVideo | boolean | Direct video calls are available.
 response CallSnapshot.conferenceInvitations | array of object, required | Conference calls this account can join.
 response CallSnapshot.conferenceInvitations[] | object | A conference call this account can join. It carries no room credentials.
 response CallSnapshot.conferenceInvitations[].callerId | string, required | Contact ID of the caller.
@@ -182,8 +219,9 @@ response CallSnapshot.currentCall.callType | string, required, values voice|vide
 response CallSnapshot.currentCall.controls | array of object | The latest controls reported by the other party of a direct call, also given to a newly connected observer. Omitted until one is reported.
 response CallSnapshot.currentCall.controls[] | object | A control reported by one participant.
 response CallSnapshot.currentCall.controls[].control | object, required | The control and its value.
-response CallSnapshot.currentCall.controls[].control.kind | string, required, values microphone | microphone: The participant's microphone
-response CallSnapshot.currentCall.controls[].control.muted | boolean, required | True when the microphone is muted.
+response CallSnapshot.currentCall.controls[].control.enabled | boolean, required, when kind camera | True when the camera is sending video.
+response CallSnapshot.currentCall.controls[].control.kind | string, required, values microphone|camera | microphone: The participant's microphone; camera: The participant's camera
+response CallSnapshot.currentCall.controls[].control.muted | boolean, required, when kind microphone | True when the microphone is muted.
 response CallSnapshot.currentCall.controls[].participantId | string, required | The participant the control belongs to. In a direct call this is the contact ID.
 response CallSnapshot.currentCall.direction | string, required, values incoming|outgoing | Whether this account placed the call or received it.
 response CallSnapshot.currentCall.groupId | string, nullable | The group of a conference call. Omitted for a direct call.
@@ -191,6 +229,7 @@ response CallSnapshot.currentCall.kind | string, required, values direct|confere
 response CallSnapshot.currentCall.ownedByThisClient | boolean, required | True when this connection owns the call. Always false in HTTP snapshots.
 response CallSnapshot.currentCall.participants | array of object | The latest conference roster. Omitted for a direct call.
 response CallSnapshot.currentCall.participants[] | object | One participant in a conference call.
+response CallSnapshot.currentCall.participants[].cameraEnabled | boolean, nullable | Whether the participant's camera is on. Omitted until the server reports it; an omitted value is unknown, not false.
 response CallSnapshot.currentCall.participants[].contactId | string, required | Contact ID of the participant.
 response CallSnapshot.currentCall.participants[].membership | string, required, values joined|invited|left|unknown | Whether the participant is in the room.
 response CallSnapshot.currentCall.participants[].microphoneEnabled | boolean, nullable | Whether the participant's microphone is on. Omitted until the server reports it; an omitted value is unknown, not false.
@@ -213,6 +252,20 @@ response CallSnapshot.currentPendingOffer.callerId | string, required | Contact 
 response CallSnapshot.currentPendingOffer.kind | string, required, values direct|conference | Whether the call is direct or a conference.
 response CallSnapshot.currentPendingOffer.phase | string, required, values waiting_for_ready|preparing | What the call is waiting for.
 response CallSnapshot.currentPendingOffer.revision | integer, required, min 0, format uint32 | Increases when the offer changes.
+response CallSnapshot.videoCapabilities | object, nullable | Video codecs and bounds this daemon can exchange. Omitted when video is unavailable.
+response CallSnapshot.videoCapabilities.maxFps | integer, nullable, min 0, max 255, format uint8 | Maximum frame rate in frames per second. Omitted when no cap is specified.
+response CallSnapshot.videoCapabilities.maxHeight | integer, nullable, min 0, max 65535, format uint16 | Maximum frame height in pixels. Omitted when no cap is specified.
+response CallSnapshot.videoCapabilities.maxWidth | integer, nullable, min 0, max 65535, format uint16 | Maximum frame width in pixels. Omitted when no cap is specified.
+response CallSnapshot.videoCapabilities.receiveCodecs | array of string, required | Video codecs deliverable to a receiving client, in preference order.
+response CallSnapshot.videoCapabilities.receiveCodecs[] | string, values h265|h264|jpeg | Video codec exchanged on a call media track.
+response CallSnapshot.videoCapabilities.sendCodecs | array of string, required | Video codecs accepted from a sending client, in preference order.
+response CallSnapshot.videoCapabilities.sendCodecs[] | string, values h265|h264|jpeg | Video codec exchanged on a call media track.
+response CallTicketResponse | object | Response returned when issuing a single-use browser WebSocket ticket.
+response CallTicketResponse.callId | string, nullable | Bound call ID when `socket` is `media`. Omitted for `control`.
+response CallTicketResponse.expiresAt | integer, required, format int64 | Unix timestamp in seconds when the ticket expires.
+response CallTicketResponse.expiresInSeconds | integer, required, min 0, format uint32 | Ticket lifetime in seconds from issuance.
+response CallTicketResponse.socket | string, required, values control|media | Which calls WebSocket this ticket authorizes.
+response CallTicketResponse.ticket | string, required | Opaque single-use ticket to pass as `?ticket=` on the matching WebSocket URL. Do not log it.
 response CustomSticker | object | One saved custom sticker read from the official profile.
 response CustomSticker.caption | string, required, nullable | Optional official caption, not an editable local label.
 response CustomSticker.id | string, required | Official content identity.
@@ -352,8 +405,16 @@ response NativeContact.classification.openIm.wordings[].text | string, required 
 response NativeContact.displayName | string, required, nullable | Name to show: the remark if set, else the nickname, else the username.
 response NativeContact.id | string, required | Contact ID. It is the same as `username`.
 response NativeContact.nickname | string, required, nullable | The name the contact chose for themselves. Null when none is saved.
-response NativeContact.relation | string, required | Relationship to this account. It currently always reports `unknown`, including for saved friends.
+response NativeContact.privacy | object, nullable | Current relationship settings, when available for this friend.
+response NativeContact.privacy.chatsOnly | boolean, required | Restrict this relationship to chats.
+response NativeContact.privacy.hideMyPosts | boolean, required | Hide this account's Moments posts from this person.
+response NativeContact.privacy.hideTheirPosts | boolean, required | Hide this person's Moments posts from this account.
+response NativeContact.privacyPending | boolean, nullable | True while an accepted relationship edit is awaiting contact sync.
+response NativeContact.privacyUnavailable | string, nullable | Why a friend has no `privacy` or `privacyVersion`, so it can't be edited yet: `contact_privacy_unresolved` (refresh the contact), `ordinary_contact_required` (not supported for this contact), `profile_identity_unavailable` or `contact_flags_unresolved`.
+response NativeContact.privacyVersion | string, nullable | Version to send as `expectedVersion` when changing this contact's privacy or remark. It changes when the privacy or the relationship changes.
+response NativeContact.relation | string, required | Relationship evidence: `friend` when membership is established, `non_contact` when known flags do not establish membership, or `unknown` when flags are unavailable.
 response NativeContact.remark | string, required, nullable | Your private name for the contact. Null when none is saved.
+response NativeContact.remarkPending | boolean, nullable | True while the remark is being fetched from WeChat after it changed, from this account or another device. Edits are still accepted meanwhile.
 response NativeContact.username | string, required | The contact's WeChat username.
 response NativeContactPage | object | One page of a list. `items` holds the resources, `nextCursor` continues the list, and the other fields describe the saved data the list was read from.
 response NativeContactPage.asOfEventCursor | string, required, nullable | Event cursor that was current when the list was first read. Resume the event stream from it to catch changes made after the read.
@@ -382,8 +443,16 @@ response NativeContactPage.items[]<NativeContact>.classification.openIm.wordings
 response NativeContactPage.items[]<NativeContact>.displayName | string, required, nullable | Name to show: the remark if set, else the nickname, else the username.
 response NativeContactPage.items[]<NativeContact>.id | string, required | Contact ID. It is the same as `username`.
 response NativeContactPage.items[]<NativeContact>.nickname | string, required, nullable | The name the contact chose for themselves. Null when none is saved.
-response NativeContactPage.items[]<NativeContact>.relation | string, required | Relationship to this account. It currently always reports `unknown`, including for saved friends.
+response NativeContactPage.items[]<NativeContact>.privacy | object, nullable | Current relationship settings, when available for this friend.
+response NativeContactPage.items[]<NativeContact>.privacy.chatsOnly | boolean, required | Restrict this relationship to chats.
+response NativeContactPage.items[]<NativeContact>.privacy.hideMyPosts | boolean, required | Hide this account's Moments posts from this person.
+response NativeContactPage.items[]<NativeContact>.privacy.hideTheirPosts | boolean, required | Hide this person's Moments posts from this account.
+response NativeContactPage.items[]<NativeContact>.privacyPending | boolean, nullable | True while an accepted relationship edit is awaiting contact sync.
+response NativeContactPage.items[]<NativeContact>.privacyUnavailable | string, nullable | Why a friend has no `privacy` or `privacyVersion`, so it can't be edited yet: `contact_privacy_unresolved` (refresh the contact), `ordinary_contact_required` (not supported for this contact), `profile_identity_unavailable` or `contact_flags_unresolved`.
+response NativeContactPage.items[]<NativeContact>.privacyVersion | string, nullable | Version to send as `expectedVersion` when changing this contact's privacy or remark. It changes when the privacy or the relationship changes.
+response NativeContactPage.items[]<NativeContact>.relation | string, required | Relationship evidence: `friend` when membership is established, `non_contact` when known flags do not establish membership, or `unknown` when flags are unavailable.
 response NativeContactPage.items[]<NativeContact>.remark | string, required, nullable | Your private name for the contact. Null when none is saved.
+response NativeContactPage.items[]<NativeContact>.remarkPending | boolean, nullable | True while the remark is being fetched from WeChat after it changed, from this account or another device. Edits are still accepted meanwhile.
 response NativeContactPage.items[]<NativeContact>.username | string, required | The contact's WeChat username.
 response NativeContactPage.items[]<NativeTombstone> | object | Stands in for a resource that was in the list when it was first read but is no longer in the saved profile. It keeps the resource's place in the list.
 response NativeContactPage.items[]<NativeTombstone>.deleted | boolean, required | Always true, marking the resource as removed.
@@ -391,11 +460,83 @@ response NativeContactPage.items[]<NativeTombstone>.id | string, required | ID o
 response NativeContactPage.items[]<NativeTombstone>.version | string, required | Fingerprint of the saved profile data in which the resource is missing, the same value as `sourceGeneration` on the page.
 response NativeContactPage.nextCursor | string, required, nullable | Pass it as `cursor` with the same query to get the next page. Null on the last page.
 response NativeContactPage.sourceGeneration | string, required | Fingerprint of the saved profile data the page was read from. It changes when the profile files change.
+response NativeContactRequest | object | One per-peer canonical request conversation with a current action/version.
+response NativeContactRequest.actionable | boolean, required | Whether the current incoming request can be accepted locally.
+response NativeContactRequest.attention | boolean, required | Incoming request needing attention in navigation badges.
+response NativeContactRequest.direction | string, required | Incoming or outgoing current row direction.
+response NativeContactRequest.displayName | string, required | Saved contact label or retained peer identity.
+response NativeContactRequest.history | array of object, required | Retained per-message verification history.
+response NativeContactRequest.history[] | object | One saved verification-history entry without protocol tickets or XML.
+response NativeContactRequest.history[].createdAt | integer, required, format int64 | Original event time in Unix seconds.
+response NativeContactRequest.history[].direction | string, required | Incoming or outgoing.
+response NativeContactRequest.history[].message | string, required | Verification text, treated as untrusted display data.
+response NativeContactRequest.history[].serverId | string, required | Original server ID as a decimal string; sent entries may use zero.
+response NativeContactRequest.id | string, required | Opaque request identity.
+response NativeContactRequest.isContact | boolean, required | Whether current canonical membership establishes a contact.
+response NativeContactRequest.message | string, required | Current verification text.
+response NativeContactRequest.peerId | string, required | Saved peer identity; does not itself establish friendship.
+response NativeContactRequest.state | string, required | `contact`, `request_received` or `request_sent`; history is not server pending proof.
+response NativeContactRequest.updatedAt | integer, required, format int64 | Current row time in Unix seconds.
+response NativeContactRequest.version | string, required | Exact version for accept/delete preconditions.
+response NativeContactRequestPage | object | One page of per-peer request conversations.
+response NativeContactRequestPage.asOfEventCursor | string, required | Event boundary of the retained list, for continuing the existing account event stream.
+response NativeContactRequestPage.coverage | any, required | Local profile coverage description.
+response NativeContactRequestPage.items | array of object, required | Canonical request rows in update-time order.
+response NativeContactRequestPage.items[] | object | One entry on a page: the resource itself, or a tombstone when the resource has been removed since the list was first read.
+response NativeContactRequestPage.items[]<NativeContactRequest> | object | One per-peer canonical request conversation with a current action/version.
+response NativeContactRequestPage.items[]<NativeContactRequest>.actionable | boolean, required | Whether the current incoming request can be accepted locally.
+response NativeContactRequestPage.items[]<NativeContactRequest>.attention | boolean, required | Incoming request needing attention in navigation badges.
+response NativeContactRequestPage.items[]<NativeContactRequest>.direction | string, required | Incoming or outgoing current row direction.
+response NativeContactRequestPage.items[]<NativeContactRequest>.displayName | string, required | Saved contact label or retained peer identity.
+response NativeContactRequestPage.items[]<NativeContactRequest>.history | array of object, required | Retained per-message verification history.
+response NativeContactRequestPage.items[]<NativeContactRequest>.history[] | object | One saved verification-history entry without protocol tickets or XML.
+response NativeContactRequestPage.items[]<NativeContactRequest>.history[].createdAt | integer, required, format int64 | Original event time in Unix seconds.
+response NativeContactRequestPage.items[]<NativeContactRequest>.history[].direction | string, required | Incoming or outgoing.
+response NativeContactRequestPage.items[]<NativeContactRequest>.history[].message | string, required | Verification text, treated as untrusted display data.
+response NativeContactRequestPage.items[]<NativeContactRequest>.history[].serverId | string, required | Original server ID as a decimal string; sent entries may use zero.
+response NativeContactRequestPage.items[]<NativeContactRequest>.id | string, required | Opaque request identity.
+response NativeContactRequestPage.items[]<NativeContactRequest>.isContact | boolean, required | Whether current canonical membership establishes a contact.
+response NativeContactRequestPage.items[]<NativeContactRequest>.message | string, required | Current verification text.
+response NativeContactRequestPage.items[]<NativeContactRequest>.peerId | string, required | Saved peer identity; does not itself establish friendship.
+response NativeContactRequestPage.items[]<NativeContactRequest>.state | string, required | `contact`, `request_received` or `request_sent`; history is not server pending proof.
+response NativeContactRequestPage.items[]<NativeContactRequest>.updatedAt | integer, required, format int64 | Current row time in Unix seconds.
+response NativeContactRequestPage.items[]<NativeContactRequest>.version | string, required | Exact version for accept/delete preconditions.
+response NativeContactRequestPage.items[]<NativeTombstone> | object | Stands in for a resource that was in the list when it was first read but is no longer in the saved profile. It keeps the resource's place in the list.
+response NativeContactRequestPage.items[]<NativeTombstone>.deleted | boolean, required | Always true, marking the resource as removed.
+response NativeContactRequestPage.items[]<NativeTombstone>.id | string, required | ID of the removed resource.
+response NativeContactRequestPage.items[]<NativeTombstone>.version | string, required | Fingerprint of the saved profile data in which the resource is missing, the same value as `sourceGeneration` on the page.
+response NativeContactRequestPage.nextCursor | string, required, nullable | Opaque continuation, or null after the final page.
+response NativeContactRequestPage.pendingIncomingCount | integer, required, min 0, format uint32 | Incoming actionable rows needing attention across all filters.
+response NativeContactRequestPage.sourceGeneration | string, required | Version of this filtered result collection.
+response NativeContactSearch | object | Sanitized discovery preview with a short-lived account/session-bound send reference.
+response NativeContactSearch.contactId | string, required, nullable | Canonical saved contact ID when membership is established for this identity.
+response NativeContactSearch.displayName | string, required | Display query for the discovered identity.
+response NativeContactSearch.expiresAt | integer, required, format int64 | Unix seconds after which a new discovery is required.
+response NativeContactSearch.recipientRef | string, required, nullable | Opaque send reference when verification material is available; null for matches without it.
+response NativeContactSearch.request | object, required, nullable | Existing request conversation for the resolved identity, when retained locally.
+response NativeContactSearch.request.actionable | boolean, required | Whether the current incoming request can be accepted locally.
+response NativeContactSearch.request.attention | boolean, required | Incoming request needing attention in navigation badges.
+response NativeContactSearch.request.direction | string, required | Incoming or outgoing current row direction.
+response NativeContactSearch.request.displayName | string, required | Saved contact label or retained peer identity.
+response NativeContactSearch.request.history | array of object, required | Retained per-message verification history.
+response NativeContactSearch.request.history[] | object | One saved verification-history entry without protocol tickets or XML.
+response NativeContactSearch.request.history[].createdAt | integer, required, format int64 | Original event time in Unix seconds.
+response NativeContactSearch.request.history[].direction | string, required | Incoming or outgoing.
+response NativeContactSearch.request.history[].message | string, required | Verification text, treated as untrusted display data.
+response NativeContactSearch.request.history[].serverId | string, required | Original server ID as a decimal string; sent entries may use zero.
+response NativeContactSearch.request.id | string, required | Opaque request identity.
+response NativeContactSearch.request.isContact | boolean, required | Whether current canonical membership establishes a contact.
+response NativeContactSearch.request.message | string, required | Current verification text.
+response NativeContactSearch.request.peerId | string, required | Saved peer identity; does not itself establish friendship.
+response NativeContactSearch.request.state | string, required | `contact`, `request_received` or `request_sent`; history is not server pending proof.
+response NativeContactSearch.request.updatedAt | integer, required, format int64 | Current row time in Unix seconds.
+response NativeContactSearch.request.version | string, required | Exact version for accept/delete preconditions.
+response NativeContactSearch.source | string, required | Always `wechat` for this endpoint.
 response NativeEvent | object | An entry in the account's event log, which keeps only about the most recent 10,000 events.
 response NativeEvent.createdAt | string, required | When the event was recorded, as an RFC 3339 time.
 response NativeEvent.cursor | string, required | Position of the event in the log, a decimal number written as a string that only increases. Pass the last one you handled as `after` to resume.
 response NativeEvent.data | any, required | Details of the event. The fields depend on `kind`; for example `message.committed` carries `messageId` and `threadId`.
-response NativeEvent.kind | string, required | Kind of event, such as `message.committed`, `thread.updated`, `group.updated`, `operation.updated` or `send.updated`.
+response NativeEvent.kind | string, required | Kind of event, such as `message.committed`, `message.updated`, `thread.updated`, `group.updated`, `operation.updated` or `send.updated`.
 response NativeGroup | object | A group chat saved in the account's profile.
 response NativeGroup.administratorIds | array of string, required, nullable | IDs of the group's administrators. The owner is not listed unless WeChat lists them too, and the field is null when the saved data cannot say.
 response NativeGroup.announcement | string, required, nullable | Text of the group's current announcement. Null when there is none.
@@ -1092,8 +1233,45 @@ response StickerPackStickers.items[].thumbnail.sha256 | string, required, nullab
 response StickerPackStickers.items[].thumbnail.state | string, required | `pending` (not downloaded yet), `available` (downloaded and checked), `expired` (WeChat no longer has it) or `unsupported`.
 response StickerPackStickers.items[].thumbnail.variant | string, required, values best|thumbnail|standard|original|normal|encoded | Which copy this is, as advertised by the message.
 response StickerPackStickers.packId | string, required | Product identity.
+response StorageUsage | object | Size of an account sidecar and the unresolved work that keeps records whole.
+response StorageUsage.blockedControls | array of object, required | Status and system controls (AddMsg types 51 and 10002) recorded by an earlier version as keeping sync batches blocked, by form. Such controls are now skipped (see `skipped_controls`), so this only lists batches no retry has reached yet. Batches waiting on local work, such as a group refresh, aren't listed.
+response StorageUsage.blockedControls[] | object | Commands of one form that keep sync batches blocked. Labels only: never a peer's identity or the control's contents.
+response StorageUsage.blockedControls[].batches | integer, required, format int64 | Number of distinct sync batches blocked by this form.
+response StorageUsage.blockedControls[].commands | integer, required, format int64 | Number of blocked commands matching this form.
+response StorageUsage.blockedControls[].messageType | integer, required, nullable, format int64 | AddMsg type, such as 51 (status) or 10002 (system).
+response StorageUsage.blockedControls[].operationIds | string, required, nullable | Status operation IDs, as a JSON array.
+response StorageUsage.blockedControls[].peerKind | string, required, nullable | `group`, `excluded`, `classified` or `ordinary`.
+response StorageUsage.blockedControls[].reason | string, required, nullable | Why the command is blocked.
+response StorageUsage.blockedControls[].systemKind | string, required, nullable | System message kind, such as `dynacfg`.
+response StorageUsage.fileBytes | integer, required, format int64 | Total allocated size of `control.sqlite` in bytes.
+response StorageUsage.freeBytes | integer, required, format int64 | Unused freelist bytes inside `control.sqlite`.
+response StorageUsage.retiredKeys | integer, required, format int64 | Number of retired idempotency key and operation ID digests kept to prevent replay.
+response StorageUsage.runtimeFamilies | array of object, required | The largest runtime key families, by stored bytes.
+response StorageUsage.runtimeFamilies[] | object | Row count and stored bytes of one table or runtime family.
+response StorageUsage.runtimeFamilies[].bytes | integer, required, format int64 | Stored payload bytes across those rows.
+response StorageUsage.runtimeFamilies[].name | string, required | Table name or runtime key family prefix.
+response StorageUsage.runtimeFamilies[].rows | integer, required, format int64 | Number of stored rows in this table or family.
+response StorageUsage.skippedControls | array of object, required | Commands this build couldn't apply and skipped as handled, by form. The labels are kept for good, like the commands' raw bytes, so a later version can find and apply them.
+response StorageUsage.skippedControls[] | object | Commands of one form that were skipped as handled because this build can't apply them. Labels only: never a peer's identity or the command's contents.
+response StorageUsage.skippedControls[].batches | integer, required, format int64 | Number of distinct sync batches containing this skipped form.
+response StorageUsage.skippedControls[].classification | string, required, nullable | What kind of command it was, such as `status_notification`.
+response StorageUsage.skippedControls[].commandId | integer, required, nullable, format int64 | Sync command ID, such as 5 (AddMsg) or 44.
+response StorageUsage.skippedControls[].commands | integer, required, format int64 | Number of skipped commands matching this form.
+response StorageUsage.skippedControls[].messageType | integer, required, nullable, format int64 | AddMsg type, such as 51 (status) or 10002 (system).
+response StorageUsage.skippedControls[].operationIds | string, required, nullable | Status operation IDs, as a JSON array.
+response StorageUsage.skippedControls[].peerKind | string, required, nullable | `group`, `excluded`, `classified` or `ordinary`.
+response StorageUsage.skippedControls[].reason | string, required, nullable | Why this build can't apply it.
+response StorageUsage.skippedControls[].systemKind | string, required, nullable | System message kind, such as `dynacfg`.
+response StorageUsage.tables | array of object, required | Per-table row and byte counts, largest first.
+response StorageUsage.tables[] | object | Row count and stored bytes of one table or runtime family.
+response StorageUsage.tables[].bytes | integer, required, format int64 | Stored payload bytes across those rows.
+response StorageUsage.tables[].name | string, required | Table name or runtime key family prefix.
+response StorageUsage.tables[].rows | integer, required, format int64 | Number of stored rows in this table or family.
+response StorageUsage.unresolved | object, required | Records retention keeps whole until they finish or expire.
 route DELETE /v1/access-tokens/{id} | scope owner token, response untyped | Revoke an API token so it stops working.
 route DELETE /v1/accounts/{a} | scope admin, request NativeAccountRemovalRequest, response NativeAccountRemoval, sdk response NativeAccountRemoval | Unregister a signed-out account. Its local files are kept. The body must repeat the account ID to confirm.
+route DELETE /v1/accounts/{a}/contact-requests/{id} | scope admin, idempotency key required, request NativeContactRequestVersion, response NativeOperation, status 202, sdk response NativeOperation | Delete local request history; does not reject or cancel on the server.
+route DELETE /v1/accounts/{a}/contacts/{id} | scope admin, idempotency key required, response NativeOperation, status 202, sdk response NativeOperation | Remove this account contact relationship, preserving chat history.
 route DELETE /v1/accounts/{a}/custom-stickers/{id} | scope send, idempotency key required, response MediaJob, status 202, sdk response MediaJob | Remove Saved membership asynchronously using If-Match.
 route DELETE /v1/accounts/{a}/groups/{id}/announcement | scope admin, idempotency key required, response NativeOperation, status 202, sdk response NativeOperation | Clear the announcement of a group.
 route DELETE /v1/accounts/{a}/groups/{room}/members | scope admin, idempotency key required, request NativeGroupMembersRequest, response NativeOperation, status 202, sdk response NativeOperation | Remove members from a group.
@@ -1109,10 +1287,13 @@ route GET /v1/accounts/{a} | scope read, response untyped | Show one account and
 route GET /v1/accounts/{a}/avatars/{id} | scope media, response image/* | Get the cached avatar picture of a contact or group. It does not download a new one.
 route GET /v1/accounts/{a}/calls/current | scope calls, response CallSnapshot, sdk response CallSnapshot | Show whether the account is in a call, the incoming offer and the available call features.
 route GET /v1/accounts/{a}/calls/socket | scope calls, upgrade websocket, socket control | Open the call control WebSocket for commands and events. See calls-websocket.txt.
-route GET /v1/accounts/{a}/calls/{call}/media | scope calls, upgrade websocket, socket media | Open the call media WebSocket that carries audio for a call you own. See calls-websocket.txt.
+route GET /v1/accounts/{a}/calls/{call}/media | scope calls, upgrade websocket, socket media | Open the call media WebSocket that carries binary audio and video for a call you own. See calls-websocket.txt.
 route GET /v1/accounts/{a}/capabilities | scope read, response untyped | List what this daemon can do for the account, such as media limits and group changes.
-route GET /v1/accounts/{a}/contacts | scope read, query PageQuery, response NativeContactPage, sdk response NativePage<NativeContact> | List the saved contacts.
-route GET /v1/accounts/{a}/contacts/{id} | scope read, response NativeContact, sdk response NativeContact | Show one saved contact.
+route GET /v1/accounts/{a}/contact-mutations/by-idempotency-key | scope admin, query ContactMutationKeyQuery, response NativeOperation, sdk response NativeOperation | Inspect a contact operation using its original idempotency key.
+route GET /v1/accounts/{a}/contact-requests | scope read, query NativeContactRequestQuery, response NativeContactRequestPage, sdk response NativeContactRequestPage | List saved incoming and outgoing request conversations.
+route GET /v1/accounts/{a}/contact-requests/{id} | scope read, response NativeContactRequest, sdk response NativeContactRequest | Read a request conversation and its current version.
+route GET /v1/accounts/{a}/contacts | scope read, query PageQuery, response NativeContactPage, sdk response NativePage<NativeContact> | List contacts and their relationship privacy when available.
+route GET /v1/accounts/{a}/contacts/{id} | scope read, response NativeContact, sdk response NativeContact | Show one contact and its relationship privacy when available.
 route GET /v1/accounts/{a}/custom-stickers | scope media, response CustomStickerList, sdk response CustomStickerList | Read ordered Saved membership from the official profile without a network refresh.
 route GET /v1/accounts/{a}/custom-stickers/{id} | scope media, response CustomSticker, sdk response CustomSticker | Read one Saved sticker by its stable identity.
 route GET /v1/accounts/{a}/event-log | scope read, query EventQuery, response untyped or sse NativeEvent, sdk response NativeEvent | Read events after a cursor as a JSON page. With Accept: text/event-stream it streams them instead.
@@ -1145,12 +1326,14 @@ route GET /v1/accounts/{a}/sticker-packs/{id} | scope media, response StickerPac
 route GET /v1/accounts/{a}/sticker-packs/{id}/stickers | scope media, query StickerLanguageQuery, response StickerPackStickers, sdk response StickerPackStickers | Read ordered pack item identities, optional captions and media references.
 route GET /v1/accounts/{a}/sticker-packs/{id}/stickers/{stickerId} | scope media, query StickerLanguageQuery, response StickerPackSticker, sdk response StickerPackSticker | Read one pack item without starting a media acquisition.
 route GET /v1/accounts/{a}/sticker-preparations/{id} | scope media, response MediaJob, sdk response MediaJob | Read a preparation job and its verified media references.
+route GET /v1/accounts/{a}/storage | scope read, response StorageUsage | Report the size of the account's control database and counts of pending, blocked or needs-review work.
 route GET /v1/accounts/{a}/threads | scope read, query PageQuery, response NativeThreadPage, sdk response NativePage<NativeThread> | List the chats, newest activity first.
 route GET /v1/accounts/{a}/threads/{id} | scope read, response NativeThread, sdk response NativeThread | Show one chat.
 route GET /v1/accounts/{a}/threads/{thread}/messages | scope read, query PageQuery, response NativeMessagePage, sdk response NativePage<NativeMessage> | List the saved messages of one chat, newest first.
 route GET /v1/status | scope read, response NativeStatus, sdk response NativeStatus | Show the daemon identity, version, data directory and state.
 route GET /v1/tokens | scope owner token, response untyped | List the API tokens that have been issued, without their secret values.
 route PATCH /v1/accounts/{a} | scope admin, request UpdateAccountRequest, response untyped | Change an account alias or whether it connects automatically when the daemon starts.
+route PATCH /v1/accounts/{a}/contacts/{id} | scope admin, idempotency key required, request NativeContactUpdate, response NativeOperation, status 202, sdk response NativeOperation | Change relationship privacy or the remark against the inspected version.
 route PATCH /v1/accounts/{a}/custom-stickers/{id} | scope send, idempotency key required, request MoveCustomStickerRequest, response MediaJob, status 202, sdk request MoveCustomStickerRequest, sdk response MediaJob | Change Saved placement using If-Match and a relative anchor.
 route PATCH /v1/accounts/{a}/groups/{id} | scope admin, idempotency key required, request NativeGroupNameRequest, response NativeOperation, status 202, sdk response NativeOperation | Rename a group.
 route PATCH /v1/accounts/{a}/settings | scope media, request AccountSettings, response AccountSettings, sdk request AccountSettings, sdk response AccountSettings | Replace the account settings, such as the largest file to download automatically.
@@ -1160,11 +1343,14 @@ route POST /v1/accounts/{a}/auth/disconnect | scope login, response untyped | Cl
 route POST /v1/accounts/{a}/auth/login | scope login, idempotency key optional, request LoginRequest, response NativeOperation, status 202, sdk request LoginRequest, sdk response NativeOperation | Start signing the account in with a saved device or a QR code. Poll the returned operation.
 route POST /v1/accounts/{a}/auth/logout-local | scope login, response untyped | Sign the account out on this daemon only, without asking WeChat to revoke the login.
 route POST /v1/accounts/{a}/avatars/{id}/refresh | scope media and read, request RefreshAvatarRequest (optional), response untyped, status 202, sdk response NativeOperation | Ask WeChat for the latest avatar of one contact, with optional group context for an OpenIM member. Poll the returned operation.
+route POST /v1/accounts/{a}/calls/tickets | scope calls, request CallTicketRequest, response CallTicketResponse, sdk request CallTicketRequest, sdk response CallTicketResponse | Issue a short-lived single-use ticket for opening a call WebSocket from a browser.
 route POST /v1/accounts/{a}/connect | scope login, response untyped, status 202, sdk response NativeOperation | Connect the signed-in account to WeChat. Poll the returned operation.
 route POST /v1/accounts/{a}/consumers/{consumer}/ack | scope read, request EventAckRequest, response untyped | Record how far a named consumer has read the event stream. It never marks messages read.
+route POST /v1/accounts/{a}/contact-requests | scope admin, idempotency key required, request NativeContactRequestSend, response NativeOperation, status 202, sdk response NativeOperation | Send one friend request with an account-bound discovery reference.
+route POST /v1/accounts/{a}/contact-requests/{id}/accept | scope admin, idempotency key required, request NativeContactRequestAccept, response NativeOperation, status 202, sdk response NativeOperation | Accept the exact inspected incoming request.
 route POST /v1/accounts/{a}/contact-sync | scope read, response untyped, status 202, sdk response NativeOperation | Start syncing the contact catalog from WeChat. Poll the returned operation.
 route POST /v1/accounts/{a}/contacts/lookup | scope read, request ContactLookupRequest, response untyped | Look up one or two contacts by ID live on WeChat, without saving the result.
-route POST /v1/accounts/{a}/contacts/{id}/refresh | scope read, response untyped, status 202, sdk response NativeOperation | Ask WeChat for the latest details of one contact. Poll the returned operation.
+route POST /v1/accounts/{a}/contacts/{id}/refresh | scope read, response untyped, status 202, sdk response NativeOperation | Ask WeChat for the latest contact details and privacy. Poll the returned operation.
 route POST /v1/accounts/{a}/custom-stickers | scope send, idempotency key required, request AddCustomStickerRequest, response MediaJob, status 202, sdk request AddCustomStickerRequest, sdk response MediaJob | Save a prepared or received sticker asynchronously without sending a message.
 route POST /v1/accounts/{a}/disconnect | scope login, response untyped | Close the connection to WeChat but keep the saved login trust.
 route POST /v1/accounts/{a}/forget-credentials | scope login, idempotency key required, request NativeForgetRequest, response untyped, status 202, sdk response NativeOperation | Delete the saved login credentials of the account. The body must confirm.
@@ -1185,6 +1371,7 @@ route POST /v1/accounts/{a}/media/lookup | scope media, request NativeMediaBatch
 route POST /v1/accounts/{a}/messages/{id}/media-transfers | scope media, request MediaTransferRequest, response untyped, status 202, sdk request MediaTransferRequest, sdk response MediaJob | Start downloading one media file of a message. Poll the returned job.
 route POST /v1/accounts/{a}/messages/{id}/recall | scope send, idempotency key required, request NativeRecallRequest, response NativeOperation, status 202, sdk response NativeOperation | Recall a message you sent, identified by its exact server ID. Poll the returned operation.
 route POST /v1/accounts/{a}/projection/recover | scope admin, response untyped | Repair the account profile from records the daemon already holds. It never resends messages or starts transfers.
+route POST /v1/accounts/{a}/search/contacts | scope read, request NativeContactSearchRequest, response NativeContactSearch, sdk response NativeContactSearch | Discover a person on WeChat and return an opaque send reference.
 route POST /v1/accounts/{a}/sends | scope varies, idempotency key required, request untyped, response untyped, status 202, sdk request NativeTextSendRequest|ShareSendRequest|MediaSendRequest|StickerSendRequest, sdk response NativeSendIntent|MediaJob | Send text, a share card, staged media or a stable sticker reference. The body shape follows its kind; the same Idempotency-Key returns the original send. Scope: send, plus read when a text send quotes a message.
 route POST /v1/accounts/{a}/sends/{id}/cancel | scope send, response untyped, sdk response NativeSendIntent|MediaJob | Cancel a send that has not gone out yet.
 route POST /v1/accounts/{a}/sticker-downloads | scope media, idempotency key required, request StickerDownloadRequest, response MediaJob, status 202, sdk request StickerDownloadRequest, sdk response MediaJob | Acquire one Saved original, one pack item, one selected pack or an advertised preview asset, independently of membership.

@@ -18,8 +18,10 @@ on:
       - '.github/workflows/native-image.yml'
       - '.github/workflows/native-distribution.yml'
       - '.github/workflows/desktop.yml'
+      - '.github/actions/apt-install/**'
       - 'scripts/i18n/**'
       - 'scripts/ci/**'
+      - 'scripts/boat/**'
       - 'scripts/release/**'
       - 'scripts/smoke/media-assertions*.mjs'
       - '.github/workflows/rust-crates.yml'
@@ -49,6 +51,7 @@ jobs:
             helpers:
               - 'packages/skills/**'
               - 'scripts/ci/**'
+              - 'scripts/boat/**'
               - 'scripts/smoke/media-assertions*.mjs'
               - 'scripts/release/build*'
               - 'scripts/release/preflight*'
@@ -95,6 +98,8 @@ jobs:
               - '.node-version'
               - 'pnpm-lock.yaml'
               - '.github/workflows/ci.yml'
+              - '.github/actions/apt-install/**'
+              - 'scripts/ci/apt-reuse.py'
 
   release-tools:
     needs: changes
@@ -170,10 +175,12 @@ jobs:
           node-version-file: .node-version
       - name: Check CI build and artifact helpers
         run: |
+          bash -n scripts/boat/setup.sh
           python3 scripts/ci/cache-key.test.py
+          python3 scripts/ci/apt-reuse.test.py
           python3 scripts/ci/build.test.py
           python3 scripts/release/build.test.py
-          node --test scripts/ci/artifact.test.mjs scripts/smoke/media-assertions.test.mjs scripts/release/preflight.test.mjs scripts/release/merge.test.mjs
+          node --test scripts/ci/artifact.test.mjs scripts/ci/wait-artifact.test.mjs scripts/ci/claude-review-comment.test.mjs scripts/ci/ui-videos-comment.test.mjs scripts/boat/run.test.mjs scripts/smoke/media-assertions.test.mjs scripts/release/preflight.test.mjs scripts/release/merge.test.mjs
           node --test scripts/release/image.test.mjs
           bash packages/skills/agent-wechat/scripts/test-skill.sh
 
@@ -205,9 +212,12 @@ jobs:
           node --test scripts/i18n/*.test.mjs
           node scripts/i18n/index.mjs check
 
-      # Preview images for translated pages need CJK glyphs.
+      # Preview images for translated pages need CJK glyphs. Reuses the copy the
+      # docs deployment caches from main (same runner image and package).
       - name: Install fonts
-        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+        uses: ./.github/actions/apt-install
+        with:
+          packages: fonts-noto-cjk
 
       - name: Build docs
         run: pnpm --filter @agent-wechat/docs build

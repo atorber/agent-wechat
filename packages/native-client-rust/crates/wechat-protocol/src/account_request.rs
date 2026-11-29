@@ -1,10 +1,17 @@
 //! Scoped operations for embedders that already execute on blocking workers.
+// This module defines or still uses the blocking APIs deprecated in 3.2;
+// 4.0 removes them (#701).
+#![allow(deprecated)]
 use super::*;
 
 /// A single logical operation borrowing this client's temporary request state.
 /// It is not an account owner and cannot outlive request_blocking. No operation
 /// accepts an independently mutable AccountState. Use ordinary async client
 /// methods unless the embedding application already owns a blocking worker.
+#[deprecated(
+    since = "3.2.0",
+    note = "use `AsyncAccountRequest` through `NativeClient::request`; blocking APIs are removed in 4.0 (#701)"
+)]
 pub struct AccountRequest<'a> {
     transport: &'a NativeClient,
     state: &'a mut AccountState,
@@ -176,11 +183,29 @@ impl AccountRequest<'_> {
     operation!(sync(cursor: &[u8]) -> crate::SyncBatch => sync_snapshot);
     operation!(sync_scene(cursor: &[u8], scene: u32) -> crate::SyncBatch => sync_scene_snapshot);
     operation!(heartbeat(cursor: &[u8]) -> crate::Heartbeat => heartbeat_snapshot);
+    operation!(
+        /// Discover a contact by WeChat ID; does not establish friendship.
+        search_contact(query: &str) -> crate::ContactSearchResult => search_contact_snapshot);
+    operation!(
+        /// Submit a friend request once, without profile writeback.
+        send_contact_request(input: &crate::SendContactRequest) -> crate::ContactRequestReply => send_contact_request_snapshot);
+    operation!(
+        /// Accept the supplied incoming request once, without profile writeback.
+        accept_contact_request(input: &crate::AcceptContactRequest) -> crate::ContactRequestReply => accept_contact_request_snapshot);
+    operation!(
+        /// Remove this account's contact relationship once.
+        remove_contact(username: &str) -> crate::GroupMutationReply => remove_contact_snapshot);
+    operation!(
+        /// Return protected authenticated contact reply bytes before interpretation.
+        contact_rpc_raw(request: &crate::ContactRpc) -> Vec<u8> => contact_rpc_raw_snapshot);
     operation!(lookup_contacts(ids: &[String]) -> crate::ContactLookup => lookup_contacts_snapshot);
     operation!(lookup_room(room: &str, version: u32) -> crate::RoomRoster => lookup_room_snapshot);
     operation!(init_contacts(contact_sequence: u32, room_sequence: u32) -> crate::InitContactPage => init_contacts_snapshot);
     operation!(download_avatars(ids: &[String]) -> Vec<crate::AvatarBytes> => download_avatars_snapshot);
     operation!(download_voice_chunk(server_id: u64, length: u32, offset: u32) -> crate::VoiceChunk => download_voice_chunk_snapshot);
+    operation!(
+        /// Fetch one chunk of an oversized application-message attachment through CGI 221.
+        download_app_attach_chunk(request: &crate::AppAttachRequest) -> crate::AppAttachChunk => download_app_attach_chunk_snapshot);
     operation!(cdn_config() -> crate::media::CdnConfig => cdn_config_snapshot);
     operation!(
         /// Request a new H5 ticket for Channels post lookups. Submitted once, without renewal or retry.
@@ -311,18 +336,13 @@ impl AccountRequest<'_> {
 }
 
 impl NativeClient {
-    /// Change transport deadlines/budgets for a handle while retaining the same
-    /// account owner and admission rules. This never imports credential state.
-    pub fn with_request_options(&self, options: NativeOptions) -> Result<Self> {
-        // Reuse constructor validation without replacing the account owner.
-        let mut handle = Self::new(options)?;
-        handle.account = Some(self.owned_account()?.clone());
-        Ok(handle)
-    }
-
     /// Execute one scoped account operation on the caller's blocking worker.
     /// Uses the same admission, generation, storage and handoff barriers as async
     /// operations. No executor or independent credential owner is constructed.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `NativeClient::request`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn request_blocking<T>(
         &self,
         operation: impl FnOnce(&mut AccountRequest<'_>) -> Result<T>,
@@ -338,7 +358,17 @@ impl NativeClient {
 
     /// Explicit authentication renewal on an existing blocking worker. This
     /// never retries the operation whose rejection prompted the caller to renew.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `NativeClient::renew_session`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn renew_session_blocking(&self, computer_name: &str) -> Result<()> {
+        if self.transport.is_some() {
+            return Err(anyhow::anyhow!(
+                "Blocking renewal cannot bypass a configured async transport"
+            )
+            .context(NativeRequestNotSubmitted));
+        }
         let (exchange, state) = self
             .owned_account()?
             .begin()
@@ -358,12 +388,26 @@ impl NativeClient {
     /// As [`Self::logout`], on the caller's blocking worker. No Tokio runtime
     /// is needed. Logout is submitted at most once and the owner stays stopped
     /// after rejection or uncertainty.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `NativeClient::logout`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn logout_blocking(&self) -> Result<crate::LogoutReply> {
+        if self.transport.is_some() {
+            return Err(anyhow::anyhow!(
+                "Blocking logout cannot bypass a configured async transport"
+            )
+            .context(NativeRequestNotSubmitted));
+        }
         self.prepare_logout()?.submit_blocking()
     }
 
     /// As [`Self::shutdown`], on the caller's blocking worker. Do not call it
     /// from inside an account request: it waits for every request to finish.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `NativeClient::shutdown`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn shutdown_blocking(&self) -> Result<()> {
         self.owned_account()?.stop_and_drain_blocking()
     }

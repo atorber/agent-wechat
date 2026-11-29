@@ -647,3 +647,95 @@ test('pack reads stay separate from membership, acquisition and sticker sending'
   assert.equal(calls[6].body.source.stickerId,'chosen');
   assert.throws(()=>client.stickerPacks('a',{membership:'added',cursor:'catalog-only'}),/cursor/);
 });
+
+test('contact privacy updates and request selections preserve initial request selections', async () => {
+  const privacy={chatsOnly:true,hideMyPosts:false,hideTheirPosts:true};
+  const calls=[];
+  const client=new NativeWeChatClient({...options,fetch:async(url,init)=>{
+    const path=new URL(url).pathname;
+    const method=init.method??'GET';
+    const body=init.body?JSON.parse(init.body):null;
+    calls.push({path,method,body,key:init.headers.get('Idempotency-Key')});
+    const action=method==='PATCH'?'update_privacy':path.endsWith('/accept')?'accept_request':'send_request';
+    return Response.json({id:'op',accountId:'a',kind:'contact_mutation',state:'queued',result:{action}});
+  }});
+  await client.updateContact('a','peer/exact',{privacy,expectedVersion:'current'},'privacy-key');
+  await client.sendContactRequest('a',{recipientRef:'opaque',message:'Hello',privacy},'send-key');
+  await client.acceptContactRequest('a','request',{expectedVersion:'request-version',privacy},'accept-key');
+  await client.acceptContactRequest('a','request','old-version','old-key');
+  assert.deepEqual(calls.map(c=>c.method),['PATCH','POST','POST','POST']);
+  assert.equal(calls[0].path,'/v1/accounts/a/contacts/peer%2Fexact');
+  assert.deepEqual(calls[0].body,{privacy,expectedVersion:'current'});
+  assert.deepEqual(calls[1].body,{recipientRef:'opaque',message:'Hello',privacy});
+  assert.deepEqual(calls[2].body,{expectedVersion:'request-version',privacy});
+  assert.deepEqual(calls[3].body,{expectedVersion:'old-version'});
+  assert.deepEqual(calls.map(c=>c.key),['privacy-key','send-key','accept-key','old-key']);
+});
+test('remark updates use the contact PATCH and expect a remark operation', async () => {
+  const calls=[];
+  const client=new NativeWeChatClient({...options,fetch:async(url,init)=>{
+    calls.push({path:new URL(url).pathname,method:init.method,body:JSON.parse(init.body),key:init.headers.get('Idempotency-Key')});
+    return Response.json({id:'op',accountId:'a',kind:'contact_mutation',state:'queued',result:{action:'update_remark'}});
+  }});
+  await client.updateContact('a','peer',{remark:'Monster',expectedVersion:'v'},'remark-key');
+  await client.updateContact('a','peer',{remark:null,expectedVersion:'v'},'clear-key');
+  assert.deepEqual(calls.map(c=>[c.method,c.path,c.body,c.key]),[
+    ['PATCH','/v1/accounts/a/contacts/peer',{remark:'Monster',expectedVersion:'v'},'remark-key'],
+    ['PATCH','/v1/accounts/a/contacts/peer',{remark:null,expectedVersion:'v'},'clear-key'],
+  ]);
+  // A privacy update must not accept a remark operation.
+  await assert.rejects(client.updateContact('a','peer',{privacy:{chatsOnly:false,hideMyPosts:false,hideTheirPosts:false},expectedVersion:'v'},'privacy-key'),/identity is invalid/);
+});
+test('privacy mutations reject foreign operations and never retry a lost reply', async () => {
+  const input={privacy:{chatsOnly:false,hideMyPosts:true,hideTheirPosts:false},expectedVersion:'v'};
+  for(const response of [{accountId:'other',kind:'contact_mutation',action:'update_privacy'}, {accountId:'a',kind:'group_mutation',action:'update_privacy'}, {accountId:'a',kind:'contact_mutation',action:'remove_contact'}]){
+    const client=new NativeWeChatClient({...options,fetch:async()=>Response.json({id:'op',state:'queued',...response,result:{action:response.action}})});
+    await assert.rejects(client.updateContact('a','peer',input,'key'),/identity/);
+  }
+  let attempts=0;
+  const client=new NativeWeChatClient({...options,fetch:async()=>{attempts++;throw Error('lost');}});
+  await assert.rejects(client.updateContact('a','peer',input,'same-key'),/lost/);
+  assert.equal(attempts,1);
+});
+
+test('contact list preserves explicit membership filters and pagination', async () => {
+  const queries=[];
+  const client=new NativeWeChatClient({...options, fetch: async url => {
+    queries.push(Object.fromEntries(new URL(url).searchParams));
+    return Response.json({items:[], nextCursor:null});
+  }});
+  await client.contacts('a');
+  await client.contacts('a',{relation:'all',cursor:'next',limit:2});
+  await client.contacts('a',{relation:'unknown',query:'person'});
+  assert.deepEqual(queries,[{}, {relation:'all',cursor:'next',limit:'2'}, {relation:'unknown',query:'person'}]);
+});
+
+test('issueCallTicket posts to the account ticket endpoint for control and media sockets', async () => {
+  const requests = [];
+  const client = new NativeWeChatClient({ ...options, fetch: async (url, init) => {
+    requests.push({
+      path: new URL(url).pathname,
+      method: init.method,
+      auth: init.headers.get('Authorization'),
+      body: JSON.parse(init.body),
+    });
+    const body = JSON.parse(init.body);
+    return Response.json({
+      ticket: 'a'.repeat(64),
+      expiresAt: 1_900_000_000,
+      expiresInSeconds: 20,
+      socket: body.socket,
+      callId: body.callId ?? null,
+    });
+  } });
+  const control = await client.issueCallTicket('a', { socket: 'control' });
+  const media = await client.issueCallTicket('a', { socket: 'media', callId: 'call-1' });
+  assert.equal(control.socket, 'control');
+  assert.equal(control.callId, null);
+  assert.equal(media.socket, 'media');
+  assert.equal(media.callId, 'call-1');
+  assert.deepEqual(requests, [
+    { path: '/v1/accounts/a/calls/tickets', method: 'POST', auth: 'Bearer fixture-secret', body: { socket: 'control' } },
+    { path: '/v1/accounts/a/calls/tickets', method: 'POST', auth: 'Bearer fixture-secret', body: { socket: 'media', callId: 'call-1' } },
+  ]);
+});
