@@ -51,6 +51,8 @@ export const steps = [
   { name: 'dsh', label: 'DSH plugin', sources: ['packages/deepseek-harness-extension/', 'interfaces/dsh/', 'pnpm-lock.yaml'],
     commands: check => [['pnpm', ['turbo', 'run', 'build', '--filter=@agent-wechat/deepseek-harness-extension', '--output-logs=errors-only']],
       ['node', ['packages/deepseek-harness-extension/scripts/interface-listing.mjs', ...(check ? ['--check'] : [])]]] },
+  { name: 'mcp', label: 'MCP server', sources: ['packages/mcp-server/', 'interfaces/mcp/', 'pnpm-lock.yaml'],
+    commands: check => [['node', ['--experimental-strip-types', 'packages/mcp-server/scripts/interface-listing.mjs', ...(check ? ['--check'] : [])]]] },
 ];
 // A change to the runner, the generators or the CI job that runs them can affect every listing.
 const everything = ['scripts/interfaces/', 'package.json', '.github/workflows/interfaces.yml'];
