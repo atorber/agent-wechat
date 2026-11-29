@@ -10,6 +10,7 @@ enum wechat_profile::HardlinkKind | enum | MISSING DOC
 enum wechat_profile::ImageQuality | enum | MISSING DOC
 enum wechat_profile::KeyInfoSource | enum | MISSING DOC
 enum wechat_profile::MediaPayload | enum<'a> | Plaintext for a profile cache write.
+enum wechat_profile::NativeFieldPatch | enum<T> | Update rule for an optional member field in `chat_room.ext_buffer`.
 enum wechat_profile::NativeGroupEdit | enum<'a> | Effects established for ordinary Linux group controls. This writer never deletes chat history and never treats a membership delta as a full roster.
 enum wechat_profile::ProfileError | enum | MISSING DOC
 enum wechat_profile::SqlValue | enum | MISSING DOC
@@ -68,7 +69,7 @@ field wechat_profile::CachedBytes::source_table | alloc::string::String | MISSIN
 field wechat_profile::CachedImage::cache_variant | alloc::string::String | MISSING DOC
 field wechat_profile::CachedImage::height | u32 | MISSING DOC
 field wechat_profile::CachedImage::media | wechat_profile::model::CachedBytes | MISSING DOC
-field wechat_profile::CachedImage::quality | wechat_profile::model::VerifiedImageQuality | Original requires advertised content MD5. Standard/Thumbnail require an exact native resource join; a filename suffix alone remains Unknown.
+field wechat_profile::CachedImage::quality | wechat_profile::model::VerifiedImageQuality | Original requires either an exact native resource join (type 65537) or advertised content MD5. Standard/Thumbnail require an exact native resource join; a filename suffix alone remains Unknown.
 field wechat_profile::CachedImage::width | u32 | MISSING DOC
 field wechat_profile::ColumnSchema::declared_type | alloc::string::String | MISSING DOC
 field wechat_profile::ColumnSchema::default_sql | core::option::Option<alloc::string::String> | MISSING DOC
@@ -229,6 +230,7 @@ field wechat_profile::MessageSessionProjection::unread | bool | MISSING DOC
 field wechat_profile::MmkvPublication::already_applied | bool | MISSING DOC
 field wechat_profile::MmkvPublication::data_replaced | bool | MISSING DOC
 field wechat_profile::MmkvPublication::metadata_replaced | bool | MISSING DOC
+field wechat_profile::NativeFieldPatch::Set::0 | T | -
 field wechat_profile::NativeGroupEdit::Leave::own | &'a str | MISSING DOC
 field wechat_profile::NativeGroupEdit::MyName::display | &'a str | MISSING DOC
 field wechat_profile::NativeGroupEdit::MyName::own | &'a str | MISSING DOC
@@ -237,14 +239,14 @@ field wechat_profile::NativeGroupEdit::Notifications::muted | bool | MISSING DOC
 field wechat_profile::NativeGroupEdit::Notifications::own | &'a str | MISSING DOC
 field wechat_profile::NativeGroupEdit::RemoveMembers::0 | &'a [alloc::string::String] | -
 field wechat_profile::NativeGroupEdit::Unfold::own | alloc::string::String | MISSING DOC
-field wechat_profile::NativeMemberPatch::display | core::option::Option<alloc::string::String> | MISSING DOC
-field wechat_profile::NativeMemberPatch::flags | core::option::Option<u32> | MISSING DOC
-field wechat_profile::NativeMemberPatch::opaque | core::option::Option<alloc::vec::Vec<u8>> | MISSING DOC
-field wechat_profile::NativeMemberPatch::username | alloc::string::String | MISSING DOC
+field wechat_profile::NativeMemberPatch::display | wechat_profile::projection::NativeFieldPatch<alloc::string::String> | Per-room display name (`ext_buffer` nested member field 2).
+field wechat_profile::NativeMemberPatch::flags | wechat_profile::projection::NativeFieldPatch<u32> | Member flag bitmask (`ext_buffer` nested member field 3).
+field wechat_profile::NativeMemberPatch::opaque | wechat_profile::projection::NativeFieldPatch<alloc::vec::Vec<u8>> | Opaque member field (`ext_buffer` nested member field 4).
+field wechat_profile::NativeMemberPatch::username | alloc::string::String | Member WeChat username (`ext_buffer` nested member field 1).
 field wechat_profile::NativeRosterPatch::administrator_ids | core::option::Option<alloc::vec::Vec<alloc::string::String>> | None preserves the saved list. Some replaces it, including an empty list.
-field wechat_profile::NativeRosterPatch::complete_roster | bool | MISSING DOC
-field wechat_profile::NativeRosterPatch::members | alloc::vec::Vec<wechat_profile::projection::NativeMemberPatch> | MISSING DOC
-field wechat_profile::NativeRosterPatch::username | alloc::string::String | MISSING DOC
+field wechat_profile::NativeRosterPatch::complete_roster | bool | When true, `members` proves the complete roster and absent members are removed.
+field wechat_profile::NativeRosterPatch::members | alloc::vec::Vec<wechat_profile::projection::NativeMemberPatch> | Member patches to apply; when `complete_roster` is true, also defines the complete membership list.
+field wechat_profile::NativeRosterPatch::username | alloc::string::String | Group `@chatroom` username.
 field wechat_profile::OfficialHomeBootstrap::device_id | alloc::vec::Vec<u8> | MISSING DOC
 field wechat_profile::OfficialHomeBootstrap::global_values | alloc::vec::Vec<(alloc::string::String, core::option::Option<alloc::vec::Vec<u8>>)> | Additional already encoded values, e.g. verified saved-login records. Unknown defaults are not fabricated. Identity keys are reserved and cannot override.
 field wechat_profile::OfficialHomeBootstrap::uin | u32 | MISSING DOC
@@ -433,7 +435,7 @@ fn wechat_profile::ProfileLocation::new | fn(path: impl core::convert::AsRef<std
 fn wechat_profile::ProfileLocation::root | fn(&self) -> &std::path::Path | MISSING DOC
 fn wechat_profile::ProfileReader::avatar | fn(&self, username: &str) -> wechat_profile::Result<wechat_profile::model::CachedBytes> | MISSING DOC
 fn wechat_profile::ProfileReader::cached_hardlink_file | fn(&self, kind: wechat_profile::media::HardlinkKind, md5: &str) -> wechat_profile::Result<wechat_profile::model::CachedBytes> | File/video hardlinks use one month directory and the observed zero second directory sentinel. Every candidate is content-MD5 verified; ambiguous bytes or unknown path layouts are refused rather than guessed.
-fn wechat_profile::ProfileReader::cached_image | fn(&self, id: &wechat_profile::model::SourceMessageId, quality: wechat_profile::model::ImageQuality) -> wechat_profile::Result<wechat_profile::model::CachedImage> | Resolve one exact local message through its advertised original hash and hardlink namespace. Ambiguous groups are rejected. Standard/Thumbnail require the exact resource basename/type/status/encoded-size join. A suffix alone is not a quality proof; Original also requires the XML content MD5.
+fn wechat_profile::ProfileReader::cached_image | fn(&self, id: &wechat_profile::model::SourceMessageId, quality: wechat_profile::model::ImageQuality) -> wechat_profile::Result<wechat_profile::model::CachedImage> | Resolve one exact local message through its message-resource binding or advertised original hash and hardlink namespace. Ambiguous groups are rejected. Standard and Thumbnail require the exact resource basename/type/status/encoded-size join; Original accepts either that exact resource join (type 65537, including server-transcoded JPEG copies) or the XML content MD5. A filename suffix alone is not a quality proof.
 fn wechat_profile::ProfileReader::cached_voice | fn(&self, database: &str, chat: &str, local_id: &str, server_id: core::option::Option<&str>) -> wechat_profile::Result<wechat_profile::model::CachedBytes> | Read one exact cached voice record. The supplied media-shard namespace is explicit; its Name2Id is not interchangeable with the message shard.
 fn wechat_profile::ProfileReader::contact | fn(&self, username: &str) -> wechat_profile::Result<wechat_profile::model::Contact> | Read one retained contact or group row by its exact username, including deleted rows. Callers must check its flags before admitting mutations. Missing rows return `NotCached`; duplicate usernames return `InvalidMetadata`.
 fn wechat_profile::ProfileReader::contact_for_request | fn(&self, username: &str) -> wechat_profile::Result<core::option::Option<wechat_profile::model::Contact>> | Resolve the saved contact for an ordinary or encrypted request identity. An @stranger alias is tried first and must identify exactly one row; ordinary identities use the canonical username lookup. No relationship is inferred from the lookup alone; inspect membership flags.
@@ -500,7 +502,7 @@ fn wechat_profile::apply_message_projection | fn(location: &wechat_profile::snap
 fn wechat_profile::apply_message_session_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::projection::MessageSessionProjection, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | Reconcile a committed message into a desktop session, preserving drafts, unrelated unread rows and preexisting counter/list discrepancies. It makes no server/phone read request and is retryable after a message-only commit.
 fn wechat_profile::apply_message_sticker_cache | fn(location: &wechat_profile::snapshot::ProfileLocation, uin: u32, username: &str, month: &str, id: &str, bytes: &[u8], options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<bool> | Publish one verified outgoing GIF in the native message asset cache. The caller records the local calendar month before submission; no Saved or pack membership/metadata is created. Conflicting existing bytes are preserved.
 fn wechat_profile::apply_native_group_edit | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, room: &str, edit: wechat_profile::projection::NativeGroupEdit<'_>, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | MISSING DOC
-fn wechat_profile::apply_native_roster_patch | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::projection::NativeRosterPatch, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | Translate only the proved network member identity/display semantics into the local repeated-field1 representation. Caller proves roster completeness (for example, a separate complete member identity list in the server reply). Unknown root/member protobuf chunks, existing owner and unrelated contact fields are retained byte-for-byte. No network version is guessed into opaque fields.
+fn wechat_profile::apply_native_roster_patch | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::projection::NativeRosterPatch, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | Project a native roster patch into `chat_room.ext_buffer` and `chatroom_member`.
 fn wechat_profile::apply_recall_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, peer: &str, server_id: &str, recalled_at: core::option::Option<i64>, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<core::option::Option<wechat_profile::model::SourceMessageId>> | Replace the live row while preserving its source/server identity and ordering. Media cache files and unknown official files have independent lifetimes.
 fn wechat_profile::apply_recall_projection_with_notice | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, peer: &str, server_id: &str, recalled_at: core::option::Option<i64>, replacement_text: core::option::Option<&str>, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<core::option::Option<wechat_profile::model::SourceMessageId>> | Preserve the server's replacement text as XML text, never as markup.
 fn wechat_profile::apply_remove_sticker_pack_cache | fn(location: &wechat_profile::snapshot::ProfileLocation, pack: &str, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | Remove only one pack's three known persisted caches, after membership SQL removal. Other files and every custom Saved cache are preserved. Files are unlinked separately in icon/thumbnail/original order; a partial error is reported for local replay, which never contacts the server. Missing files are satisfied no-ops; links and special files are refused.
@@ -515,7 +517,7 @@ fn wechat_profile::apply_voice_message_update | fn(location: &wechat_profile::sn
 fn wechat_profile::cache_file_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, plaintext: &[u8], options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedHardlinkCache> | Register an ordinary subtype6 attachment's verified bytes, resource row, filename pair and native hardlink. A new collision-bounded local name is an explicit allocation policy; an existing resource filename is retained.
 fn wechat_profile::cache_file_projection_payload | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, plaintext: wechat_profile::media::media_payload::MediaPayload<'_>, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedHardlinkCache> | [`cache_file_projection`] for a payload that may be a large file. The file is hashed and copied in steps, never read into memory whole.
 fn wechat_profile::cache_hardlink_media_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, kind: wechat_profile::media::HardlinkKind, filename: &str, plaintext: &[u8], options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedHardlinkCache> | Register verified ordinary file/video bytes in the observed month/hardlink namespace. This does not invent a MessageResourceDetail subtype or packed attachment record; adapters with that metadata can register it separately. A digest prefix makes the local filename deterministic and collision bounded.
-fn wechat_profile::cache_image_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, quality: wechat_profile::model::ImageQuality, plaintext: &[u8], options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedImageCache> | Cache one actual JPEG/PNG quality under a deterministic local basename. The observed DAT/resource/hardlink representation is retained; basename allocation and UTC month are local policies, not a claim about the native generator. No other variant is removed. Original bytes must match the message XML MD5.
+fn wechat_profile::cache_image_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, quality: wechat_profile::model::ImageQuality, plaintext: &[u8], options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedImageCache> | Cache one actual image quality under a deterministic local basename. The observed DAT/resource/hardlink representation is retained; basename allocation and UTC month are local policies, not a claim about the native generator. No other variant is removed. Server-transcoded originals (for example HEIC delivered as JPEG) are recorded under their delivered plaintext MD5 and encoded DAT size, matching official Linux 4.1.13.26.
 fn wechat_profile::cache_video_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, quality: wechat_profile::media::VideoQuality, plaintext: &[u8], options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedHardlinkCache> | Cache one video representation using the resource basename plus its exact native suffix. Movie and JPEG thumbnail bytes are never interchanged, and adding one quality preserves every other resource detail and basename.
 fn wechat_profile::cache_video_projection_payload | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, quality: wechat_profile::media::VideoQuality, plaintext: wechat_profile::media::media_payload::MediaPayload<'_>, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedHardlinkCache> | [`cache_video_projection`] for a payload that may be a large file. Only box headers are read to check the container; the rest is hashed and copied in steps.
 fn wechat_profile::cache_voice_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, chat: &str, encoded: &[u8], options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedVoiceCache> | Preserve the original encoded voice, independently of any WAV derivative. The supported media shard is selected only when no other media ordinal exists. The message row must already exist and be type 34 in its own table namespace.
@@ -619,6 +621,7 @@ impl core::clone::Clone for wechat_profile::MessageQuery | impl | -
 impl core::clone::Clone for wechat_profile::MessageReference | impl | -
 impl core::clone::Clone for wechat_profile::MessageSessionProjection | impl | -
 impl core::clone::Clone for wechat_profile::MmkvPublication | impl | -
+impl core::clone::Clone for wechat_profile::NativeFieldPatch | impl<T: core::clone::Clone> | -
 impl core::clone::Clone for wechat_profile::NativeMemberPatch | impl | -
 impl core::clone::Clone for wechat_profile::NativeRosterPatch | impl | -
 impl core::clone::Clone for wechat_profile::OfficialHomeReport | impl | -
@@ -664,6 +667,7 @@ impl core::cmp::Eq for wechat_profile::DecodeState | impl | -
 impl core::cmp::Eq for wechat_profile::HardlinkKind | impl | -
 impl core::cmp::Eq for wechat_profile::ImageQuality | impl | -
 impl core::cmp::Eq for wechat_profile::KeyInfoSource | impl | -
+impl core::cmp::Eq for wechat_profile::NativeFieldPatch | impl<T: core::cmp::Eq> | -
 impl core::cmp::Eq for wechat_profile::PeerOpenImApplication | impl | -
 impl core::cmp::Eq for wechat_profile::PeerOpenImWording | impl | -
 impl core::cmp::Eq for wechat_profile::SourceMessageId | impl | -
@@ -681,6 +685,7 @@ impl core::cmp::PartialEq for wechat_profile::DecodeState | impl | -
 impl core::cmp::PartialEq for wechat_profile::HardlinkKind | impl | -
 impl core::cmp::PartialEq for wechat_profile::ImageQuality | impl | -
 impl core::cmp::PartialEq for wechat_profile::KeyInfoSource | impl | -
+impl core::cmp::PartialEq for wechat_profile::NativeFieldPatch | impl<T: core::cmp::PartialEq> | -
 impl core::cmp::PartialEq for wechat_profile::PeerOpenImApplication | impl | -
 impl core::cmp::PartialEq for wechat_profile::PeerOpenImWording | impl | -
 impl core::cmp::PartialEq for wechat_profile::SourceMessageId | impl | -
@@ -697,6 +702,7 @@ impl core::convert::From<wechat_profile::wal_conversion::WalConversionReport> fo
 impl core::default::Default for wechat_profile::BusinessContactProjection | impl | -
 impl core::default::Default for wechat_profile::ListQuery | impl | -
 impl core::default::Default for wechat_profile::MessageQuery | impl | -
+impl core::default::Default for wechat_profile::NativeFieldPatch | impl<T> | -
 impl core::default::Default for wechat_profile::OwnedReaderCache | impl | -
 impl core::default::Default for wechat_profile::ReadOptions | impl | -
 impl core::default::Default for wechat_profile::SavedStickerRecord | impl | -
@@ -750,6 +756,7 @@ impl core::fmt::Debug for wechat_profile::MessageQuery | impl | -
 impl core::fmt::Debug for wechat_profile::MessageReference | impl | -
 impl core::fmt::Debug for wechat_profile::MessageSessionProjection | impl | -
 impl core::fmt::Debug for wechat_profile::MmkvPublication | impl | -
+impl core::fmt::Debug for wechat_profile::NativeFieldPatch | impl<T: core::fmt::Debug> | -
 impl core::fmt::Debug for wechat_profile::NativeMemberPatch | impl | -
 impl core::fmt::Debug for wechat_profile::NativeRosterPatch | impl | -
 impl core::fmt::Debug for wechat_profile::OfficialHomeReport | impl | -
@@ -789,6 +796,7 @@ impl core::marker::Copy for wechat_profile::HardlinkKind | impl | -
 impl core::marker::Copy for wechat_profile::ImageQuality | impl | -
 impl core::marker::Copy for wechat_profile::KeyInfoSource | impl | -
 impl core::marker::Copy for wechat_profile::MediaPayload | impl<'a> | -
+impl core::marker::Copy for wechat_profile::NativeFieldPatch | impl<T: core::marker::Copy> | -
 impl core::marker::Copy for wechat_profile::SavedKeyInfoPublication | impl | -
 impl core::marker::Copy for wechat_profile::StickerPackCacheKind | impl | -
 impl core::marker::Copy for wechat_profile::VerifiedImageQuality | impl | -
@@ -801,6 +809,7 @@ impl core::marker::StructuralPartialEq for wechat_profile::DecodeState | impl | 
 impl core::marker::StructuralPartialEq for wechat_profile::HardlinkKind | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::ImageQuality | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::KeyInfoSource | impl | -
+impl core::marker::StructuralPartialEq for wechat_profile::NativeFieldPatch | impl<T> | -
 impl core::marker::StructuralPartialEq for wechat_profile::PeerOpenImApplication | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::PeerOpenImWording | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::SourceMessageId | impl | -
@@ -826,6 +835,7 @@ impl serde_core::de::Deserialize<'de> for wechat_profile::InstalledStickerPack |
 impl serde_core::de::Deserialize<'de> for wechat_profile::MediaResourceProjection | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_profile::MessageProjection | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_profile::MessageSessionProjection | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_profile::NativeFieldPatch | impl<'de, T> where T: serde_core::de::Deserialize<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_profile::NativeMemberPatch | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_profile::NativeRosterPatch | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_profile::SavedKeyInfoPlan | impl<'de> | -
@@ -881,6 +891,7 @@ impl serde_core::ser::Serialize for wechat_profile::Message | impl | -
 impl serde_core::ser::Serialize for wechat_profile::MessageProjection | impl | -
 impl serde_core::ser::Serialize for wechat_profile::MessageSessionProjection | impl | -
 impl serde_core::ser::Serialize for wechat_profile::MmkvPublication | impl | -
+impl serde_core::ser::Serialize for wechat_profile::NativeFieldPatch | impl<T> where T: serde_core::ser::Serialize | -
 impl serde_core::ser::Serialize for wechat_profile::NativeMemberPatch | impl | -
 impl serde_core::ser::Serialize for wechat_profile::NativeRosterPatch | impl | -
 impl serde_core::ser::Serialize for wechat_profile::OfficialHomeReport | impl | -
@@ -958,8 +969,8 @@ struct wechat_profile::MessageReference | struct { public fields } | Membership 
 struct wechat_profile::MessageSessionProjection | struct { public fields } | MISSING DOC
 struct wechat_profile::MmkvPublication | struct { public fields } | MISSING DOC
 struct wechat_profile::MmkvRecords | struct { private fields } | Decoded v4 records are secrets; Debug and serde intentionally unavailable.
-struct wechat_profile::NativeMemberPatch | struct { public fields } | MISSING DOC
-struct wechat_profile::NativeRosterPatch | struct { public fields } | MISSING DOC
+struct wechat_profile::NativeMemberPatch | struct { public fields } | Member-level patch for `chat_room.ext_buffer` and `chatroom_member`.
+struct wechat_profile::NativeRosterPatch | struct { public fields } | Complete or delta roster patch for `chat_room.ext_buffer` and `chatroom_member`.
 struct wechat_profile::OfficialHomeBootstrap | struct { public fields } | Credentials and additional raw MMKV values are caller supplied; this type has no Debug/Serialize so a bootstrap request cannot enter ordinary logs.
 struct wechat_profile::OfficialHomeReport | struct { public fields } | MISSING DOC
 struct wechat_profile::OwnedReaderCache | struct { private fields } | MISSING DOC
@@ -1022,6 +1033,9 @@ variant wechat_profile::KeyInfoSource::LatestDatabaseRow | - | MISSING DOC
 variant wechat_profile::KeyInfoSource::LegacyFallback | - | MISSING DOC
 variant wechat_profile::MediaPayload::Bytes | (&'a [u8]) | Bytes held in memory.
 variant wechat_profile::MediaPayload::File | { public fields } | A private file the caller owns and has already checked. `length` is the file's expected size; any other size is refused.
+variant wechat_profile::NativeFieldPatch::Clear | - | Omit the protobuf field, clearing any previously saved value.
+variant wechat_profile::NativeFieldPatch::Keep | - | Preserve any previously saved protobuf field bytes.
+variant wechat_profile::NativeFieldPatch::Set | (T) | Write the protobuf field with the supplied value.
 variant wechat_profile::NativeGroupEdit::ClearAnnouncement | - | MISSING DOC
 variant wechat_profile::NativeGroupEdit::Leave | { public fields } | MISSING DOC
 variant wechat_profile::NativeGroupEdit::MyName | { public fields } | MISSING DOC

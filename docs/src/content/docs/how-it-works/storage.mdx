@@ -45,8 +45,10 @@ If you delete an attachment's file, fetching that attachment returns `media_not_
 | Sticker jobs (packs, Saved stickers, sends, pack downloads) | unfinished, or not yet in the profile, plus a day | a short receipt; the newest five downloads of each pack keep what adding the pack again needs to reuse the file |
 | Voice note audio | until the profile holds the same audio | read from the profile |
 | Group and contact changes, recalls | unfinished, or not yet in the profile, plus a day | a short receipt, for 365 days |
-| Duplicate checks for messages and events | 30 days | removed |
-| Raw WeChat replies kept for troubleshooting | 7 days | removed |
+| Sign-in QR images | the sign-in attempt is running | removed when sign-in finishes or is cancelled, or after a restart |
+| Sign-in idempotency keys (`POST /login-attempts`) | 7 days, or while the sign-in attempt is running | removed; reusing the same `Idempotency-Key` later starts a new sign-in |
+| Duplicate checks and sync progress markers (messages, contacts, groups, events) | 30 days, or while the related update is unfinished | removed |
+| Raw WeChat replies and applied sync commands | 7 days, or while their batch or update is unfinished | removed; skipped commands and recall commands stay |
 | Attachments never downloaded, except voice notes | 7 days, or while a download is queued | removed; listing the message's media again brings them back |
 | Sticker store previews (pack icons, covers and sticker thumbnails) | a day, or while a download is queued or running | removed; browsing the store again lists new ones |
 
@@ -78,7 +80,7 @@ Set `dataDir` in `~/.config/agent-wechat/server/config.toml`, or pass `--data-di
 - **The running daemon reads its owned profile directly.** It reuses read-only database connections and short read transactions. Offline inspection uses private database copies (up to 2 GiB each, 8 GiB in total), so keep `$TMPDIR` on a disk with room, and never point it at the profile.
 - **Unknown profile formats aren't touched.** The daemon checks each database's layout before writing, and stops if it doesn't recognize it. Back up and wait for an update rather than forcing it.
 - **Damaged databases are kept.** If the daemon's own database fails a check, it keeps the original files and a recovery copy alongside.
-- **Starting can leave temporary copies.** Before opening a database that needs an upgrade or wasn't closed cleanly, the daemon checks a copy in a `.sqlite-admission-*` folder beside it. If the daemon is stopped during that check, the folder stays until that database next opens successfully, and is then removed.
+- **Starting can leave temporary copies.** Before opening a database that needs an upgrade or wasn't closed cleanly, the daemon checks a copy in a `.sqlite-admission-*` folder beside it, so that disk needs free space for about twice the database's size. If the daemon is stopped during that check, the folder stays until the daemon next checks that database, which removes it before copying again. A folder left while the daemon was already opening the database stays until a start succeeds.
 - **Older data folders are converted after start.** Earlier versions kept every attachment inside `control.sqlite`. The daemon moves them out in the background, deletes files nothing refers to, and then shrinks the database. Until that finishes, the folder can briefly need extra space for the attachments the profile doesn't hold.
 - **Back up before upgrading.** An upgrade can change the data folder's format, and an older `wx` can't open a folder a newer one has upgraded. After that, cleanup permanently removes finished records from `control.sqlite`. To go back to an older version, restore the backup you made before upgrading.
 - **Recall markers live in the data folder.** A profile export doesn't include them.

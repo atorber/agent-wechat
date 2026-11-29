@@ -1,5 +1,8 @@
 //! Bounded native CDN transport. This uses the observed HTTP carrier on port 443,
 //! not HTTPS. Media encryption and advertised size/digests are checked separately.
+// This module defines or still uses the blocking APIs deprecated in 3.2;
+// 4.0 removes them (#701).
+#![allow(deprecated)]
 use crate::errors::{Service, ServiceRejected};
 use crate::transport::{
     find_transport_error, Clock, HttpMethod, HttpRequest, HttpTransport, TransportError,
@@ -53,16 +56,35 @@ mod channels_video;
 pub use channels_video::*;
 #[path = "sticker.rs"]
 mod sticker;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sticker::public_ip;
 pub use sticker::*;
 #[path = "tp_media.rs"]
 mod tp_media;
 pub use tp_media::*;
 #[path = "upload_source.rs"]
 mod upload_source;
+#[cfg(not(target_arch = "wasm32"))]
+pub use upload_source::FileUploadSource;
 use upload_source::UploadRef;
 pub use upload_source::{
     AsyncDownloadSink, AsyncUploadSource, PreparedAsyncUpload, PreparedFileUpload,
 };
+
+/// Name a standalone download's transport failure with that downloader's own
+/// error codes: an oversized body, a refused destination, or anything else.
+pub(crate) fn download_failure(
+    error: &anyhow::Error,
+    too_large: &'static str,
+    not_public: &'static str,
+    failed: &'static str,
+) -> anyhow::Error {
+    match find_transport_error(error) {
+        Some(TransportError::ResponseTooLarge) => anyhow::anyhow!(too_large),
+        Some(TransportError::DestinationNotAllowed) => anyhow::anyhow!(not_public),
+        _ => anyhow::anyhow!(failed),
+    }
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct CdnLocation {
@@ -346,6 +368,11 @@ pub struct MediaDescriptor {
     pub quality: MediaQuality,
     pub expected_bytes: Option<u64>,
     pub expected_md5: Option<String>,
+    /// Whether a mismatch with `expected_bytes` fails the download. For
+    /// `MediaQuality::Original` and `MediaQuality::Video`, a non-strict
+    /// descriptor still enforces `expected_bytes` unless the CDN reply
+    /// explicitly identifies a server-selected or transcoded representation
+    /// (`rsppicformat=1`, `substituteftype=1`, JPEG SOI prefix for images).
     pub strict_size: bool,
     pub expires_at: Option<u64>,
 }
@@ -1060,11 +1087,16 @@ impl<'a> AsyncCdnSession<'a> {
                         error,
                         prefer_failover: true,
                     },
-                    Some(TransportError::Timeout) => PostAttemptError::Retryable {
-                        error,
-                        prefer_failover: false,
-                    },
-                    Some(TransportError::ResponseTooLarge) | None => PostAttemptError::Fatal(error),
+                    Some(TransportError::Timeout | TransportError::Interrupted) => {
+                        PostAttemptError::Retryable {
+                            error,
+                            prefer_failover: false,
+                        }
+                    }
+                    Some(
+                        TransportError::ResponseTooLarge | TransportError::DestinationNotAllowed,
+                    )
+                    | None => PostAttemptError::Fatal(error),
                 })?;
         let status = response.status;
         if status != 200 {
@@ -1224,6 +1256,10 @@ impl CdnClient {
         AsyncCdnSession::new(self, endpoints, RetryPolicy::DEFAULT, http, clock)
     }
     /// Download and decrypt one bounded CDN media object into memory.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::download_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn download(&self, descriptor: &MediaDescriptor) -> Result<DownloadedMedia> {
         self.download_with_progress(descriptor, |_, _| Ok(()))
@@ -1241,6 +1277,10 @@ impl CdnClient {
     }
     /// Download and decrypt one bounded CDN media object into memory while
     /// reporting cumulative ciphertext progress before each chunk.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::download_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn download_with_progress(
         &self,
@@ -1285,6 +1325,10 @@ impl CdnClient {
     /// is never held in memory. Every check [`Self::download_with_progress`]
     /// makes is made on the returned receipt. Until this returns `Ok`, the
     /// bytes in `sink` are unverified: on an error the caller must discard them.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::download_to_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn download_to_with_progress(
         &self,
@@ -1330,6 +1374,10 @@ impl CdnClient {
     /// for the object; it correlates requests and is not a credential. Only
     /// whole-file descriptors are accepted; the downloaded bytes get the same
     /// size and integrity checks as an ordinary file download.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::download_storage_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn download_storage_with_progress(
         &self,
@@ -1375,6 +1423,10 @@ impl CdnClient {
     /// Download an incoming voice note over CDN (`POST /download` with `filetype = 15`),
     /// bounded to [`MAX_VOICE_CDN_BYTES`] (16 MiB) and tolerating transcoded length
     /// differences from `expected_bytes`.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::download_voice_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn download_voice_with_progress(
         &self,
@@ -1553,6 +1605,10 @@ impl CdnClient {
         state.into_receipt()
     }
     /// Upload one prepared in-memory media object to WeChat CDN.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::upload_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload(&self, prepared: &PreparedUpload) -> Result<UploadedMedia> {
         self.upload_with_progress(prepared, |_, _| Ok(()))
@@ -1570,6 +1626,10 @@ impl CdnClient {
     }
     /// Upload one prepared in-memory media object to WeChat CDN while reporting
     /// cumulative encrypted bytes sent before each chunk.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::upload_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_with_progress(
         &self,
@@ -1598,6 +1658,10 @@ impl CdnClient {
     }
     /// [`Self::upload_with_progress`] for an upload read from a file in steps.
     /// The requests are the same as for the equivalent in-memory upload.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::upload_source_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_file_with_progress(
         &self,
@@ -1710,6 +1774,8 @@ struct DownloadState<'a> {
     decryptor: Aes128EcbDecryptor,
     plain: zeroize::Zeroizing<Vec<u8>>,
     plaintext_bytes: usize,
+    plaintext_prefix: [u8; 3],
+    plaintext_prefix_len: usize,
     plaintext_md5: Md5Hasher,
     plaintext_sha256: Sha256Hasher,
     substituted_filetype: Option<u32>,
@@ -1817,6 +1883,8 @@ impl<'a> DownloadState<'a> {
             decryptor: Aes128EcbDecryptor::new(&descriptor.aes_key)?,
             plain: zeroize::Zeroizing::new(vec![]),
             plaintext_bytes: 0,
+            plaintext_prefix: [0; 3],
+            plaintext_prefix_len: 0,
             plaintext_md5: Md5Hasher::new()?,
             plaintext_sha256: Sha256Hasher::new()?,
             substituted_filetype: None,
@@ -2007,6 +2075,7 @@ impl<'a> DownloadState<'a> {
             self.plaintext_bytes <= self.plaintext_limit,
             "Decoded CDN body too large"
         );
+        self.record_plaintext_prefix(count);
         self.plaintext_md5.update(&self.plain[..count])?;
         self.plaintext_sha256.update(&self.plain[..count])?;
         if !self.large {
@@ -2046,9 +2115,21 @@ impl<'a> DownloadState<'a> {
             self.plaintext_bytes <= self.plaintext_limit,
             "Decoded CDN body too large"
         );
+        self.record_plaintext_prefix(count);
         self.plaintext_md5.update(&self.plain[..count])?;
         self.plaintext_sha256.update(&self.plain[..count])?;
         Ok(count)
+    }
+
+    fn record_plaintext_prefix(&mut self, count: usize) {
+        let need = self.plaintext_prefix.len() - self.plaintext_prefix_len;
+        if need == 0 || count == 0 {
+            return;
+        }
+        let take = need.min(count);
+        self.plaintext_prefix[self.plaintext_prefix_len..self.plaintext_prefix_len + take]
+            .copy_from_slice(&self.plain[..take]);
+        self.plaintext_prefix_len += take;
     }
 
     fn into_receipt(mut self) -> Result<DownloadReceipt> {
@@ -2056,12 +2137,22 @@ impl<'a> DownloadState<'a> {
             .descriptor
             .expected_bytes
             .map(|n| n == self.plaintext_bytes as u64);
+        let transcoded_original_jpeg = self.descriptor.quality == MediaQuality::Original
+            && !self.descriptor.strict_size
+            && self.picture_format == Some(1)
+            && self.substituted_filetype == Some(1)
+            && self.plaintext_prefix_len == 3
+            && self.plaintext_prefix == [0xff, 0xd8, 0xff];
         // Normal-video plans are no longer strict so that a selected copy can be accepted, but
         // a video reply the CDN did not mark as selected must still match the advertised size.
+        // Non-strict Original image plans similarly allow size divergence only for an explicit
+        // CDN-transcoded JPEG response (`rsppicformat=1`, `substituteftype=1`, JPEG SOI prefix).
         let size_rejected = self.video_selected_response != Some(true)
             && (self.strict_transfer
                 || self.descriptor.strict_size
-                || self.descriptor.quality == MediaQuality::Video)
+                || self.descriptor.quality == MediaQuality::Video
+                || (self.descriptor.quality == MediaQuality::Original
+                    && !transcoded_original_jpeg))
             && size_matches == Some(false);
         let digest = hex::encode(self.plaintext_md5.finish()?);
         let digest_matches = self.descriptor.expected_md5.as_ref().map(|expected| {
@@ -2099,7 +2190,7 @@ impl<'a> DownloadState<'a> {
         } else {
             ensure!(!size_rejected, "Advertised media size mismatch");
             ensure!(
-                digest_matches != Some(false),
+                transcoded_original_jpeg || digest_matches != Some(false),
                 "Advertised media checksum mismatch"
             );
         }
@@ -2879,6 +2970,10 @@ fn uploaded_variant(
 }
 impl CdnClient {
     /// Upload an image's prepared copies (standard, thumbnail, and optional original).
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::upload_image_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_image(&self, p: &PreparedImageUpload) -> Result<UploadedImage> {
         self.upload_image_with_progress(p, |_, _| Ok(()))
@@ -2896,6 +2991,10 @@ impl CdnClient {
     }
     /// Upload an image's original, standard and thumbnail copies, reporting the encrypted bytes
     /// of the original sent so far and their total before each request.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::upload_image_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_image_with_progress(
         &self,
@@ -3007,6 +3106,10 @@ impl CdnClient {
         })
     }
     /// Upload a video's prepared playback, thumbnail, and optional original copies.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::upload_video_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_video(&self, p: &PreparedVideoUpload) -> Result<UploadedVideo> {
         self.upload_video_with_progress(p, |_, _| Ok(()))
@@ -3023,6 +3126,10 @@ impl CdnClient {
             .await
     }
     /// Upload a video's prepared copies while reporting cumulative encrypted bytes sent.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `CdnClient::upload_video_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_video_with_progress(
         &self,
@@ -4490,6 +4597,137 @@ mod tests {
         assert_eq!(error.to_string(), "Advertised media size mismatch");
     }
     #[test]
+    fn transcoded_original_image_without_raw_metadata_succeeds_when_not_strict() {
+        let key = [0x42u8; 16];
+        let mut raw = vec![0xff, 0xd8, 0xff, 0xe0];
+        raw.extend((0..12_341usize).map(|i| (i % 251) as u8));
+        let ciphertext = ecb_encrypt(&raw, &key).unwrap();
+        let advertised_heic_len = 4_800u64;
+        let advertised_heic_md5 = "11111111111111111111111111111111".to_string();
+        assert_ne!(hex::encode(md5(&raw)), advertised_heic_md5);
+        let mut descriptor = MediaDescriptor {
+            file_id: "305f020100044b3049020100020400000001".into(),
+            aes_key: key.to_vec(),
+            quality: MediaQuality::Original,
+            expected_bytes: Some(advertised_heic_len),
+            expected_md5: Some(advertised_heic_md5),
+            strict_size: false,
+            expires_at: None,
+        };
+
+        let make_reply = |fields: &CdnFields,
+                          desc: &MediaDescriptor,
+                          ct: &[u8],
+                          rsp_fmt: Option<i64>,
+                          sub_ftype: Option<i64>|
+         -> Result<CdnFields> {
+            let mut reply = download_reply(fields, desc, ct);
+            for (k, v) in [
+                ("ver", 0i64),
+                ("istrans", 999),
+                ("videoformat", 0),
+                ("backsrcnum", 0),
+            ] {
+                put(&mut reply, k, v);
+            }
+            if let Some(v) = rsp_fmt {
+                put(&mut reply, "rsppicformat", v);
+            }
+            if let Some(v) = sub_ftype {
+                put(&mut reply, "substituteftype", v);
+            }
+            reply.remove("rawfilesize");
+            reply.remove("rawfilemd5");
+            Ok(reply)
+        };
+
+        let downloaded = client()
+            .download_with_transport(
+                &descriptor,
+                |_, _| Ok(()),
+                |_, fields| {
+                    assert_eq!(integer(fields, "filetype")?, 1);
+                    assert_eq!(integer(fields, "downpicformat")?, 1);
+                    make_reply(fields, &descriptor, &ciphertext, Some(1), Some(1))
+                },
+            )
+            .unwrap();
+        assert_eq!(downloaded.bytes, raw);
+        assert_eq!(downloaded.advertised_size_matches, Some(false));
+        assert_eq!(downloaded.picture_format, Some(1));
+        assert_eq!(downloaded.substituted_filetype, Some(1));
+
+        // Omitted or downgraded substituteftype / rsppicformat still enforces size and checksum.
+        for (rsp_fmt, sub_ftype) in [
+            (Some(1), None),
+            (Some(1), Some(2)),
+            (None, Some(1)),
+            (Some(2), Some(1)),
+        ] {
+            let err = client()
+                .download_with_transport(
+                    &descriptor,
+                    |_, _| Ok(()),
+                    |_, fields| make_reply(fields, &descriptor, &ciphertext, rsp_fmt, sub_ftype),
+                )
+                .err()
+                .expect("unconfirmed transcoded reply must fail size check");
+            assert_eq!(err.to_string(), "Advertised media size mismatch");
+
+            let mut same_size = descriptor.clone();
+            same_size.expected_bytes = Some(raw.len() as u64);
+            let md5_err = client()
+                .download_with_transport(
+                    &same_size,
+                    |_, _| Ok(()),
+                    |_, fields| make_reply(fields, &same_size, &ciphertext, rsp_fmt, sub_ftype),
+                )
+                .err()
+                .expect("unconfirmed same-size reply must fail checksum");
+            assert_eq!(md5_err.to_string(), "Advertised media checksum mismatch");
+        }
+
+        // Non-JPEG payloads (e.g. PNG) still enforce size and expected_md5 even with rsppicformat=1.
+        let mut png_raw = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png_raw.extend((0..4_000usize).map(|i| (i % 251) as u8));
+        let png_ct = ecb_encrypt(&png_raw, &key).unwrap();
+        let png_err = client()
+            .download_with_transport(
+                &descriptor,
+                |_, _| Ok(()),
+                |_, fields| make_reply(fields, &descriptor, &png_ct, Some(1), Some(1)),
+            )
+            .err()
+            .expect("non-JPEG original with mismatched size must fail");
+        assert_eq!(png_err.to_string(), "Advertised media size mismatch");
+        let mut png_same_size = descriptor.clone();
+        png_same_size.expected_bytes = Some(png_raw.len() as u64);
+        let png_md5_err = client()
+            .download_with_transport(
+                &png_same_size,
+                |_, _| Ok(()),
+                |_, fields| make_reply(fields, &png_same_size, &png_ct, Some(1), Some(1)),
+            )
+            .err()
+            .expect("non-JPEG original with mismatched MD5 must fail");
+        assert_eq!(
+            png_md5_err.to_string(),
+            "Advertised media checksum mismatch"
+        );
+
+        // Strict descriptors still reject size divergence even for a transcoded JPEG reply.
+        descriptor.strict_size = true;
+        let size_err = client()
+            .download_with_transport(
+                &descriptor,
+                |_, _| Ok(()),
+                |_, fields| make_reply(fields, &descriptor, &ciphertext, Some(1), Some(1)),
+            )
+            .err()
+            .expect("strict original download must fail");
+        assert_eq!(size_err.to_string(), "Advertised media size mismatch");
+    }
+    #[test]
     fn video_limits_admit_sizes_above_the_former_50_mib_bound() {
         assert_eq!(MAX_VIDEO_DOWNLOAD_BYTES, 536_870_912);
         assert_eq!(wechat_media::MAX_VIDEO_SOURCE_BYTES, 536_870_912);
@@ -5800,6 +6038,65 @@ mod tests {
             .unwrap();
         assert_eq!(err.to_string(), "media_cancelled");
         assert_eq!(fence_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn async_cdn_retries_the_same_address_after_an_interrupted_reply() {
+        let cdn = CdnClient::new(
+            CdnConfig {
+                version: 1,
+                uin: 12345,
+                client_version: 456,
+                client_os_type: "synthetic-client".into(),
+                auth_key: b"synthetic-auth".to_vec(),
+                server_ips: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
+                front_id: 0,
+                location: None,
+            },
+            Duration::from_secs(25),
+        )
+        .unwrap();
+        let (descriptor, raw, ciphertext) =
+            download_fixture(UPLOAD_CHUNK + 200, MediaQuality::File);
+        let clock = RecordingClock::new(1_700_000_000);
+        for (failure, expected) in [
+            // A connection dropped after an earlier success: retry this address once.
+            (
+                TransportError::Interrupted,
+                ["1.1.1.1", "1.1.1.1", "1.1.1.1"],
+            ),
+            // No connection at all: move to the next address.
+            (
+                TransportError::Disconnected,
+                ["1.1.1.1", "1.1.1.1", "8.8.8.8"],
+            ),
+        ] {
+            let attempts = std::sync::atomic::AtomicUsize::new(0);
+            let seen_hosts = std::sync::Mutex::new(Vec::new());
+            let http = FnHttp(|req: HttpRequest| {
+                seen_hosts
+                    .lock()
+                    .unwrap()
+                    .push(req.url.host_str().unwrap().to_owned());
+                if attempts.fetch_add(1, Ordering::AcqRel) == 1 {
+                    return Err(failure.into());
+                }
+                let fields = unpack_cdn(&req.body)?;
+                let reply = download_reply(&fields, &descriptor, &ciphertext);
+                Ok(crate::transport::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: pack_cdn(&reply)?,
+                })
+            });
+            let fresh = CdnClient::new(cdn.config.clone(), Duration::from_secs(25)).unwrap();
+            let downloaded = fresh
+                .download_async(&descriptor, &http, &clock)
+                .await
+                .unwrap();
+            assert_eq!(downloaded.bytes, raw);
+            assert_eq!(*seen_hosts.lock().unwrap(), expected, "{failure:?}");
+        }
     }
 
     #[tokio::test]

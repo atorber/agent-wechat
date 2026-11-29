@@ -42,12 +42,13 @@ use wechat_calls::session::{
 };
 use wechat_protocol::{
     calls::{
-        app_session::AppAuthority,
+        app_session::{AppAuthority, AppSession},
         audio_packet::MediaEpoch,
         host_policy::{
             is_reject_request, is_teardown_request, selected_policy, CallHostPolicy, CallHostRoute,
         },
         personal::CallMediaMode,
+        relay::{RelayEpoch, RelayTarget},
         voice_offer::{VideoOfferOptions, VoiceOffer},
     },
     crypto, AccountState,
@@ -69,8 +70,9 @@ use wechat_protocol::NativeOptions;
 mod conference;
 mod incoming;
 mod media;
-use media::run as run_media;
-use wechat_calls::native_media::SubmissionGate as SendAdmission;
+use wechat_calls::native_media::{
+    preconnect_relay, PreconnectedRelay, SubmissionGate as SendAdmission,
+};
 mod transport_state;
 #[cfg(test)]
 mod transport_tests;
@@ -128,9 +130,74 @@ struct Inner {
     config: NativeCallConfig,
     active: Mutex<Option<Arc<Worker>>>,
     conferences: Mutex<BTreeMap<(String, String), Arc<conference::Pending>>>,
+    app_sessions: Mutex<BTreeMap<String, CachedAppSession>>,
     #[cfg(test)]
     test_io: Option<Arc<dyn TestCallIo>>,
 }
+const APP_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+
+struct CachedAppSession {
+    session: AppSession,
+    cached_at: Instant,
+    cached_at_wall: SystemTime,
+    lease: CallAuthorityLease,
+}
+
+impl CachedAppSession {
+    fn current(&self) -> bool {
+        self.lease.current()
+            && self.cached_at.elapsed() < APP_SESSION_TTL
+            && self
+                .cached_at_wall
+                .elapsed()
+                .is_ok_and(|elapsed| elapsed < APP_SESSION_TTL)
+    }
+}
+
+impl Inner {
+    fn cached_app_session(&self, account: &str, authority: AppAuthority) -> Option<AppSession> {
+        let mut sessions = self.app_sessions.lock().ok()?;
+        sessions.retain(|_, cached| cached.current());
+        if let Some(cached) = sessions.get(account) {
+            if cached.session.validate_authority(authority).is_ok() {
+                return Some(cached.session.clone());
+            }
+            sessions.remove(account);
+        }
+        None
+    }
+
+    fn store_app_session(&self, lease: &CallAuthorityLease, session: AppSession) {
+        if let Ok(mut sessions) = self.app_sessions.lock() {
+            if lease.current() {
+                sessions.insert(
+                    lease.authority().account_id.clone(),
+                    CachedAppSession {
+                        session,
+                        cached_at: Instant::now(),
+                        cached_at_wall: SystemTime::now(),
+                        lease: lease.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn invalidate_app_session(&self, account: &str) {
+        if let Ok(mut sessions) = self.app_sessions.lock() {
+            sessions.remove(account);
+        }
+    }
+
+    fn invalidate_app_session_on_error<T>(&self, account: &str, result: Result<T>) -> Result<T> {
+        result.inspect_err(|error| {
+            if !error.is::<CallRpcNotSubmitted>() && !error.is::<UnsupportedCallMedia>() {
+                self.invalidate_app_session(account);
+            }
+        })
+    }
+}
+
 struct Worker {
     identity: CallIdentity,
     peer_id: String,
@@ -292,6 +359,7 @@ impl NativeCallBackend {
                 config: NativeCallConfig::default(),
                 active: Mutex::new(None),
                 conferences: Mutex::new(BTreeMap::new()),
+                app_sessions: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 test_io: None,
             }),
@@ -346,9 +414,6 @@ impl CallBackend for NativeCallBackend {
             }
             worker.muted.store(muted, Ordering::Release);
             if !worker.is_conference() {
-                if worker.call_type != CallType::Video {
-                    return Ok(());
-                }
                 let (reply, received) = oneshot::channel();
                 {
                     let mut commands = worker
@@ -447,8 +512,14 @@ impl CallBackend for NativeCallBackend {
     }
     fn authority(&self, account: &str) -> Option<AccountAuthority> {
         let core = self.inner.core.upgrade()?;
-        let lease = core.cached_call_authority(account)?;
-        lease.current().then(|| lease.authority().clone())
+        let authority = core
+            .cached_call_authority(account)
+            .filter(CallAuthorityLease::current)
+            .map(|lease| lease.authority().clone());
+        if authority.is_none() {
+            self.inner.invalidate_app_session(account);
+        }
+        authority
     }
     fn capabilities(&self, account: &str) -> CallCapabilities {
         let authorized = self.authority(account).is_some();
@@ -647,7 +718,7 @@ impl CallBackend for NativeCallBackend {
         let inner = self.inner.clone();
         Box::pin(async move {
             let worker = active(&inner, &request.identity)?;
-            if !worker.current()
+            if !worker.authorized()
                 || !request.is_current()
                 || request.generation != worker.generation.load(Ordering::Acquire)
             {
@@ -656,13 +727,27 @@ impl CallBackend for NativeCallBackend {
             if request.format != CallAudioFormat::default() || request.samples.len() != 320 {
                 return Err(service_error(CallErrorCode::InvalidRequest));
             }
-            worker
-                .audio
-                .try_send(QueuedAudio {
-                    request,
-                    queued: Instant::now(),
-                })
-                .map_err(|_| service_error(CallErrorCode::Capacity))?;
+            if worker.media_stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match worker.audio.try_send(QueuedAudio {
+                request,
+                queued: Instant::now(),
+            }) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    // Media worker already exited or is exiting while authority is still valid;
+                    // absorb late PCM until the control actor finishes Ending/Ended teardown
+                    // instead of dropping the control client prematurely.
+                    if worker.authorized() {
+                        return Ok(());
+                    }
+                    return Err(service_error(CallErrorCode::Stale));
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    return Err(service_error(CallErrorCode::Capacity));
+                }
+            }
             worker
                 .metrics
                 .tx_enqueued_frames
@@ -687,23 +772,33 @@ impl CallBackend for NativeCallBackend {
         let inner = self.inner.clone();
         Box::pin(async move {
             let worker = active(&inner, &request.identity)?;
-            if !worker.current()
+            if !worker.authorized()
                 || !request.is_current()
                 || request.generation != worker.video_generation.load(Ordering::Acquire)
             {
                 return Err(service_error(CallErrorCode::Stale));
             }
-            if !worker.camera_enabled.load(Ordering::Acquire) {
+            if !worker.camera_enabled.load(Ordering::Acquire)
+                || worker.media_stop.load(Ordering::Acquire)
+            {
                 return Ok(());
             }
-            worker
-                .video
-                .try_send(QueuedVideo {
-                    request,
-                    queued: Instant::now(),
-                })
-                .map_err(|_| service_error(CallErrorCode::Capacity))?;
-            Ok(())
+            match worker.video.try_send(QueuedVideo {
+                request,
+                queued: Instant::now(),
+            }) {
+                Ok(()) => Ok(()),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    if worker.authorized() {
+                        Ok(())
+                    } else {
+                        Err(service_error(CallErrorCode::Stale))
+                    }
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    Err(service_error(CallErrorCode::Capacity))
+                }
+            }
         })
     }
     fn clear_video(&self, identity: CallIdentity, generation: u32) -> BackendFuture<()> {
@@ -805,6 +900,7 @@ async fn stop_inner(
     worker.wait().await
 }
 
+#[derive(Clone)]
 enum ControlAdmission {
     Owner(BackendSink),
     Incoming(crate::calls::notifications::IncomingGuard),
@@ -854,95 +950,114 @@ impl FencedTransport {
     fn pre_answer_poll(&self, route: CallHostRoute) -> bool {
         route == CallHostRoute::LiveSync && matches!(self.admission, ControlAdmission::Incoming(_))
     }
-    fn wait_for_conference_sync<T>(
-        &self,
-        exchange: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        self.runtime.block_on(async {
-            tokio::pin!(exchange);
-            let mut stop_check = tokio::time::interval(Duration::from_millis(20));
-            loop {
-                tokio::select! {
-                    biased;
-                    reply = &mut exchange => return reply,
-                    _ = stop_check.tick() => {
-                        if !self.worker.current()
-                            || self.worker.stop.load(Ordering::Acquire)
-                            || (self.worker.joined_commands_ready.load(Ordering::Acquire)
-                                && self.worker.has_commands())
-                        {
-                            return Err(CallLiveSyncInterrupted.into());
-                        }
-                    }
-                }
-            }
+    /// Resolves when a joined conference should stop its live-sync poll.
+    fn conference_interrupt(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        live_sync_interrupt(self.worker.clone(), |worker| worker.has_commands())
+    }
+    /// Resolves when a direct video call should stop its live-sync poll.
+    fn direct_interrupt(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        live_sync_interrupt(self.worker.clone(), |worker| {
+            worker.has_direct_commands() || worker.initial_camera_off_due()
         })
     }
-    fn wait_for_direct_sync<T>(
-        &self,
-        exchange: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        self.runtime.block_on(async {
-            tokio::pin!(exchange);
-            let mut stop_check = tokio::time::interval(Duration::from_millis(20));
-            loop {
-                tokio::select! {
-                    biased;
-                    reply = &mut exchange => return reply,
-                    _ = stop_check.tick() => {
-                        if !self.worker.current()
-                            || self.worker.stop.load(Ordering::Acquire)
-                            || (self.worker.joined_commands_ready.load(Ordering::Acquire)
-                                && (self.worker.has_direct_commands()
-                                    || self.worker.initial_camera_off_due()))
-                        {
-                            return Err(CallLiveSyncInterrupted.into());
-                        }
-                    }
-                }
-            }
-        })
-    }
-    fn wait_for_incoming_sync<T>(
-        &self,
-        exchange: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
+    /// Resolves when an answer is queued for a ringing incoming call.
+    fn incoming_interrupt(&self) -> Result<impl std::future::Future<Output = ()> + Send + 'static> {
         let mailbox = self
             .worker
             .incoming
-            .as_ref()
+            .clone()
             .context("Incoming mailbox missing")?;
+        Ok(async move {
+            mailbox.answer_queued.notified().await;
+            // Let a reply that is already ready win, as it did before.
+            tokio::task::yield_now().await;
+        })
+    }
+    #[cfg(test)]
+    fn wait_for_interrupt<T>(
+        &self,
+        exchange: impl std::future::Future<Output = Result<T>>,
+        interrupt: impl std::future::Future<Output = ()>,
+    ) -> Result<T> {
         self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 reply = exchange => reply,
-                _ = mailbox.answer_queued.notified() => Err(CallLiveSyncInterrupted.into()),
+                () = interrupt => Err(CallLiveSyncInterrupted.into()),
             }
         })
     }
-    fn admits(&self, teardown: bool, rejecting: bool) -> bool {
-        if teardown {
-            return true;
-        }
-        if self
-            .worker
-            .incoming
-            .as_ref()
-            .is_some_and(|mailbox| mailbox.cancellation_pending())
-        {
-            return false;
-        }
-        if rejecting {
-            return self.admission.terminal_current();
-        }
-        self.admission.nonterminal_current() && self.worker.authorized()
+    #[cfg(test)]
+    fn wait_for_conference_sync<T>(
+        &self,
+        exchange: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.wait_for_interrupt(exchange, self.conference_interrupt())
     }
+    #[cfg(test)]
+    fn wait_for_direct_sync<T>(
+        &self,
+        exchange: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.wait_for_interrupt(exchange, self.direct_interrupt())
+    }
+    #[cfg(test)]
+    fn wait_for_incoming_sync<T>(
+        &self,
+        exchange: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.wait_for_interrupt(exchange, self.incoming_interrupt()?)
+    }
+    fn admits(&self, teardown: bool, rejecting: bool) -> bool {
+        admission_open(&self.worker, &self.admission, teardown, rejecting)
+    }
+}
+
+/// Resolves when the worker stops, loses authority, or (once joined) has
+/// `pending` commands to send, checked every 20 ms. It yields once before
+/// resolving so a live-sync reply that is already ready still wins.
+async fn live_sync_interrupt(worker: Arc<Worker>, pending: fn(&Worker) -> bool) {
+    let mut stop_check = tokio::time::interval(Duration::from_millis(20));
+    loop {
+        stop_check.tick().await;
+        if !worker.current()
+            || worker.stop.load(Ordering::Acquire)
+            || (worker.joined_commands_ready.load(Ordering::Acquire) && pending(&worker))
+        {
+            tokio::task::yield_now().await;
+            return;
+        }
+    }
+}
+
+/// Whether a call request may still be submitted under `admission`.
+fn admission_open(
+    worker: &Worker,
+    admission: &ControlAdmission,
+    teardown: bool,
+    rejecting: bool,
+) -> bool {
+    if teardown {
+        return true;
+    }
+    if worker
+        .incoming
+        .as_ref()
+        .is_some_and(|mailbox| mailbox.cancellation_pending())
+    {
+        return false;
+    }
+    if rejecting {
+        return admission.terminal_current();
+    }
+    admission.nonterminal_current() && worker.authorized()
 }
 impl FencedTransport {
     /// Operational evidence is independent of account-state adoption. In
     /// particular a valid reply survives a later writer/authority failure.
     fn retain_host_result(
-        &self,
+        account: &str,
+        call_id: &str,
         core: &Core,
         action: &str,
         route: CallHostRoute,
@@ -951,11 +1066,11 @@ impl FencedTransport {
     ) -> Result<()> {
         match result {
             Ok(reply) => {
-                let label = format!("call-reply:{}:{action}", self.call_id);
-                let encrypted = core.vault.seal(&self.account, &label, reply)?;
+                let label = format!("call-reply:{}:{action}", call_id);
+                let encrypted = core.vault.seal(account, &label, reply)?;
                 core.store.finish_call_action(
-                    &self.account,
-                    &self.call_id,
+                    account,
+                    call_id,
                     action,
                     "received",
                     Some(&encrypted),
@@ -965,7 +1080,7 @@ impl FencedTransport {
             Err(error) => {
                 let local_stop = error.is::<CallRpcNotSubmitted>() && !handed_off;
                 if local_stop {
-                    core.store.put_runtime(&self.account,&format!("call-host-diagnostic:{}:{action}",self.call_id),&serde_json::to_vec(&serde_json::json!({"cgi":route.command(),"stage":"presubmit","code":"admission_revoked","mayHaveSubmitted":false}))?)?;
+                    core.store.put_runtime(account,&format!("call-host-diagnostic:{}:{action}",call_id),&serde_json::to_vec(&serde_json::json!({"cgi":route.command(),"stage":"presubmit","code":"admission_revoked","mayHaveSubmitted":false}))?)?;
                 }
                 if let Some(error) =
                     error.downcast_ref::<wechat_protocol::calls::host_transport::CallHostRpcError>()
@@ -974,48 +1089,78 @@ impl FencedTransport {
                         &serde_json::json!({"cgi":route.command(),"stage":error.stage.as_str(),"code":error.code,"value":error.value,"cryptoStep":error.crypto_step,"mayHaveSubmitted":handed_off || error.may_have_submitted()}),
                     )?;
                     core.store.put_runtime(
-                        &self.account,
-                        &format!("call-host-diagnostic:{}:{action}", self.call_id),
+                        account,
+                        &format!("call-host-diagnostic:{}:{action}", call_id),
                         &diagnostic,
                     )?;
                 }
                 if local_stop {
-                    core.store.finish_call_action_not_submitted(
-                        &self.account,
-                        &self.call_id,
-                        action,
-                    )?;
+                    core.store
+                        .finish_call_action_not_submitted(account, call_id, action)?;
                     return Ok(());
                 }
                 if route == CallHostRoute::LiveSync {
                     // Missing a read-only poll reply cannot revoke the known
                     // room's separately fenced cleanup. Retain its uncertainty
                     // without acknowledging it or granting a retry.
-                    core.store.finish_interrupted_live_sync(
-                        &self.account,
-                        &self.call_id,
-                        action,
-                    )?;
+                    core.store
+                        .finish_interrupted_live_sync(account, call_id, action)?;
                     return Ok(());
                 }
-                core.store.finish_call_action(
-                    &self.account,
-                    &self.call_id,
-                    action,
-                    "needs_review",
-                    None,
-                )?;
+                core.store
+                    .finish_call_action(account, call_id, action, "needs_review", None)?;
                 Ok(())
             }
         }
     }
 }
+fn call_timing_enabled() -> bool {
+    std::env::var("WX_CALL_TIMING").as_deref() == Ok("1")
+}
+
+struct RpcTiming {
+    started: Instant,
+    exchange_started: Option<Instant>,
+    exchange_finished: Option<Instant>,
+    lock2_started: Option<Instant>,
+}
+
 impl PersonalTransport for FencedTransport {
     fn call_rpc(
         &self,
         state: &mut AccountState,
         route: CallHostRoute,
         request: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut timing = call_timing_enabled().then(|| RpcTiming {
+            started: Instant::now(),
+            exchange_started: None,
+            exchange_finished: None,
+            lock2_started: None,
+        });
+        let result = self.call_rpc_inner(state, route, request, &mut timing);
+        if let Some(t) = timing {
+            let end = Instant::now();
+            eprintln!(
+                "[wechat-call-timing] rpc route={route:?} lock1={}ms exchange={}ms lock2={}ms total={}ms ok={}",
+                t.exchange_started.unwrap_or(end).duration_since(t.started).as_millis(),
+                t.exchange_started.map_or(0, |start| t.exchange_finished.unwrap_or(end).duration_since(start).as_millis()),
+                t.lock2_started.map_or(0, |start| end.duration_since(start).as_millis()),
+                end.duration_since(t.started).as_millis(),
+                result.is_ok(),
+            );
+        }
+        result
+    }
+}
+
+impl FencedTransport {
+    fn call_rpc_inner(
+        &self,
+        state: &mut AccountState,
+        route: CallHostRoute,
+        request: &[u8],
+        timing: &mut Option<RpcTiming>,
     ) -> Result<Vec<u8>> {
         let core = self.core.upgrade().context("Call core closed")?;
         let guard = self.runtime.block_on(core.lock_account(&self.account))?;
@@ -1063,6 +1208,14 @@ impl PersonalTransport for FencedTransport {
         if !self.admits(teardown, rejecting) {
             return Err(CallRpcNotSubmitted.into());
         }
+        // A pre-answer poll needs the incoming mailbox; check before spending
+        // a call action so a missing one leaves nothing half recorded.
+        #[cfg(not(test))]
+        let incoming = if self.pre_answer_poll(route) {
+            Some(self.incoming_interrupt()?)
+        } else {
+            None
+        };
         let ordinal = self.ordinal.fetch_add(1, Ordering::AcqRel);
         ensure!(ordinal < 4096, "Call action budget exhausted");
         let action = ordinal.to_string();
@@ -1086,30 +1239,42 @@ impl PersonalTransport for FencedTransport {
         // The account writer is not a network-lifetime lock. A fresh owner or
         // account change can now be accepted while this one exchange waits.
         drop(guard);
-        let handed_off = AtomicBool::new(false);
-        let handoff = || {
-            if !self.worker.authorized() || core.stopping.load(Ordering::Acquire) {
-                return Err(CallRpcNotSubmitted.into());
+        if let Some(t) = timing {
+            t.exchange_started = Some(Instant::now());
+        }
+        // The final check runs right before transport handoff, possibly on a
+        // detached task, so it owns what it reads.
+        let handed_off = Arc::new(AtomicBool::new(false));
+        let handoff = {
+            let (worker, admission, core, handed_off) = (
+                self.worker.clone(),
+                self.admission.clone(),
+                core.clone(),
+                handed_off.clone(),
+            );
+            move || {
+                crate::async_bridge::blocking_section(|| {
+                    if !worker.authorized() || core.stopping.load(Ordering::Acquire) {
+                        return Err(CallRpcNotSubmitted.into());
+                    }
+                    if !admission_open(&worker, &admission, teardown, rejecting) {
+                        return Err(CallRpcNotSubmitted.into());
+                    }
+                    if route == CallHostRoute::ConferenceJoin
+                        && !worker
+                            .conference
+                            .as_ref()
+                            .is_some_and(|pending| pending.current())
+                    {
+                        return Err(CallRpcNotSubmitted.into());
+                    }
+                    handed_off.store(true, Ordering::Release);
+                    if !matches!(route, CallHostRoute::AppAuth | CallHostRoute::LiveSync) {
+                        worker.mutations_submitted.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                })
             }
-            if !self.admits(teardown, rejecting) {
-                return Err(CallRpcNotSubmitted.into());
-            }
-            if route == CallHostRoute::ConferenceJoin
-                && !self
-                    .worker
-                    .conference
-                    .as_ref()
-                    .is_some_and(|pending| pending.current())
-            {
-                return Err(CallRpcNotSubmitted.into());
-            }
-            handed_off.store(true, Ordering::Release);
-            if !matches!(route, CallHostRoute::AppAuth | CallHostRoute::LiveSync) {
-                self.worker
-                    .mutations_submitted
-                    .store(true, Ordering::Release);
-            }
-            Ok(())
         };
         // A unit-test build can never fall through into network transport.
         #[cfg(test)]
@@ -1128,42 +1293,70 @@ impl PersonalTransport for FencedTransport {
                 })
         };
         #[cfg(not(test))]
-        let reply_retained = AtomicBool::new(false);
+        let reply_retained = Arc::new(AtomicBool::new(false));
         #[cfg(not(test))]
-        let result = native.request_blocking(|operation| {
-            let retain = |reply: &[u8]| {
-                self.retain_host_result(&core, &action, route, &Ok(reply.to_vec()), true)?;
-                reply_retained.store(true, Ordering::Release);
-                Ok(())
+        let result = {
+            let retain = {
+                let (core, account, call_id, action, retained) = (
+                    core.clone(),
+                    self.account.clone(),
+                    self.call_id.clone(),
+                    action.clone(),
+                    reply_retained.clone(),
+                );
+                move |reply: &[u8]| {
+                    crate::async_bridge::blocking_section(|| {
+                        Self::retain_host_result(
+                            &account,
+                            &call_id,
+                            &core,
+                            &action,
+                            route,
+                            &Ok(reply.to_vec()),
+                            true,
+                        )
+                    })?;
+                    retained.store(true, Ordering::Release);
+                    Ok(())
+                }
             };
-            if self.pre_answer_poll(route) {
-                operation.call_live_sync(
-                    request,
-                    self.timeout,
-                    handoff,
-                    |exchange| self.wait_for_incoming_sync(exchange),
-                    retain,
-                )
-            } else if route == CallHostRoute::LiveSync && self.worker.is_conference() {
-                operation.call_live_sync(
-                    request,
-                    Duration::from_secs(60),
-                    handoff,
-                    |exchange| self.wait_for_conference_sync(exchange),
-                    retain,
-                )
-            } else if route == CallHostRoute::LiveSync && self.worker.call_type == CallType::Video {
-                operation.call_live_sync(
-                    request,
-                    self.timeout,
-                    handoff,
-                    |exchange| self.wait_for_direct_sync(exchange),
-                    retain,
-                )
-            } else {
-                operation.call_rpc(route, request, handoff, retain)
-            }
-        });
+            let request = request.to_vec();
+            crate::async_bridge::block_on_with(
+                &self.runtime,
+                native.request(async |operation| {
+                    if let Some(incoming) = incoming {
+                        operation
+                            .call_live_sync(request, self.timeout, handoff, incoming, retain)
+                            .await
+                    } else if route == CallHostRoute::LiveSync && self.worker.is_conference() {
+                        operation
+                            .call_live_sync(
+                                request,
+                                Duration::from_secs(60),
+                                handoff,
+                                self.conference_interrupt(),
+                                retain,
+                            )
+                            .await
+                    } else if route == CallHostRoute::LiveSync {
+                        operation
+                            .call_live_sync(
+                                request,
+                                self.timeout,
+                                handoff,
+                                self.direct_interrupt(),
+                                retain,
+                            )
+                            .await
+                    } else {
+                        operation.call_rpc(route, request, handoff, retain).await
+                    }
+                }),
+            )
+        };
+        if let Some(t) = timing {
+            t.exchange_finished = Some(Instant::now());
+        }
         #[cfg(not(test))]
         if let Ok(accepted) = native.export_account_state() {
             exchanged = accepted;
@@ -1183,13 +1376,32 @@ impl PersonalTransport for FencedTransport {
             return result;
         }
         #[cfg(test)]
-        let retained = self.retain_host_result(&core, &action, route, &result, handed_off);
+        let retained = Self::retain_host_result(
+            &self.account,
+            &self.call_id,
+            &core,
+            &action,
+            route,
+            &result,
+            handed_off,
+        );
         #[cfg(not(test))]
         let retained = if reply_retained.load(Ordering::Acquire) {
             Ok(())
         } else {
-            self.retain_host_result(&core, &action, route, &result, handed_off)
+            Self::retain_host_result(
+                &self.account,
+                &self.call_id,
+                &core,
+                &action,
+                route,
+                &result,
+                handed_off,
+            )
         };
+        if let Some(t) = timing {
+            t.lock2_started = Some(Instant::now());
+        }
         let reacquired = self.runtime.block_on(core.lock_account(&self.account));
         retained?;
         let _guard = reacquired?;
@@ -1242,6 +1454,180 @@ fn begin_operational_call(
         "Previous call requires reconciliation"
     );
     Ok(())
+}
+
+/// Maximum time to complete the relay handshake while ringing.
+const PRECONNECT_HANDSHAKE_BUDGET: Duration = Duration::from_secs(4);
+/// Maximum wait to reuse an in-flight incoming relay handshake after joining.
+const INCOMING_PRECONNECT_HANDOFF_WAIT: Duration = Duration::from_millis(250);
+/// Maximum wait to reuse an in-flight caller relay handshake after peer answer.
+const CALLER_PRECONNECT_HANDOFF_WAIT: Duration = Duration::from_millis(600);
+/// Stop keeping a pre-connected socket alive once it exceeds direct media's reuse age limit.
+const PRECONNECT_MAX_IDLE_AGE: Duration = Duration::from_secs(20);
+
+struct PreconnectHandle {
+    target: RelayTarget,
+    ready: Arc<AtomicBool>,
+    answering: Arc<AtomicBool>,
+    handoff: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<Option<PreconnectedRelay>>>,
+}
+
+impl PreconnectHandle {
+    fn start(
+        worker: &Arc<Worker>,
+        target: RelayTarget,
+        role: &'static str,
+        admission_current: impl Fn(bool) -> bool + Send + 'static,
+    ) -> Option<Self> {
+        let worker = worker.clone();
+        let ready_flag = Arc::new(AtomicBool::new(false));
+        let answering = Arc::new(AtomicBool::new(false));
+        let handoff = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(AtomicBool::new(false));
+        let thread_ready = ready_flag.clone();
+        let thread_answering = answering.clone();
+        let thread_handoff = handoff.clone();
+        let thread_abort = abort.clone();
+        let thread_target = target.clone();
+        let relay_epoch = RelayEpoch {
+            account_generation: nonzero64(worker.lease.authority().generation.as_bytes()),
+            logout_epoch: 0,
+            call_generation: nonzero64(worker.identity.call_id().as_bytes()),
+            key_generation: 1,
+            socket_generation: 1,
+            attempt_id: 1,
+        };
+        let handle = thread::Builder::new()
+            .name("wechat-call-preconnect".into())
+            .spawn(move || -> Option<PreconnectedRelay> {
+                let video_trace = std::env::var("WX_CALL_VIDEO_TRACE").as_deref() == Ok("1");
+                let started = Instant::now();
+                let can_continue = || {
+                    !thread_abort.load(Ordering::Acquire)
+                        && worker.current()
+                        && !worker.stop.load(Ordering::Acquire)
+                        && admission_current(thread_answering.load(Ordering::Acquire))
+                };
+                let handshake_current =
+                    || can_continue() && started.elapsed() < PRECONNECT_HANDSHAKE_BUDGET;
+                let mut ready = match preconnect_relay(
+                    &thread_target,
+                    relay_epoch,
+                    started,
+                    handshake_current,
+                    |socket, endpoint, packet| {
+                        ensure!(handshake_current(), "Call relay pre-connect stopped");
+                        ensure!(
+                            send_datagram(socket, endpoint, packet, &worker, &[])?,
+                            "Call relay pre-connect handoff stopped"
+                        );
+                        Ok(())
+                    },
+                ) {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        if video_trace {
+                            eprintln!(
+                                "[wechat-call-video] {role} relay preconnect skipped/failed endpoint={}: {error:#}",
+                                thread_target.endpoint
+                            );
+                        }
+                        return None;
+                    }
+                };
+                thread_ready.store(true, Ordering::Release);
+                if video_trace {
+                    eprintln!(
+                        "[wechat-call-video] {role} relay preconnected endpoint={} conn={} elapsed_ms={} early_pkts={}",
+                        ready.endpoint(),
+                        ready.connection_id(),
+                        started.elapsed().as_millis(),
+                        ready.early_packet_count()
+                    );
+                }
+                while !thread_handoff.load(Ordering::Acquire) {
+                    if !can_continue() || ready.age() >= PRECONNECT_MAX_IDLE_AGE {
+                        return None;
+                    }
+                    ready.drain_early_packets();
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if !can_continue() {
+                    return None;
+                }
+                ready.drain_early_packets();
+                Some(ready)
+            })
+            .ok()?;
+        Some(Self {
+            target,
+            ready: ready_flag,
+            answering,
+            handoff,
+            abort,
+            handle: Some(handle),
+        })
+    }
+
+    fn mark_answering(&self) {
+        self.answering.store(true, Ordering::Release);
+    }
+
+    fn claim(mut self, handoff_wait: Duration) -> Option<PreconnectedRelay> {
+        self.mark_answering();
+        self.handoff.store(true, Ordering::Release);
+        let handle = self.handle.take()?;
+        let wait_started = Instant::now();
+        while !self.ready.load(Ordering::Acquire) && !handle.is_finished() {
+            if wait_started.elapsed() >= handoff_wait {
+                self.abort.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let relay = handle.join().ok().flatten();
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        relay
+    }
+}
+
+impl Drop for PreconnectHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.abort.store(true, Ordering::Release);
+            let _ = handle.join();
+        }
+    }
+}
+
+fn start_caller_preconnect(
+    worker: &Arc<Worker>,
+    session: &NativePersonalSession,
+    state: &AccountState,
+    auth: AppAuthority,
+    sink: &BackendSink,
+) -> Option<PreconnectHandle> {
+    if session.phase() != PersonalPhase::Ringing
+        || worker.stop.load(Ordering::Acquire)
+        || !worker.current()
+        || !sink.is_current()
+    {
+        return None;
+    }
+    let candidates = session.ringing_relay_candidates().ok()?;
+    if candidates.is_empty() {
+        return None;
+    }
+    let (connection_index, udp_index) = media::select_relay_indices(&candidates);
+    let target = session
+        .ringing_relay_target(state, auth, connection_index, udp_index)
+        .ok()??;
+    let sink = sink.clone();
+    PreconnectHandle::start(worker, target, "caller", move |_| sink.is_current())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1303,6 +1689,7 @@ fn run_control(
     };
     parameters.apply_offer(&voice_offer);
     if worker.is_conference() {
+        inner.invalidate_app_session(account);
         return conference::run(
             &transport,
             state,
@@ -1320,14 +1707,36 @@ fn run_control(
             },
         );
     }
-    let mut session = NativePersonalSession::authenticate(
-        &transport,
-        &mut state,
-        auth,
-        tasks.host,
-        crypto::random::<32>()?,
-        parameters,
-    )?;
+    let cached = inner.cached_app_session(account, auth);
+    let cached_app = cached.is_some();
+    let timing = call_timing_enabled();
+    let auth_started = (timing && !cached_app).then(Instant::now);
+    let mut session = match cached {
+        Some(app) => NativePersonalSession::from_authenticated(&state, auth, app, parameters)?,
+        None => match NativePersonalSession::authenticate(
+            &transport,
+            &mut state,
+            auth,
+            tasks.host,
+            crypto::random::<32>()?,
+            parameters,
+        ) {
+            Ok(session) => {
+                inner.store_app_session(&worker.lease, session.app_session().clone());
+                session
+            }
+            Err(error) => {
+                if let Some(start) = auth_started {
+                    eprintln!(
+                        "[wechat-call-timing] dial cached_app=false auth={}ms invite=0ms",
+                        start.elapsed().as_millis()
+                    );
+                }
+                return Err(error);
+            }
+        },
+    };
+    let auth_ms = auth_started.map_or(0, |start| start.elapsed().as_millis());
     if worker.stop.load(Ordering::Acquire) || !worker.authorized() {
         core.store.finish_call(account, call_id, true)?;
         let _ = admitted.send(Ok(BackendOutcome::Ended));
@@ -1343,7 +1752,8 @@ fn run_control(
     } else {
         CallMediaMode::Voice
     };
-    if let Err(error) = session.invite_with_mode(
+    let invite_started = timing.then(Instant::now);
+    let invited = session.invite_with_mode(
         &transport,
         &mut state,
         auth,
@@ -1351,7 +1761,14 @@ fn run_control(
         mode,
         unix_ms()?,
         tasks.next()?,
-    ) {
+    );
+    let invite_ms = invite_started.map_or(0, |start| start.elapsed().as_millis());
+    if timing {
+        eprintln!(
+            "[wechat-call-timing] dial cached_app={cached_app} auth={auth_ms}ms invite={invite_ms}ms"
+        );
+    }
+    if let Err(error) = invited {
         if error.is::<UnsupportedCallMedia>() {
             worker.stop.store(true, Ordering::Release);
             core.store.put_runtime(
@@ -1370,7 +1787,12 @@ fn run_control(
         worker.stop.store(true, Ordering::Release);
     }
     let _ = admitted.send(Ok(BackendOutcome::Admitted));
+    if let Some(code) = session.peer_member_status() {
+        let _ = runtime.block_on(sink.peer_status(code));
+    }
+    let preconnect = start_caller_preconnect(worker, &session, &state, auth, &sink);
     let ringing_end = Instant::now() + inner.config.ring_timeout;
+
     while !worker.stop.load(Ordering::Acquire) {
         ensure!(worker.authorized(), "Call authority revoked");
         match session.media_ready(&state, auth) {
@@ -1388,10 +1810,17 @@ fn run_control(
         }
         match session.poll(&transport, &mut state, auth, tasks.next()?) {
             Ok(SyncProgress::Terminal(_)) => {
+                if let Some(code) = session.peer_member_status() {
+                    let _ = runtime.block_on(sink.peer_status(code));
+                }
                 worker.stop.store(true, Ordering::Release);
                 break;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some(code) = session.peer_member_status() {
+                    let _ = runtime.block_on(sink.peer_status(code));
+                }
+            }
             Err(error) if error.is::<CallLiveSyncInterrupted>() => continue,
             Err(error)
                 if error.is::<CallRpcNotSubmitted>() || error.is::<UnsupportedCallMedia>() =>
@@ -1402,28 +1831,50 @@ fn run_control(
             Err(error) => return Err(error),
         }
     }
+    let prepared_media = if worker.stop.load(Ordering::Acquire) {
+        drop(preconnect);
+        None
+    } else {
+        ensure!(
+            session.phase() == PersonalPhase::Joined,
+            "Peer call admission incomplete"
+        );
+        let (connection_index, udp_index) =
+            media::select_relay_indices(&session.relay_candidates()?);
+        let negotiated = session.take_media(&state, auth, connection_index, udp_index)?;
+        let preconnected = preconnect
+            .filter(|pre| pre.target == negotiated.relay.target())
+            .and_then(|pre| pre.claim(CALLER_PRECONNECT_HANDOFF_WAIT));
+        Some((negotiated, preconnected))
+    };
     if worker.stop.load(Ordering::Acquire) {
+        drop(prepared_media);
         let _ = runtime.block_on(sink.ending());
         let result = if session.phase() == PersonalPhase::Finished {
             Ok(())
         } else if session.phase() == PersonalPhase::TerminalPending {
-            session.finish_remote(&transport, &mut state, auth, tasks.next()?, false)
+            inner.invalidate_app_session_on_error(
+                account,
+                session.finish_remote(&transport, &mut state, auth, tasks.next()?, false),
+            )
         } else if session.phase() == PersonalPhase::Ringing {
             session.cancel(&transport, &mut state, auth, tasks.next()?)
         } else if session.phase() == PersonalPhase::Joined {
-            session.exit(&transport, &mut state, auth, tasks.next()?, false)
+            inner.invalidate_app_session_on_error(
+                account,
+                session.exit(&transport, &mut state, auth, tasks.next()?, false),
+            )
         } else {
             bail!("Call termination state unknown")
         };
         core.store.finish_call(account, call_id, result.is_ok())?;
         return result;
     }
-    ensure!(
-        session.phase() == PersonalPhase::Joined,
-        "Peer call admission incomplete"
-    );
-    let (connection_index, udp_index) = media::select_relay_indices(&session.relay_candidates()?);
-    let negotiated = session.take_media(&state, auth, connection_index, udp_index)?;
+    ensure!(worker.current(), "Call authority revoked");
+    let (negotiated, preconnected) = prepared_media.context("Peer call admission incomplete")?;
+    if let Some(code) = session.peer_member_status() {
+        let _ = runtime.block_on(sink.peer_status(code));
+    }
     if let Some(muted) = session.peer_microphone_muted() {
         let _ = runtime.block_on(sink.peer_microphone(muted));
     }
@@ -1437,13 +1888,14 @@ fn run_control(
     let media_thread = thread::Builder::new()
         .name("wechat-call-media".into())
         .spawn(move || {
-            let result = run_media(
+            let result = media::run_with_preconnected_relay(
                 &cfg,
                 &media_worker,
                 negotiated,
                 audio,
                 is_video.then_some(video),
                 keyframe_rx,
+                preconnected,
                 &media_sink,
                 &media_runtime,
             );
@@ -1458,6 +1910,15 @@ fn run_control(
             inner.config.direct_camera_off_recovery_grace,
         );
     }
+    if worker.muted.load(Ordering::Acquire) {
+        if let Ok(mut queue) = worker.direct_commands.lock() {
+            let (reply, _) = oneshot::channel();
+            queue.push_back(DirectCommand {
+                sets_camera: false,
+                reply,
+            });
+        }
+    }
     worker.joined_commands_ready.store(true, Ordering::Release);
     let control_result = (|| -> Result<()> {
         while !worker.stop.load(Ordering::Acquire)
@@ -1469,12 +1930,13 @@ fn run_control(
                 worker.stop.store(true, Ordering::Release);
                 break;
             }
-            if is_video {
-                drain_direct_switch_av(worker, &mut |cam| {
-                    let mic = !worker.muted.load(Ordering::Acquire);
-                    let now =
-                        u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
-                    last_av_ts = last_av_ts.saturating_add(1).max(now);
+            drain_direct_switch_av(worker, &mut |cam| {
+                let mic = !worker.muted.load(Ordering::Acquire);
+                let cam = is_video && cam;
+                let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
+                last_av_ts = last_av_ts.saturating_add(1).max(now);
+                inner.invalidate_app_session_on_error(
+                    account,
                     session.switch_av(
                         &transport,
                         &mut state,
@@ -1483,11 +1945,14 @@ fn run_control(
                         cam,
                         last_av_ts,
                         tasks.next()?,
-                    )
-                })?;
-            }
+                    ),
+                )
+            })?;
             match session.poll(&transport, &mut state, auth, tasks.next()?) {
                 Ok(SyncProgress::MediaReady) => {
+                    if let Some(code) = session.peer_member_status() {
+                        let _ = runtime.block_on(sink.peer_status(code));
+                    }
                     if let Some(muted) = session.peer_microphone_muted() {
                         let _ = runtime.block_on(sink.peer_microphone(muted));
                     }
@@ -1496,10 +1961,17 @@ fn run_control(
                     }
                 }
                 Ok(SyncProgress::Terminal(_)) => {
-                    worker.media_stop.store(true, Ordering::Release);
+                    if let Some(code) = session.peer_member_status() {
+                        let _ = runtime.block_on(sink.peer_status(code));
+                    }
                     break;
                 }
-                Ok(SyncProgress::Waiting) => bail!("Peer left current voice state"),
+                Ok(SyncProgress::Waiting) => {
+                    if let Some(code) = session.peer_member_status() {
+                        let _ = runtime.block_on(sink.peer_status(code));
+                    }
+                    bail!("Peer left current voice state")
+                }
                 Err(error) if error.is::<CallLiveSyncInterrupted>() => continue,
                 Err(error)
                     if error.is::<CallRpcNotSubmitted>() || error.is::<UnsupportedCallMedia>() =>
@@ -1529,10 +2001,14 @@ fn run_control(
     ensure!(worker.authorized(), "Call authority revoked before Exit");
     let ended = match session.phase() {
         PersonalPhase::Finished => Ok(()),
-        PersonalPhase::TerminalPending => {
-            session.finish_remote(&transport, &mut state, auth, tasks.next()?, false)
-        }
-        PersonalPhase::Joined => session.exit(&transport, &mut state, auth, tasks.next()?, false),
+        PersonalPhase::TerminalPending => inner.invalidate_app_session_on_error(
+            account,
+            session.finish_remote(&transport, &mut state, auth, tasks.next()?, false),
+        ),
+        PersonalPhase::Joined => inner.invalidate_app_session_on_error(
+            account,
+            session.exit(&transport, &mut state, auth, tasks.next()?, false),
+        ),
         _ => bail!("Call termination state unknown"),
     };
     core.store.finish_call(account, call_id, ended.is_ok())?;
@@ -1592,6 +2068,13 @@ fn drain_direct_switch_av(
     }
     if !preserve_startup_video_bit && !not_submitted {
         worker.cancel_initial_camera_off();
+    }
+    if let Err(error) = &raw_result {
+        if std::env::var("WX_CALL_VIDEO_TRACE").as_deref() == Ok("1") {
+            eprintln!(
+                "[wechat-call-video] direct switch_av(camera={wire_camera}) failed: {error:#}"
+            );
+        }
     }
     let result = raw_result.map_err(|error| {
         if error.is::<CallRpcNotSubmitted>() {
