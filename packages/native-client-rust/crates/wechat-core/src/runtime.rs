@@ -107,6 +107,45 @@ pub(crate) fn authorization(state: &AccountState) -> Result<[u8; 32]> {
     .into())
 }
 
+struct TickOutcome {
+    push_connected: bool,
+    heartbeat_interval: Option<u64>,
+    retry_delay: Option<u64>,
+}
+
+fn poll_heartbeat_due(next_poll_heartbeat: Option<Instant>, now: Instant) -> bool {
+    next_poll_heartbeat.is_none_or(|deadline| now >= deadline)
+}
+
+fn next_worker_tick_schedule(
+    outcome: TickOutcome,
+    next_poll_heartbeat: Option<Instant>,
+    now: Instant,
+) -> (u64, Option<Instant>) {
+    if outcome.push_connected {
+        return (outcome.retry_delay.map_or(5, |retry| retry.min(5)), None);
+    }
+    if let Some(interval) = outcome.heartbeat_interval {
+        let next_deadline = now + Duration::from_secs(interval);
+        let delay = outcome
+            .retry_delay
+            .map_or(interval, |retry| retry.min(interval));
+        return (delay, Some(next_deadline));
+    }
+    let remaining = next_poll_heartbeat
+        .map(|deadline| {
+            deadline
+                .saturating_duration_since(now)
+                .as_secs()
+                .clamp(1, 30)
+        })
+        .unwrap_or(5);
+    let delay = outcome
+        .retry_delay
+        .map_or(remaining, |retry| retry.min(remaining));
+    (delay, next_poll_heartbeat)
+}
+
 pub struct Core {
     pub store: Arc<Store>,
     pub(crate) shared: Arc<CoreShared>,
@@ -342,7 +381,7 @@ impl Core {
         Self::with_upstream(
             store,
             storage_key,
-            Arc::new(crate::upstream::NativeUpstream),
+            Arc::new(crate::upstream::NativeUpstream::new()?),
         )
     }
     /// Alternative upstreams still use the same account actors, vault and projection journals.
@@ -871,6 +910,9 @@ impl Core {
             op.state = "cancelled".into();
             op.updated_at = now();
             self.store.save_operation(&op)?;
+            if op.kind == "login" {
+                let _ = self.store.clear_runtime(account, &format!("qr:{id}"));
+            }
         }
         Ok(op)
     }
@@ -976,6 +1018,9 @@ impl Core {
             if let Err(error) = outcome {
                 let _ = core.progress(&worker_op, "failed", login_failure_result(&error));
             }
+            let _ = core
+                .store
+                .clear_runtime(&worker_op.account_id, &format!("qr:{}", worker_op.id));
             if let Ok(mut map) = core.cancels.lock() {
                 map.remove(&active_key);
                 map.remove(&worker_op.id);
@@ -1412,8 +1457,8 @@ impl Core {
                     .context("auth_required")?;
                 let desired = core.store.runtime(&account, "desired")?;
                 let contacts = permit.transfer(&core, &account, || {
-                    core.native_request(&account, &mut state, |request| {
-                        request.lookup_contacts(&ids)
+                    core.native_request(&account, &mut state, async |request| {
+                        request.lookup_contacts(&ids).await
                     })
                 })?;
                 core.save_network_state(&account, &state, &expected, &fence, desired.as_deref())?;
@@ -1438,7 +1483,7 @@ impl Core {
                 let mut state = core.session_state(&account, &fence)?;
                 let expected = core.store.runtime(&account, "account-state")?.context("auth_required")?;
                 let desired = core.store.runtime(&account, "desired")?;
-                let roster = permit.transfer(&core, &account, || core.native_request(&account, &mut state, |request| request.lookup_room(&room, version)))?;
+                let roster = permit.transfer(&core, &account, || core.native_request(&account, &mut state, async |request| request.lookup_room(&room, version).await))?;
                 core.save_network_state(&account, &state, &expected, &fence, desired.as_deref())?;
                 Ok(json!({"id":roster.room_id,"version":roster.version,"items":roster.members.into_iter().map(|m|json!({"id":m.username,"nickname":m.nickname,"roomDisplayName":m.room_display_name})).collect::<Vec<_>>(),"profileProjection":"pending"}))
             }).await
@@ -1771,7 +1816,8 @@ impl Core {
             if !core.store.claim_send(&account, &id)? {
                 return Ok(());
             }
-            let mut admission_revoked = false;
+            // Set by the pre-submission guard, which may run on another thread.
+            let admission_revoked = Arc::new(AtomicBool::new(false));
             let result = if let Some(quote) = &payload.quote {
                 native
                     .send_quote(
@@ -1821,6 +1867,12 @@ impl Core {
                         server_message_id: result.server_message_id,
                     })
             } else if let Some((_, fence)) = &plain_authority {
+                let (guard_core, guard_account, guard_fence, revoked) = (
+                    core.clone(),
+                    account.clone(),
+                    fence.clone(),
+                    admission_revoked.clone(),
+                );
                 permit.transfer(&core, &account, || {
                     let reply = native.send_text_guarded(
                         &mut state,
@@ -1828,29 +1880,31 @@ impl Core {
                         &payload.text,
                         payload.created_at,
                         payload.client_id,
-                        &mut || {
-                            let check = (|| -> Result<()> {
+                        Box::new(move || {
+                            let (core, account, fence) =
+                                (&guard_core, &guard_account, &guard_fence);
+                            let check = crate::async_bridge::blocking_section(|| -> Result<()> {
                                 let current = core
                                     .store
-                                    .runtime(&account, "account-state")?
+                                    .runtime(account, "account-state")?
                                     .context("auth_required")?;
-                                core.session_state(&account, fence)?;
+                                core.session_state(account, fence)?;
                                 anyhow::ensure!(
                                     !core.stopping.load(Ordering::Acquire)
-                                        && core.store.runtime(&account, "desired")?.as_deref()
+                                        && core.store.runtime(account, "desired")?.as_deref()
                                             == Some(b"connected")
                                         && core.store.saved_login_authorization_current(
-                                            &account,
+                                            account,
                                             &current,
                                             fence.logout_epoch.as_deref(),
                                         )?,
                                     "text_send_admission_revoked",
                                 );
                                 Ok(())
-                            })();
-                            admission_revoked = check.is_err();
+                            });
+                            revoked.store(check.is_err(), Ordering::Release);
                             check
-                        },
+                        }),
                     );
                     Ok(reply.map(|result| SendReceipt {
                         accepted: result.accepted,
@@ -1879,7 +1933,7 @@ impl Core {
             // but cannot erase an authenticated, accepted send receipt.
             let authorization_saved = match &plain_authority {
                 Some((expected, fence)) => {
-                    !admission_revoked
+                    !admission_revoked.load(Ordering::Acquire)
                         && core
                             .save_network_state(
                                 &account,
@@ -1911,7 +1965,7 @@ impl Core {
                     None,
                     Some("service_rejected"),
                 )?,
-                Err(_) if admission_revoked => core.store.update_send(
+                Err(_) if admission_revoked.load(Ordering::Acquire) => core.store.update_send(
                     &account,
                     &id,
                     "failed",
@@ -2380,6 +2434,7 @@ impl Core {
             let waker = self.account_waker(&account.id);
             tokio::spawn(async move {
                 let mut delay = 1;
+                let mut next_poll_heartbeat: Option<Instant> = None;
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
@@ -2406,12 +2461,26 @@ impl Core {
                             .as_deref()
                             != Some(core.ownership_generation.as_bytes());
                     if desired.as_deref() != Some(b"connected") || auto_disabled {
+                        next_poll_heartbeat = None;
                         delay = 2;
                         continue;
                     }
                     let _ = core.recover_read_projections(&account.id).await;
-                    match core.tick(&account.id).await {
-                        Ok(interval) => delay = interval,
+                    let allow_poll_heartbeat =
+                        poll_heartbeat_due(next_poll_heartbeat, Instant::now());
+                    match core
+                        .tick_with_poll_heartbeat(&account.id, allow_poll_heartbeat)
+                        .await
+                    {
+                        Ok(outcome) => {
+                            let (next_delay, next_deadline) = next_worker_tick_schedule(
+                                outcome,
+                                next_poll_heartbeat,
+                                Instant::now(),
+                            );
+                            delay = next_delay;
+                            next_poll_heartbeat = next_deadline;
+                        }
                         Err(error) => {
                             let code = if authentication_required(&error) {
                                 "auth_required"
@@ -2424,6 +2493,7 @@ impl Core {
                                 "account.connection",
                                 &json!({"state":code}),
                             );
+                            next_poll_heartbeat = None;
                             delay = (delay * 2).clamp(5, 60);
                         }
                     }
@@ -2444,17 +2514,39 @@ impl Core {
     pub(crate) fn wake_account(&self, account: &str) {
         self.account_waker(account).notify_one();
     }
+    #[cfg(test)]
     async fn tick(self: &Arc<Self>, account: &str) -> Result<u64> {
+        let outcome = self.tick_with_poll_heartbeat(account, true).await?;
+        Ok(outcome
+            .heartbeat_interval
+            .or(outcome.retry_delay)
+            .unwrap_or(5))
+    }
+    async fn tick_with_poll_heartbeat(
+        self: &Arc<Self>,
+        account: &str,
+        allow_poll_heartbeat: bool,
+    ) -> Result<TickOutcome> {
         self.session_request(account, "polling", |fence| {
-            self.tick_session(account, fence)
+            self.tick_session(account, fence, allow_poll_heartbeat)
         })
         .await
     }
-    async fn tick_session(self: &Arc<Self>, account: &str, fence: SessionFence) -> Result<u64> {
-        if self.push_connected(account) {
-            // The persistent connection owns account heartbeats and incoming
-            // sync while healthy. Keep local recovery and queued sends moving;
-            // a failed push connection immediately restores bounded polling.
+    async fn tick_session(
+        self: &Arc<Self>,
+        account: &str,
+        fence: SessionFence,
+        allow_poll_heartbeat: bool,
+    ) -> Result<TickOutcome> {
+        // The persistent push connection owns account heartbeats and incoming
+        // sync while healthy. Recheck push_connected after acquiring the replay
+        // lock and running local housekeeping so a tick that waited for initial
+        // push catch-up never sends a stale polling heartbeat after push is up.
+        // Holding `replay` across the bounded `GROUPS_PER_PASS` batch keeps
+        // source-batch resumption serialized with live sync while FIFO mutex
+        // ordering lets live sync run between passes and `permit.transfer`
+        // keeps reads, sends and disconnect unblocked around every RPC.
+        let (push_connected, retry_delay, heartbeat) = {
             let replay = self.lock_sync_replay(account).await?;
             let guard = self.lock_account(account).await?;
             let core = self.clone();
@@ -2466,7 +2558,14 @@ impl Core {
                 };
                 core.session_state(&owned, &fence)?;
                 let _ = core.recover_text_projections(&owned)?;
-                if core.refresh_incoming_groups(&owned, true)? > 0 {
+                if core.refresh_incoming_groups_with_permit(
+                    &owned,
+                    true,
+                    Some(&mut permit),
+                    Some(&fence),
+                    Some(b"connected"),
+                )? > 0
+                {
                     core.project_pending_with_yield(
                         &owned,
                         false,
@@ -2477,8 +2576,13 @@ impl Core {
                 }
                 core.refresh_contact_remarks(&owned, true)?;
                 if core.store.pending_sync_count(&owned)? == 0 {
-                    core.publish_profile_checkpoint(&owned)?;
+                    if core.push_connected(&owned) {
+                        core.publish_profile_checkpoint(&owned)?;
+                    } else {
+                        let _ = core.publish_profile_checkpoint(&owned);
+                    }
                 }
+                // BigXml expansion and heartbeat do not advance the replay journal; release the replay lock before I/O.
                 drop(replay);
                 if core.refresh_big_xml_with_permit(
                     &owned,
@@ -2489,103 +2593,81 @@ impl Core {
                 )? > 0
                     && core.store.pending_sync_count(&owned)? == 0
                 {
-                    core.publish_profile_checkpoint(&owned)?;
+                    if core.push_connected(&owned) {
+                        core.publish_profile_checkpoint(&owned)?;
+                    } else {
+                        let _ = core.publish_profile_checkpoint(&owned);
+                    }
                 }
                 let _ = core.settle_stale_streaming_voices(&owned, chrono::Utc::now().timestamp());
-                Ok(())
-            })
-            .await?;
-            self.drain_queued_sends(account).await?;
-            return Ok(5);
-        }
-        let heartbeat = {
-            let replay = self.lock_sync_replay(account).await?;
-            let guard = self.lock_account(account).await?;
-            let core = self.clone();
-            let account = account.to_string();
-            blocking(move || {
-                let mut permit = crate::account_network::AccountNetworkPermit {
-                    guard: Some(guard),
-                    runtime: tokio::runtime::Handle::current(),
-                };
-                core.session_state(&account, &fence)?;
-                let _ = core.recover_text_projections(&account)?;
-                if core.refresh_incoming_groups(&account, true)? > 0 {
-                    core.project_pending_with_yield(
-                        &account,
-                        false,
-                        Some(&mut || {
-                            core.yield_sync_writer(
-                                &account,
-                                &mut permit,
-                                &fence,
-                                Some(b"connected"),
-                            )
-                        }),
-                    )?;
+                let retry_delay = core.next_incoming_group_retry_delay(&owned, 30)?;
+                if core.push_connected(&owned) {
+                    return Ok((true, retry_delay, None));
                 }
-                core.refresh_contact_remarks(&account, true)?;
-                if core.store.pending_sync_count(&account)? == 0 {
-                    let _ = core.publish_profile_checkpoint(&account);
+                if !allow_poll_heartbeat {
+                    return Ok((false, retry_delay, None));
                 }
-                // BigXml expansion and heartbeat do not advance the replay journal; release the replay lock before I/O.
-                drop(replay);
-                if core.refresh_big_xml_with_permit(
-                    &account,
-                    true,
-                    Some(&mut permit),
-                    Some(&fence),
-                    Some(b"connected"),
-                )? > 0
-                    && core.store.pending_sync_count(&account)? == 0
-                {
-                    let _ = core.publish_profile_checkpoint(&account);
-                }
-                let _ =
-                    core.settle_stale_streaming_voices(&account, chrono::Utc::now().timestamp());
                 let expected = core
                     .store
-                    .runtime(&account, "account-state")?
+                    .runtime(&owned, "account-state")?
                     .context("auth_required")?;
-                let mut state = core.session_state(&account, &fence)?;
-                let cursor = core.cursor(&account)?;
-                let native = core.account_upstream(&account)?;
+                let mut state = core.session_state(&owned, &fence)?;
+                let cursor = core.cursor(&owned)?;
+                let native = core.account_upstream(&owned)?;
                 let beat =
-                    permit.transfer(&core, &account, || native.heartbeat(&mut state, &cursor))?;
-                core.save_network_state(&account, &state, &expected, &fence, Some(b"connected"))?;
+                    permit.transfer(&core, &owned, || native.heartbeat(&mut state, &cursor))?;
+                core.save_network_state(&owned, &state, &expected, &fence, Some(b"connected"))?;
                 core.store.put_runtime(
-                    &account,
+                    &owned,
                     "validated-generation",
                     core.ownership_generation.as_bytes(),
                 )?;
 
-                core.bind_call_authorization(&account, &state)?;
-                Ok(beat)
+                core.bind_call_authorization(&owned, &state)?;
+                Ok((false, retry_delay, Some(beat)))
             })
             .await?
         };
-        if self.stopping.load(Ordering::SeqCst)
-            || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
-        {
-            return Ok(5);
-        }
-        if heartbeat.selector & 7 != 0
-            || self.store.runtime(account, "history-caught-up")?.is_none()
-        {
-            for _ in 0..8 {
-                if self.stopping.load(Ordering::SeqCst)
-                    || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
-                {
-                    break;
-                }
-                let result = self.sync(account).await?;
-                if result["continuation"] != true {
-                    break;
+        if let Some(heartbeat) = heartbeat {
+            if self.stopping.load(Ordering::SeqCst)
+                || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
+            {
+                return Ok(TickOutcome {
+                    push_connected: false,
+                    heartbeat_interval: None,
+                    retry_delay,
+                });
+            }
+            if !self.push_connected(account)
+                && (heartbeat.selector & 7 != 0
+                    || self.store.runtime(account, "history-caught-up")?.is_none())
+            {
+                for _ in 0..8 {
+                    if self.stopping.load(Ordering::SeqCst)
+                        || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
+                        || self.push_connected(account)
+                    {
+                        break;
+                    }
+                    let result = self.sync(account).await?;
+                    if result["continuation"] != true {
+                        break;
+                    }
                 }
             }
+            self.drain_queued_sends(account).await?;
+            return Ok(TickOutcome {
+                push_connected: self.push_connected(account),
+                heartbeat_interval: Some((heartbeat.next_interval as u64).clamp(5, 30)),
+                retry_delay,
+            });
         }
         self.drain_queued_sends(account).await?;
-        Ok((heartbeat.next_interval as u64).clamp(5, 30))
+        Ok(TickOutcome {
+            push_connected,
+            heartbeat_interval: None,
+            retry_delay,
+        })
     }
     async fn drain_queued_sends(self: &Arc<Self>, account: &str) -> Result<()> {
         for id in self.store.queued_sends(account)? {
@@ -2812,17 +2894,18 @@ pub(crate) mod tests {
                 _: &str,
                 _: u32,
                 _: u32,
-                before_submit: &mut dyn FnMut() -> Result<()>,
+                before_submit: crate::upstream::TextSendGuard,
             ) -> Result<wechat_protocol::wire::TextSendResult> {
+                let mut before_submit = Some(before_submit);
                 if self.submitted_before_pause {
-                    before_submit()?;
+                    before_submit.take().unwrap()()?;
                 }
                 self.paused.notify_one();
                 self.resume
                     .lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))?;
-                if !self.submitted_before_pause {
+                if let Some(before_submit) = before_submit {
                     before_submit()?;
                 }
                 state.cookie = vec![3];
@@ -4519,9 +4602,9 @@ pub(crate) mod tests {
                 username: "room@chatroom".into(),
                 members: vec![wechat_profile::NativeMemberPatch {
                     username: "synthetic_self".into(),
-                    display: None,
-                    flags: None,
-                    opaque: None,
+                    display: wechat_profile::NativeFieldPatch::Keep,
+                    flags: wechat_profile::NativeFieldPatch::Keep,
+                    opaque: wechat_profile::NativeFieldPatch::Keep,
                 }],
                 complete_roster: true,
                 administrator_ids: None,
@@ -4885,5 +4968,171 @@ pub(crate) mod tests {
         let core = Core::new(store, None).unwrap();
         assert!(core.profile_reader("fresh").is_ok());
         assert_eq!(core.account_state("fresh").unwrap().uin, 1);
+    }
+    #[test]
+    fn cancelling_login_clears_qr_image_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
+        store.create_account("one").unwrap();
+        let core = Core::new(store.clone(), None).unwrap();
+        let timestamp = now();
+        let op = Operation {
+            id: "login-cancel".into(),
+            account_id: "one".into(),
+            kind: "login".into(),
+            state: "awaiting_scan".into(),
+            result: json!({}),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        store.save_operation(&op).unwrap();
+        let key = format!("qr:{}", op.id);
+        let sealed = core.vault.seal("one", &key, b"synthetic-png").unwrap();
+        store.put_runtime("one", &key, &sealed).unwrap();
+        assert_eq!(core.qr("one", &op.id).unwrap(), b"synthetic-png");
+
+        let cancelled = core.cancel_operation("one", &op.id).unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(store.runtime("one", &key).unwrap().is_none());
+        assert!(core.qr("one", &op.id).is_err());
+    }
+    #[test]
+    fn worker_tick_schedule_covers_push_heartbeat_and_early_wake_branches() {
+        let t0 = Instant::now();
+        // No deadline yet allows an initial polling heartbeat.
+        assert!(poll_heartbeat_due(None, t0));
+
+        // Polling heartbeat arms the next deadline and honors shorter retry delays.
+        let (delay, deadline) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: Some(30),
+                retry_delay: None,
+            },
+            None,
+            t0,
+        );
+        assert_eq!(delay, 30);
+        assert_eq!(deadline, Some(t0 + Duration::from_secs(30)));
+        assert!(!poll_heartbeat_due(deadline, t0 + Duration::from_secs(10)));
+        assert!(poll_heartbeat_due(deadline, t0 + Duration::from_secs(30)));
+
+        let (delay, deadline_with_retry) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: Some(30),
+                retry_delay: Some(10),
+            },
+            None,
+            t0,
+        );
+        assert_eq!(delay, 10);
+        assert_eq!(deadline_with_retry, Some(t0 + Duration::from_secs(30)));
+
+        // Early wake before the deadline keeps the deadline and sleeps the smaller
+        // of remaining heartbeat time or retry delay (without overshooting deadline).
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            deadline,
+            t0 + Duration::from_secs(12),
+        );
+        assert_eq!(delay, 18);
+        assert_eq!(kept, deadline);
+
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: Some(5),
+            },
+            deadline,
+            t0 + Duration::from_secs(12),
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(kept, deadline);
+
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: Some(25),
+            },
+            deadline,
+            t0 + Duration::from_secs(20),
+        );
+        assert_eq!(delay, 10);
+        assert_eq!(kept, deadline);
+
+        // Sub-second remaining time clamps to 1s so the loop never busy-spins, and
+        // once elapsed the next tick is allowed to send a polling heartbeat again.
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            deadline,
+            t0 + Duration::from_millis(29_500),
+        );
+        assert_eq!(delay, 1);
+        assert_eq!(kept, deadline);
+        assert!(poll_heartbeat_due(
+            kept,
+            t0 + Duration::from_millis(29_500) + Duration::from_secs(delay)
+        ));
+
+        // Early wake with no armed deadline falls back to 5s.
+        let (delay, kept) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: false,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            None,
+            t0,
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(kept, None);
+
+        // Push-connected ticks clear any polling deadline and clamp retry delay to 5s.
+        let (delay, cleared) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: true,
+                heartbeat_interval: None,
+                retry_delay: None,
+            },
+            deadline,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(cleared, None);
+
+        let (delay, cleared) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: true,
+                heartbeat_interval: None,
+                retry_delay: Some(2),
+            },
+            deadline,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(delay, 2);
+        assert_eq!(cleared, None);
+
+        let (delay, cleared) = next_worker_tick_schedule(
+            TickOutcome {
+                push_connected: true,
+                heartbeat_interval: None,
+                retry_delay: Some(10),
+            },
+            deadline,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(delay, 5);
+        assert_eq!(cleared, None);
     }
 }
