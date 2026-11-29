@@ -2,11 +2,20 @@
 set -euo pipefail
 
 skill_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-for file in SKILL.md references/cli-reference.md references/exit-codes.md references/troubleshooting.md examples/runbooks.md scripts/wx-helper.sh; do
+for file in SKILL.md references/discover.md references/outcomes.md references/troubleshooting.md examples/runbooks.md scripts/wx-helper.sh; do
   test -s "$skill_dir/$file"
 done
 grep -q '^name: agent-wechat$' "$skill_dir/SKILL.md"
 grep -q '^description:' "$skill_dir/SKILL.md"
+# Skill must steer agents to live help/docs instead of embedding a CLI inventory.
+grep -q 'wx --help' "$skill_dir/SKILL.md"
+grep -q 'thisnick.github.io/agent-wechat' "$skill_dir/SKILL.md"
+grep -q 'Do not treat this skill as a command catalog' "$skill_dir/references/discover.md"
+# Reject accidental reintroduction of a hard-coded command cookbook.
+if grep -R -n -E 'wx --json --account ACCOUNT (messages send|jobs get|auth login)' "$skill_dir/SKILL.md" "$skill_dir/references" "$skill_dir/examples" >/dev/null; then
+  printf '%s\n' 'Skill docs must not hard-code CLI argv templates; discover via --help.' >&2
+  exit 1
+fi
 bash -n "$skill_dir/scripts/wx-helper.sh"
 
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/wechat-skill-test.XXXXXX")"
