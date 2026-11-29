@@ -76,7 +76,7 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: cmake
-      - if: steps.affected.outputs.openclaw == 'true'
+      - if: steps.affected.outputs.openclaw == 'true' || contains(steps.affected.outputs.listings, 'dsh')
         run: pnpm install --frozen-lockfile
       - if: steps.affected.outputs.listings != ''
         name: Check the affected listings against the code
