@@ -1,0 +1,51 @@
+---
+title: 智能体 Skills
+description: 为智能体提供使用原生 wx CLI、处理异步任务的指引。
+sourceHash: "47dadf3516b5"
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`agent-wechat` skill 帮助智能体通过原生 `wx` CLI 解析联系人、按请求发送消息与文件、取回附件，并查看已有任务状态。
+
+## 安装 \{#install}
+
+1. 将仓库中的 [`packages/skills/agent-wechat`](https://github.com/thisnick/agent-wechat/tree/main/packages/skills/agent-wechat) 复制到你的智能体所支持的 skill 目录，并一并带上其中的 `references`、`examples` 与 `scripts` 目录。
+
+2. 按[安装指南](/setup/install/)配置原生 CLI。该 skill 使用当前选定的服务器与账号；它不会自动启动或重新配置 Daemon。
+
+3. 在源码检出目录中运行包内离线自检：
+
+   ```sh
+   bash packages/skills/agent-wechat/scripts/test-skill.sh
+   ```
+
+   ```text
+   Skill package checks passed.
+   ```
+
+4. 让智能体执行一项任务：
+
+   ```text
+   Find Mira in my work account and send her the report at ./report.pdf.
+   ```
+
+智能体会解析目标收件人，并为该次发送使用同一个幂等键。若结果需要人工核对，它会查看已有操作，而不是再次提交。
+
+## Skill 掌握的内容 \{#what-the-skill-knows}
+
+| 任务 | 指引 |
+| --- | --- |
+| 账号与联系人查找 | 选定目标账号，并使用返回的稳定 ID |
+| 消息与附件 | 使用受支持的命令参数与请求的内容 |
+| 任务与回执 | 区分 pending、accepted、failed 与不确定结果 |
+| 跨机器文件 | 上传源路径与输出路径属于运行 CLI 的那台机器 |
+| 登录与 Profile 维护 | 保留已有会话，并核验 Profile 归属 |
+
+可选的 Bash 辅助脚本会定位已配置的原生 CLI，并原样保留参数（含带空格的文件名）。其 `--doctor` 会检查 CLI 是否可用，以及已配置 Hub 的状态。
+
+<Aside title="使用提示">
+- 已安装 CLI 的 `--help` 与账号能力才是权威来源；该 skill 不是一份冻结的全部命令目录。
+- CLI 上传读取的是执行命令那台机器上的文件。传给 `--official` 的官方 Profile 路径属于 Daemon 所在机器。
+- 包内自检使用临时文件与假命令，不会登录、发消息、连接微信，也不要求全局安装 skill。
+</Aside>
