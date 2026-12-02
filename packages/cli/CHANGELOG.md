@@ -1,5 +1,11 @@
 # @agent-wechat/cli
 
+## 3.9.0
+
+### Patch Changes
+
+- [`2bad565`](https://github.com/thisnick/agent-wechat/commit/2bad56596edc2d2201e072b16d05c1b42c1e446c) Thanks [@thisnick](https://github.com/thisnick)! - Add a repository skill for agents using the native CLI, with account and recipient selection, file-host distinctions, and existing-job recovery. Include an optional argument-preserving Bash helper and offline package tests.
+
 ## 3.8.0
 
 ### Minor Changes

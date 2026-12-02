@@ -1,5 +1,7 @@
 # @agent-wechat/rust-crates
 
+## 3.9.0
+
 ## 3.8.0
 
 ### Minor Changes
