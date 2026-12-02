@@ -18,10 +18,14 @@ on:
       - '.github/workflows/native-image.yml'
       - '.github/workflows/native-distribution.yml'
       - '.github/workflows/desktop.yml'
+      - '.github/workflows/prune-refs.yml'
+      - '.github/workflows/ui-screenshots.yml'
+      - '.github/workflows/visual-approval.yml'
       - '.github/actions/apt-install/**'
       - 'scripts/i18n/**'
       - 'scripts/ci/**'
       - 'scripts/boat/**'
+      - 'scripts/revyl/**'
       - 'scripts/release/**'
       - 'scripts/smoke/media-assertions*.mjs'
       - '.github/workflows/rust-crates.yml'
@@ -52,6 +56,7 @@ jobs:
               - 'packages/skills/**'
               - 'scripts/ci/**'
               - 'scripts/boat/**'
+              - 'scripts/revyl/**'
               - 'scripts/smoke/media-assertions*.mjs'
               - 'scripts/release/build*'
               - 'scripts/release/preflight*'
@@ -60,6 +65,9 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/native-*.yml'
               - '.github/workflows/desktop.yml'
+              - '.github/workflows/prune-refs.yml'
+              - '.github/workflows/ui-screenshots.yml'
+              - '.github/workflows/visual-approval.yml'
             release:
               - 'scripts/release/crates*'
               - 'scripts/release/sync-version*'
@@ -176,11 +184,12 @@ jobs:
       - name: Check CI build and artifact helpers
         run: |
           bash -n scripts/boat/setup.sh
+          bash -n scripts/revyl/setup.sh
           python3 scripts/ci/cache-key.test.py
           python3 scripts/ci/apt-reuse.test.py
           python3 scripts/ci/build.test.py
           python3 scripts/release/build.test.py
-          node --test scripts/ci/artifact.test.mjs scripts/ci/wait-artifact.test.mjs scripts/ci/claude-review-comment.test.mjs scripts/ci/ui-videos-comment.test.mjs scripts/boat/run.test.mjs scripts/smoke/media-assertions.test.mjs scripts/release/preflight.test.mjs scripts/release/merge.test.mjs
+          node --test scripts/ci/artifact.test.mjs scripts/ci/wait-artifact.test.mjs scripts/ci/claude-review-comment.test.mjs scripts/ci/ui-videos-comment.test.mjs scripts/ci/prune-refs.test.mjs scripts/ci/ui-baseline.test.mjs scripts/ci/visual-review.test.mjs scripts/ci/visual-approval.test.mjs scripts/boat/run.test.mjs scripts/revyl/run.test.mjs scripts/smoke/media-assertions.test.mjs scripts/release/preflight.test.mjs scripts/release/merge.test.mjs
           node --test scripts/release/image.test.mjs
           bash packages/skills/agent-wechat/scripts/test-skill.sh
 

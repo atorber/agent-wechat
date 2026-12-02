@@ -1,14 +1,22 @@
 // The scenes the visual review captures: a name, the simulator data it needs, the
 // route it opens and what to wait for. Plain data and functions with no browser
-// dependency, so scripts/scene-listing.mjs can list them without Playwright.
+// dependency, so scenes/check.mjs can validate them without Playwright.
 //
 // A scene opens `route` (a name from routeTable) with the parameters `target`
 // returns, once `setup` has seeded the simulator. `ready` waits for the screen to be
 // complete using roles and text; `actions` reaches states no address expresses.
-// Screenshots are named `<scene>@<viewport>`, which is how Argos matches them to the
-// baseline, so renaming a scene or a viewport shows up as removed plus added. Each
-// scene is also captured in every translation as `<scene>@<viewport>@<language>`
-// (see capture.spec.mjs); `ready` and `actions` stay in English.
+// Screenshots are named `<scene>@<viewport>`, which is how the visual review matches
+// them to main's, so renaming a scene or a viewport shows up as removed plus added. Each
+// scene is also captured in every translation at desktop size (its first viewport if it
+// has no desktop one) as `<scene>@<viewport>@<language>` (see capture.spec.mjs);
+// `ready` and `actions` stay in English.
+//
+// `coveredBy: "<scene>"` marks a scene that takes no screenshot because the named
+// scene's screenshot already shows its screen: the same layout and components,
+// differing at most in values its own checks assert (a switch state, a name, one more
+// item in a list). It still runs its setup, actions and checks. Use it for a scene that
+// exists to check behavior, such as a retry or a sync, never for one whose point is how
+// a state looks.
 import { ACCOUNT, SPARE } from "./accounts.mjs";
 import {
   CRASHED_HUB_SETTINGS,
@@ -76,6 +84,7 @@ export async function standardWorld(sim) {
 const composerFiles = {
   "afternoon-walk.jpg": "image/jpeg",
   "afternoon-walk.mp4": "video/mp4",
+  "launch-notes.txt": "text/plain",
 };
 async function stageComposerFiles(page, names) {
   await page.locator("input.attachment-input").setInputFiles(await Promise.all(names.map(async (name) => ({
@@ -83,6 +92,43 @@ async function stageComposerFiles(page, names) {
     mimeType: composerFiles[name],
     buffer: await readFile(new URL(`../../../docs/demo/gallery/fixtures/media/${name}`, import.meta.url)),
   }))));
+}
+
+/**
+ * Holds each send at a chosen state, in order, without passing it to the simulator,
+ * which finishes every send at once.
+ */
+async function holdSends(page, states) {
+  const sends = [];
+  const reply = (id) => {
+    const { media, state } = sends[Number(id)];
+    const common = { id, accountId: ACCOUNT.id, createdAt: "1700000900" };
+    return media
+      ? {
+          ...common, kind: "send", state: "running", phase: "uploading", attempts: 1, cancelRequested: false,
+          retryable: false, reason: null, assetId: null, sourceId: null, threadId: null, serverMessageId: null,
+          completedBytes: 0, totalBytes: null, result: {}, updatedAt: "1700000900", ...state,
+        }
+      : { ...common, destination: "sim_mei", state: "queued", clientId: "1", serverId: null, errorCode: null, ...state };
+  };
+  await page.route(/\/v1\/accounts\/[^/]+\/sends$/, (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    sends.push({ media: "kind" in route.request().postDataJSON(), state: states.shift() ?? {} });
+    return route.fulfill({ status: 202, json: reply(String(sends.length - 1)) });
+  });
+  await page.route(/\/v1\/accounts\/[^/]+\/(jobs|sends)\/\d+$/, (route) =>
+    route.fulfill({ json: reply(new URL(route.request().url()).pathname.split("/").at(-1)) }));
+}
+async function sendComposerFile(page, expect, name) {
+  const before = await page.locator("[data-media-state]").count();
+  await stageComposerFiles(page, [name]);
+  await page.locator("button.send-btn").click();
+  await expect(page.locator("[data-media-state]")).toHaveCount(before + 1);
+}
+async function sendComposerText(page, expect, text) {
+  await page.getByRole("textbox", { name: "Message" }).fill(text);
+  await page.locator("button.send-btn").click();
+  await expect(page.locator("[data-send-state]").filter({ hasText: text })).toBeVisible();
 }
 
 /** A row of the chat or contact list, found by the conversation's name rather than its preview text. */
@@ -365,10 +411,52 @@ export const scenes = [
     },
   })),
   {
+    name: "sending",
+    route: "chat",
+    description: "A text, a file and a photo being sent: the bubbles look as they will once sent, with a ring and a cancel button beside each.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByText("I booked the place near the station")).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Attach file" })).toBeEnabled();
+      await holdSends(page, [{}, { completedBytes: 20, totalBytes: 100 }, { completedBytes: 65, totalBytes: 100 }]);
+      await sendComposerText(page, expect, "See you at seven");
+      await sendComposerFile(page, expect, "launch-notes.txt");
+      await sendComposerFile(page, expect, "afternoon-walk.jpg");
+      await expect(page.locator(".message.own").getByRole("button", { name: "Cancel" })).toHaveCount(3);
+      await expect(page.getByRole("progressbar", { name: "Sending" }).last()).toHaveAttribute("aria-valuenow", "65");
+    },
+  },
+  {
+    name: "sending-problems",
+    route: "chat",
+    description: "A text and a photo WeChat may have received, and a failed file, the only one that offers Retry.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByText("I booked the place near the station")).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Attach file" })).toBeEnabled();
+      await holdSends(page, [{ state: "needs_review" }, { state: "failed", retryable: true }, { state: "needs_review" }]);
+      await sendComposerText(page, expect, "See you at seven");
+      await sendComposerFile(page, expect, "launch-notes.txt");
+      await sendComposerFile(page, expect, "afternoon-walk.jpg");
+      await expect(page.getByText("Check the conversation before sending again")).toHaveCount(2);
+      await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(1);
+    },
+  },
+  {
     name: "group-chat",
     route: "chat",
     description: "A group conversation where each message names its sender, ending in a photo.",
     viewports: ["desktop"],
+    // chat-list opens the newest conversation, this group, beside the list.
+    coveredBy: "chat-list",
     setup: standardWorld,
     target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
     ready: async ({ page, expect }) => {
@@ -421,6 +509,9 @@ export const scenes = [
     ready: async ({ page, expect }) => {
       await expect(row(page, "Mei Chen")).toBeVisible();
       await expect(row(page, "Neighborhood group")).toHaveCount(0);
+      // Mei Chen's conversation opens beside the list and is marked read. Wait for
+      // that before the group arrives, or the screenshot can catch its unread count.
+      await expect(row(page, "Mei Chen").locator(".count")).toHaveCount(0);
     },
     actions: async ({ page, expect, world }) => {
       await page.route(/\/threads(?:\?.*)?$/, async (route) => {
@@ -951,6 +1042,7 @@ export const scenes = [
     name: "contact-privacy-cached", route: "contacts",
     description: "Contact details reopen with prefetched canonical privacy and no per-contact lookup.",
     viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    coveredBy: "contact-details",
     prepare: async ({ page }) => {
       await prepareContactScenes({ page });
       await page.route(/\/v1\/accounts\/[^/]+\/contacts\?/, async route => {
@@ -984,6 +1076,8 @@ export const scenes = [
     name, route: "contacts",
     description: ({ "contact-details": "A saved contact card reached from the contact list by its keyboard-accessible Details action.", "contact-details-search": "Saved-contact search offers separate Message and Details actions; Details opens the shared card.", "contact-privacy-unavailable": "A contact card omits privacy controls when the hub has no settings.", "contact-privacy-refresh": "Refreshing a contact updates the displayed name and privacy together.", "contact-privacy-retry": "An uncertain privacy save locks edits and retries only the same inspected intent.", "contact-privacy-syncing": "One accepted PATCH waits through pending canonical GETs before showing saved settings, without another mutation." })[name],
     viewports: name === "contact-privacy-retry" ? ["desktop"] : ["desktop", "compact"],
+    // The same contact card as these scenes, with only switch states or a focus ring changed.
+    coveredBy: { "contact-details-search": "contact-details", "contact-privacy-refresh": "contact-details", "contact-privacy-retry": "contact-privacy-saved", "contact-privacy-syncing": "contact-privacy-saved" }[name],
     setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
     prepare: async ({ page }) => {
       await prepareContactScenes({ page });
@@ -1625,6 +1719,8 @@ for (const mode of ['picker', 'edit', 'dragging', 'packs', 'pack-detail', 'impor
     route: 'chat',
     description: { loading: 'Added pack contents show loading until the response arrives, with empty state only after an empty response.', 'lazy-loading': 'Missing Saved originals and pack thumbnails load on visibility, including after scrolling.', picker: 'Composer-anchored Saved picker with labeled added-pack tabs.', edit: 'Saved edit mode stays inside the composer tray with removal, visible drag feedback, Escape cancellation and keyboard placement.', dragging: 'Holding a Saved sticker shows its existing image under the pointer, dims the source and marks its drop position without staging a send.', packs: 'Official pack browser shows added and available packs in one dialog.', 'pack-detail': 'Official pack detail has complete contents, captions, membership and a copyable ID.', import: 'Add to Saved shows each prepared file with its size, bytes and length, a size slider with a phone-size mark, a note when an image is shrunk to 1024 px, and smoothness, start and length for video, with one primary Add action.', 'import-adjust': 'Moving a slider prepares again after a pause, returns to an earlier setting without preparing it again, keeps Add off until the row matches its controls, and explains a result too large to send.','import-saved': 'A completed asynchronous import closes the dialog and selects Saved without reopening the picker or resubmitting the item.', 'import-retry': 'A partial import keeps its per-file results open; retry submits only the remaining item before returning to Saved.' }[mode],
     viewports: ['desktop', 'narrow', 'compact'],
+    // These imports end on the Saved picker with one more sticker in it.
+    coveredBy: { 'import-saved': 'stickers-picker', 'import-retry': 'stickers-picker' }[mode],
     preservePointer: mode === 'dragging',
     setup: standardWorld,
     target: world => ({ account: ACCOUNT.id, thread: world.mei }),
@@ -1704,7 +1800,7 @@ for (const mode of ['picker', 'edit', 'dragging', 'packs', 'pack-detail', 'impor
         expect(vibesPreviewAttempts.length).toBeGreaterThan(3);
         expect(vibesFallbackDownloads).toEqual([{ packId: 'pack.vibes' }]);
         // Switch tabs before unrouting so remaining Good vibes tiles unmount cleanly
-        // and reset .sticker-tabs scrollLeft so narrow/compact Argos captures stay unchanged.
+        // and reset .sticker-tabs scrollLeft so narrow/compact captures stay unchanged.
         await page.getByRole('tab',{name:'Cozy cats'}).click();
         await page.locator('.sticker-tabs').evaluate(el => { el.scrollLeft = 0; });
         await page.unroute(/\/sticker-packs\/pack\.vibes\/stickers(?:\?.*)?$/, vibesListRoute);
@@ -1885,7 +1981,7 @@ const CALL_SCENE_CAPABILITIES = {
 };
 const CALL_SCENE_AUDIO_FORMAT = { sampleRate: 16000, channels: 1, frameMs: 20 };
 
-function encodeWxcmJpeg(trackId, generation, jpegBytes, rotationFlag = 0) {
+export function encodeWxcmJpeg(trackId, generation, jpegBytes, rotationFlag = 0) {
   const buf = Buffer.alloc(36 + jpegBytes.length);
   buf.write("WXCM", 0, "ascii");
   buf[4] = 3; // protocol version
@@ -1900,7 +1996,8 @@ function encodeWxcmJpeg(trackId, generation, jpegBytes, rotationFlag = 0) {
   return buf;
 }
 
-async function prepareCallScene(page, options = {}) {
+export async function prepareCallScene(page, options = {}) {
+  let controlWs = null;
   const {
     availability = { busy: false, ownedByThisClient: false },
     currentOffer = null,
@@ -2007,6 +2104,7 @@ async function prepareCallScene(page, options = {}) {
   });
 
   await page.routeWebSocket(/\/v1\/accounts\/[^/]+\/calls\/socket(?:\?.*)?$/, (ws) => {
+    controlWs = ws;
     ws.onMessage((raw) => {
       const msg = JSON.parse(String(raw));
       if (msg.type === "call.hello") {
@@ -2152,6 +2250,12 @@ async function prepareCallScene(page, options = {}) {
       }
     });
   });
+
+  return {
+    sendCallState(call) {
+      controlWs?.send(JSON.stringify({ type: "call.state", call }));
+    },
+  };
 }
 
 async function expectConsistentHeaderActionGaps(page, expect) {
@@ -2164,6 +2268,31 @@ async function expectConsistentHeaderActionGaps(page, expect) {
   expect(gaps).toHaveLength(3);
   expect(gaps[0]).toBeGreaterThan(0);
   expect(gaps).toEqual([gaps[2], gaps[2], gaps[2]]);
+}
+
+/** Replace a chat's messages with read-only summary messages, oldest first. */
+async function routeSummaryMessages(page, summaryMessages) {
+  await page.route(/\/threads\/[^/]+\/messages(?:\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const template = body.items?.[0];
+    if (!template) return route.fulfill({ response, json: body });
+    const baseMs = Date.parse("2023-11-14T10:00:00.000Z");
+    const items = summaryMessages
+      .map((item, idx) => ({
+        ...template,
+        ...item,
+        createdAt: new Date(baseMs + idx * 60_000).toISOString(),
+        serverId: String(990200 + idx),
+        quote: item.quote ?? null,
+        link: null,
+        location: undefined,
+        recall: undefined,
+        media: [],
+      }))
+      .reverse();
+    await route.fulfill({ response, json: { ...body, items } });
+  });
 }
 
 scenes.push(
@@ -2225,9 +2354,47 @@ scenes.push(
     },
   },
   {
+    name: "call-video-ringing",
+    route: "chat",
+    description: "An outgoing direct video call while ringing showing full-stage mirrored self-view behind the peer status card, preview-only notice, and enabled camera toggle.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await prepareCallScene(page, {
+        onDial: () => ({
+          callId: "video-ringing-scene-1",
+          revision: 2,
+          kind: "direct",
+          callType: "video",
+          direction: "outgoing",
+          state: "ringing",
+          ownedByThisClient: true,
+          controls: [],
+        }),
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Video call", exact: true })).toBeEnabled();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Video call", exact: true }).click();
+      await expect(page.getByRole("dialog", { name: "Video call with Mei Chen" })).toBeVisible();
+      await page.getByRole("button", { name: "Start video call" }).click();
+      const stage = page.getByRole("region", { name: "Call with Mei Chen" });
+      await expect(stage).toBeVisible();
+      await expect(stage.locator(".call-direct-stage.is-ringing-self-view")).toBeVisible();
+      await expect(stage.getByText("Preview only · not sent until connected")).toBeVisible();
+      await expect(stage.getByRole("button", { name: "Camera on" })).toBeEnabled();
+      await expect
+        .poll(() => stage.locator("video.call-local-video").evaluate((v) => v.readyState))
+        .toBeGreaterThanOrEqual(2);
+    },
+  },
+  {
     name: "call-video-theater",
     route: "chat",
-    description: "An active direct video call in the Theater dialog overlay showing decoded remote video, corner self-view and media controls.",
+    description: "An active direct video call filling the full-app stage with decoded remote video, draggable corner self-view, floating controls and Pop out action.",
     viewports: ["desktop", "narrow"],
     setup: standardWorld,
     target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
@@ -2264,21 +2431,137 @@ scenes.push(
       await page.getByRole("button", { name: "Video call", exact: true }).click();
       await expect(page.getByRole("dialog", { name: "Video call with Mei Chen" })).toBeVisible();
       await page.getByRole("button", { name: "Start video call" }).click();
-      const dialog = page.getByRole("dialog", { name: "Call with Mei Chen" });
-      await expect(dialog).toBeVisible();
-      await expect(dialog.locator("canvas.call-video-canvas")).toBeVisible();
+      const stage = page.getByRole("region", { name: "Call with Mei Chen" });
+      await expect(stage).toBeVisible();
+      await expect(stage.getByRole("button", { name: "Pop out" })).toBeVisible();
+      await expect(stage.getByRole("button", { name: "Chat" })).toBeVisible();
+      await expect(stage.locator("canvas.call-video-canvas")).toBeVisible();
       await expect
-        .poll(() => dialog.locator("canvas.call-video-canvas").evaluate((el) => el.width))
+        .poll(() => stage.locator("canvas.call-video-canvas").evaluate((el) => el.width))
         .toBeGreaterThan(0);
       await expect
-        .poll(() => dialog.locator("video.call-local-video").evaluate((v) => v.readyState))
+        .poll(() => stage.locator("video.call-local-video").evaluate((v) => v.readyState))
         .toBeGreaterThanOrEqual(2);
+      const box = await stage.boundingBox();
+      const vp = page.viewportSize();
+      expect(box?.width).toBe(vp?.width);
+      expect(box?.height).toBe(vp?.height);
+    },
+  },
+  {
+    name: "call-video-split-chat",
+    route: "chat",
+    description: "An active direct video call in the full-app stage paired with the real conversation pane and a resizable split divider.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      const cover = await readFile(new URL("../../../docs/demo/gallery/fixtures/media/afternoon-walk.jpg", import.meta.url));
+      const remoteTrack = {
+        id: 22,
+        generation: 1,
+        media: "video",
+        direction: "receive",
+        participantId: "p-mei",
+        format: { codec: "jpeg", mode: "transcoded", maxWidth: 640, maxHeight: 480, maxFps: 15 },
+        active: true,
+      };
+      await prepareCallScene(page, {
+        videoTracks: [remoteTrack],
+        mediaFrames: [encodeWxcmJpeg(22, 1, cover)],
+        onDial: () => ({
+          callId: "video-split-1",
+          revision: 2,
+          kind: "direct",
+          callType: "video",
+          direction: "outgoing",
+          state: "connected",
+          ownedByThisClient: true,
+          controls: [],
+        }),
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Video call", exact: true })).toBeEnabled();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Video call", exact: true }).click();
+      await page.getByRole("button", { name: "Start video call" }).click();
+      const stage = page.getByRole("region", { name: "Call with Mei Chen" });
+      await expect(stage).toBeVisible();
+      await expect
+        .poll(() => stage.locator("canvas.call-video-canvas").evaluate((el) => el.width))
+        .toBeGreaterThan(0);
+      await stage.getByRole("button", { name: "Chat" }).click();
+      await expect(page.getByRole("region", { name: "Conversation" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Close chat" })).toBeVisible();
+    },
+  },
+  {
+    name: "call-video-popout",
+    route: "chat",
+    description: "A popped-out resizable video call floating over another conversation with a live Return chip in the header.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      const cover = await readFile(new URL("../../../docs/demo/gallery/fixtures/media/afternoon-walk.jpg", import.meta.url));
+      const remoteTrack = {
+        id: 23,
+        generation: 1,
+        media: "video",
+        direction: "receive",
+        participantId: "p-mei",
+        format: { codec: "jpeg", mode: "transcoded", maxWidth: 640, maxHeight: 480, maxFps: 15 },
+        active: true,
+      };
+      await prepareCallScene(page, {
+        videoTracks: [remoteTrack],
+        mediaFrames: [encodeWxcmJpeg(23, 1, cover)],
+        onDial: () => ({
+          callId: "video-popout-1",
+          revision: 2,
+          kind: "direct",
+          callType: "video",
+          direction: "outgoing",
+          state: "connected",
+          ownedByThisClient: true,
+          controls: [],
+        }),
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Video call", exact: true })).toBeEnabled();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Video call", exact: true }).click();
+      await page.getByRole("button", { name: "Start video call" }).click();
+      const stage = page.getByRole("region", { name: "Call with Mei Chen" });
+      await expect(stage).toBeVisible();
+      await expect
+        .poll(() => stage.locator("canvas.call-video-canvas").evaluate((el) => el.width))
+        .toBeGreaterThan(0);
+      await stage.getByRole("button", { name: "Pop out" }).click();
+      const popout = page.getByRole("region", { name: "Active call with Mei Chen" });
+      await expect(popout).toBeVisible();
+      await expect(popout.getByRole("slider", { name: "Resize popped-out call" })).toBeVisible();
+      const backBtn = page.getByRole("button", { name: "Back to conversations" });
+      if (await backBtn.isVisible()) {
+        await backBtn.click();
+      }
+      await page.getByRole("button", { name: /Daniel Park/ }).click();
+      await expect(page.getByRole("heading", { name: "Daniel Park" })).toBeVisible();
+      await expect(popout).toBeVisible();
+      await expect
+        .poll(() => popout.locator("canvas.call-video-canvas").evaluate((el) => el.width))
+        .toBeGreaterThan(0);
+      await expect(page.getByRole("button", { name: /Mei Chen ·/ })).toBeVisible();
     },
   },
   {
     name: "call-conference-grid",
     route: "chat",
-    description: "An active group video conference in the Theater overlay with multi-participant tiles, mute/unknown indicators and Invite action.",
+    description: "An active group video conference filling the full-app stage with multi-participant tiles, mute/unknown indicators and Invite action.",
     viewports: ["desktop"],
     setup: standardWorld,
     target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
@@ -2325,17 +2608,17 @@ scenes.push(
       await picker.getByRole("checkbox", { name: "Select Mei Chen" }).check();
       await picker.getByRole("checkbox", { name: "Select Daniel Park" }).check();
       await picker.getByRole("button", { name: "Start group video call" }).click();
-      const dialog = page.getByRole("dialog", { name: "Call with Weekend trip" });
-      await expect(dialog).toBeVisible();
-      await expect(dialog.locator(".call-tile")).toHaveCount(4);
-      await expect(dialog.locator(".call-self-view")).toHaveCount(0);
-      await expect(dialog.getByRole("button", { name: "Invite people" })).toBeVisible();
-      await expect(dialog.locator("canvas.call-video-canvas")).toBeVisible();
+      const stage = page.getByRole("region", { name: "Call with Weekend trip" });
+      await expect(stage).toBeVisible();
+      await expect(stage.locator(".call-tile")).toHaveCount(4);
+      await expect(stage.locator(".call-self-view")).toHaveCount(0);
+      await expect(stage.getByRole("button", { name: "Invite people" })).toBeVisible();
+      await expect(stage.locator("canvas.call-video-canvas")).toBeVisible();
       await expect
-        .poll(() => dialog.locator("canvas.call-video-canvas").evaluate((el) => el.width))
+        .poll(() => stage.locator("canvas.call-video-canvas").evaluate((el) => el.width))
         .toBeGreaterThan(0);
       await expect
-        .poll(() => dialog.locator(".call-tile.is-self video.call-local-video").evaluate((v) => v.readyState))
+        .poll(() => stage.locator(".call-tile.is-self video.call-local-video").evaluate((v) => v.readyState))
         .toBeGreaterThanOrEqual(2);
     },
   },
@@ -2604,27 +2887,7 @@ scenes.push(
         const body = await response.json();
         await route.fulfill({ response, json: body?.id ? patchThread(body, -1) : body });
       });
-      await page.route(/\/threads\/[^/]+\/messages(?:\?.*)?$/, async (route) => {
-        const response = await route.fetch();
-        const body = await response.json();
-        const template = body.items?.[0];
-        if (!template) return route.fulfill({ response, json: body });
-        const baseMs = Date.parse("2023-11-14T10:00:00.000Z");
-        const items = summaryMessages
-          .map((item, idx) => ({
-            ...template,
-            ...item,
-            createdAt: new Date(baseMs + idx * 60_000).toISOString(),
-            serverId: String(990200 + idx),
-            quote: item.quote ?? null,
-            link: null,
-            location: undefined,
-            recall: undefined,
-            media: [],
-          }))
-          .reverse();
-        await route.fulfill({ response, json: { ...body, items } });
-      });
+      await routeSummaryMessages(page, summaryMessages);
     },
     ready: async ({ page, expect }) => {
       await expect(page.getByText("Got the transfer, thanks!")).toBeVisible();
@@ -2632,6 +2895,48 @@ scenes.push(
       await expect(page.locator(".summary-redpacket")).toHaveCount(1);
       await expect(page.locator(".summary-contact-card")).toHaveCount(2);
       await expect(page.locator(".summary-call")).toHaveCount(2);
+    },
+  },
+  {
+    name: "message-summaries-expired",
+    route: "chat",
+    description: "An expired transfer and an expired red packet, with the payer's expiry notice.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page, world }) => {
+      await routeSummaryMessages(page, [
+        {
+          id: "scene-sum-transfer-expired",
+          type: 49,
+          appMessageType: 2000,
+          direction: "outgoing",
+          senderId: "sim_self",
+          body: "[Transfer]\n¥0.02 · Expired",
+          summary: { kind: "transfer", status: "expired", amountText: "¥0.02", isGroup: false },
+        },
+        {
+          id: "scene-sum-redpacket-expired",
+          type: 49,
+          appMessageType: 2001,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Red Packet]\nHappy Friday!",
+          summary: { kind: "red_packet", scene: "ordinary", status: "expired", greeting: "Happy Friday!" },
+        },
+        {
+          id: "scene-sum-expired-notice",
+          type: 10000,
+          direction: null,
+          senderId: null,
+          body: "Your transfer wasn't accepted within 24 hours and has expired",
+        },
+      ]);
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".summary-transfer.is-settled")).toHaveCount(1);
+      await expect(page.locator(".summary-redpacket.is-settled")).toHaveCount(1);
+      await expect(page.getByText("has expired")).toBeVisible();
     },
   },
 );

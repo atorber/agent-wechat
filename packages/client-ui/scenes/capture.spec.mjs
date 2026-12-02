@@ -1,6 +1,11 @@
 // Captures every scene at each of its viewports. A fresh simulator hub backs every
 // test, so a scene sees only the data its own setup created, in the same order each
 // run. The UI itself is served once per worker (see server.mjs).
+//
+// Screenshots are taken with argosScreenshot from @argos-ci/playwright, an open-source
+// helper that waits for the page to be stable (fonts, images, busy markers), pauses
+// GIFs and applies masks before calling Playwright. It only writes files; nothing is
+// uploaded (playwright.config.mjs has no upload reporter).
 import { copyFile, mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,9 +21,19 @@ import { startStack } from "./stack.mjs";
 /**
  * Translations captured after English. Each scene runs and is checked in English,
  * then switches language in place (as another window changing the setting would)
- * and is captured again as `<scene>@<viewport>@<language>`.
+ * and is captured again as `<scene>@<viewport>@<language>`, at one viewport only:
+ * see translationViewport.
  */
 const TRANSLATIONS = ["zh-CN"];
+
+/**
+ * The one viewport a scene is captured at in each translation: desktop, which shows
+ * the most text at once, or the scene's first viewport if it has no desktop one.
+ * Layout at the smaller sizes is reviewed in English.
+ */
+function translationViewport(scene) {
+  return scene.viewports.includes("desktop") ? "desktop" : scene.viewports[0];
+}
 
 /** Gitignored, next to the Playwright results; see playwright.config.mjs. */
 const outputRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../.scenes");
@@ -73,7 +88,7 @@ const test = base.extend({
  * Marks animated images so the screenshot shows their first frame, not whichever
  * frame happened to be playing.
  *
- * Argos pauses GIFs before each screenshot, but it recognises one only by a `.gif` or
+ * argosScreenshot pauses GIFs before each screenshot, but it recognises one only by a `.gif` or
  * `data:image/gif` URL, or by `data-image-type="gif"`. The UI shows stickers and other
  * media from `blob:` URLs, so each GIF among those is marked here by its file header.
  */
@@ -119,6 +134,9 @@ for (const scene of scenes) {
         const capture = async (name) => {
           await markBlobGifs(page);
           const attachments = await argosScreenshot(page, name, {
+            // Without an upload reporter the helper writes to `root`; keep it in the
+            // test's (gitignored) results instead of ./screenshots.
+            root: testInfo.outputPath("argos"),
             // Moving the pointer to suppress hover would move an active drag too.
             disableHover: !scene.preservePointer,
             mask: scene.mask?.(page, world) ?? [],
@@ -131,9 +149,11 @@ for (const scene of scenes) {
             await copyFile(png.path, join(outputRoot, "screenshots", `${name}.png`));
           }
         };
+        // A covered scene only runs its checks; the scene it names takes the screenshot.
         const name = `${scene.name}@${viewport}`;
-        await capture(name);
-        for (const language of TRANSLATIONS) {
+        if (!scene.coveredBy) await capture(name);
+        const translations = scene.coveredBy || viewport !== translationViewport(scene) ? [] : TRANSLATIONS;
+        for (const language of translations) {
           await page.evaluate((language) => {
             localStorage.setItem("agentwechat-lang", language);
             dispatchEvent(new StorageEvent("storage", { key: "agentwechat-lang", newValue: language }));

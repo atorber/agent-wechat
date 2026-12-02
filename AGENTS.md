@@ -41,7 +41,7 @@ Native routes/contracts live in `packages/native-client-rust/crates/wechat-api/`
 - Give every new command, flag, public item, tool parameter and config key help text, a doc comment or a description. A new `MISSING` row fails the Interface docs check.
 - Change the account or registry schema only through a new migration and schema version. Never edit an existing migration.
 - In the PR description, name the interface changes and anything the review comment flags as breaking.
-- UI changes are reviewed visually: CI uploads every scene to Argos, and the owner approves the changes there. Add or update a scene in `packages/client-ui/scenes/` when you add or change a screen. Never approve Argos changes yourself.
+- UI changes are reviewed visually: CI compares the scenes' screenshots with main's and shows what changed in one PR comment, and the owner approves with the `visual-approved` label, which the "Visual approval" status checks. Add or update a scene in `packages/client-ui/scenes/` when you add or change a screen. If the comment lists a scene you added as a possible duplicate, give it `coveredBy` or say in the PR why its screen differs. Never add the `visual-approved` label yourself.
 - A PR that changes `interfaces/` needs the owner's `interfaces-approved` label. Never add that label yourself, and never merge while the Interface approval check is pending or failing.
 
 ## Pull request review
@@ -51,18 +51,34 @@ An independent Claude reviewer posts inline comments and one summary comment, wi
 - Before opening a PR, have a fresh agent review the diff, one with none of your session's context: in Claude Code, run `/code-review` on the branch; with other agents, start a new session or subagent given only the diff and this guide. Fix what it finds, or say in the PR why not.
 - Answer every finding from the Claude review: fix it or reply with the reason, then resolve the thread. Fix a Pre-existing finding if it's small; otherwise open an issue for it.
 - After pushing fixes, add the `claude-review` label once to have the new commits reviewed, not after every push. On a fork's PR, it takes someone with write access to the repository.
-- After you push a PR, stay with it while its workflows run, if your environment can watch them (a fork's PR needs approval before its workflows run). Wait for the checks and the Claude review, fix CI failures, and answer the review as above. If no review starts on its own (draft, bot-opened and fork PRs), add the `claude-review` label if you can; otherwise ask the maintainer in a PR comment. Interface approval and Argos wait for the owner, so list them in your summary instead of trying to fix them. The first review is round one, and each push of fixes plus one `claude-review` label starts the next. Stop after three rounds and summarize any open findings in a PR comment for the maintainer.
+- After you push a PR, stay with it while its workflows run, if your environment can watch them (a fork's PR needs approval before its workflows run). Wait for the checks and the Claude review, fix CI failures, and answer the review as above. If no review starts on its own (draft, bot-opened and fork PRs), add the `claude-review` label if you can; otherwise ask the maintainer in a PR comment. Interface approval and Visual approval wait for the owner, so list them in your summary instead of trying to fix them. The first review is round one, and each push of fixes plus one `claude-review` label starts the next. Stop after three rounds and summarize any open findings in a PR comment for the maintainer.
 - Fill in the template's "Risk and rollback" section. Say plainly when installing the previous version would not undo the change, for example after a new migration or a changed stored format.
 - When a bug gets past review and turns up later, in a lab test, from a user or in production, add what the reviewer would have needed to know to this guide or to the review instructions.
 
 ## Videos of UI changes
 
-Make a video of the client UI only when the user asks for one, or when the task is to build or fix a specific use case in the UI. A video shows the flow over time against the simulator; it does not replace the Argos scenes.
+Make a video of the client UI only when the user asks for one, or when the task is to build or fix a specific use case in the UI. A video shows the flow over time against the simulator; it does not replace the scenes.
 
 1. Copy `packages/client-ui/journeys/reply-in-chat.journey.mjs` to `journeys/<name>.journey.mjs` and script the use case: what to seed, which screen to open, the clicks and typing, and any simulator events. "Videos of the UI" in `packages/client-ui/README.md` lists the fields and helpers.
 2. Record it with `pnpm --filter @agent-wechat/client-ui videos <name>`. Check the `-frames.png` contact sheet to confirm it shows the use case, and fix the journey until it does. Give the user the MP4 if your environment can send files.
 3. Commit and push the journey. The UI screenshots workflow records it after the scenes, reusing its simulator build, and posts it in a PR comment.
 4. Once the comment shows the video, delete the journey file in a new commit. Journeys are not kept in the repository unless the user asks; the comment keeps working without the file. To refresh the video after later changes, add the journey back the same way.
+
+## Images and videos in pull requests
+
+To show other images or videos in a PR for review (a CLI recording, a demo, before/after captures), publish them under `refs/pr-media/pr-<number>` once the PR exists, not in the PR's commits. That ref is not a branch, so clones don't fetch it, and the weekly Prune hidden refs workflow deletes it 30 days after the PR closes. CI publishes UI journey videos under `refs/ui-videos/` itself; don't write there or invent other namespaces. Images the docs or a README use belong in the repository as usual.
+
+- Publish only synthetic data: the simulator, a test account, or a page with no account data. The repository is public, and so are these files.
+- Each push replaces the ref with one parentless commit, so include every file the PR still links. Keep each file under 25 MB.
+- Link files by commit: `https://raw.githubusercontent.com/thisnick/agent-wechat/<commit>/<file>`. GitHub shows PNG, JPEG and GIF inline but doesn't play a linked MP4, so show a GIF or PNG preview that links to the MP4.
+
+```bash
+files=(after.png demo.gif demo.mp4)   # paths of the files to publish
+tree=$(for f in "${files[@]}"; do printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$(basename "$f")"; done | git mktree)
+commit=$(git commit-tree "$tree" -m "Media for #<number>")
+git push --force origin "$commit:refs/pr-media/pr-<number>"
+echo "https://raw.githubusercontent.com/thisnick/agent-wechat/$commit/"
+```
 
 ## Documentation site
 
@@ -157,6 +173,6 @@ bash scripts/generate-types.sh --check
 pnpm interfaces --check
 ```
 
-Use `pnpm generate-types` after changing exported Rust types. CI runs tests and builds independently on native x64/ARM64 Linux workers. Prefer CI or an already configured remote builder for release/image builds; do not require local cross-compilers. Build images with `pnpm build:image:amd64` or `pnpm build:image:arm64` on a suitable worker. Builds never authorize deployment. For end-to-end changes, test the built image and CLI against an isolated container in addition to unit tests. The public CLI entry point is `wx`; `pnpm cli` runs the local build. To offload builds or tests to a Boat sandbox, see `scripts/boat/boat.md`.
+Use `pnpm generate-types` after changing exported Rust types. CI runs tests and builds independently on native x64/ARM64 Linux workers. Prefer CI or an already configured remote builder for release/image builds; do not require local cross-compilers. Build images with `pnpm build:image:amd64` or `pnpm build:image:arm64` on a suitable worker. Builds never authorize deployment. For end-to-end changes, test the built image and CLI against an isolated container in addition to unit tests. The public CLI entry point is `wx`; `pnpm cli` runs the local build. To offload builds or tests to a Boat sandbox, see `scripts/boat/boat.md`. To check something on a real macOS desktop without a Mac, see `scripts/revyl/revyl.md`.
 
 For user-facing changes, add a `.changeset/*.md` file with the affected package and appropriate patch/minor/major bump. Keep package docs and README commands aligned with the shipped CLI. Do not document stubs, unverified behavior, or planned features as working.

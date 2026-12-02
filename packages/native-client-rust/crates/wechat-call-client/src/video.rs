@@ -4,14 +4,19 @@
 //! No camera device is ever opened during enumeration, monitoring, or while the
 //! camera is turned off.
 
+#[cfg(target_os = "macos")]
+mod videotoolbox;
+mod y4m;
+
+use crate::transport::debug_call;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    io::Read,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Condvar, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
@@ -28,9 +33,14 @@ use wechat_call_contracts::{
         MAX_VIDEO_PAYLOAD_BYTES,
     },
 };
+use wechat_calls::avi_frames::{AviFrame, AviFrameReader};
+use y4m::Y4mReader;
 
 const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CAPTURE_BUFFER_BYTES: usize = MAX_VIDEO_PAYLOAD_BYTES * 2;
+const MAX_CAPTURE_STDERR_BYTES: usize = 4096;
+/// About three seconds of video.
+const MAX_UNANSWERED_PICTURES: u32 = 45;
 const MAX_DECODE_DIMENSION: u32 = 2048;
 const MAX_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -48,7 +58,13 @@ pub struct FfmpegVideoCapabilities {
     pub ffmpeg_path: Option<PathBuf>,
     pub h265_encode: bool,
     pub h264_encode: bool,
+    /// Whether FFmpeg exposes the macOS VideoToolbox HEVC encoder.
+    pub hevc_videotoolbox: bool,
+    /// Whether FFmpeg exposes the macOS VideoToolbox H.264 encoder.
+    pub h264_videotoolbox: bool,
     pub jpeg_encode: bool,
+    /// Whether FFmpeg has the `-fps_mode` option, which replaced `-vsync` in 5.1.
+    pub fps_mode: bool,
 }
 
 /// Locate the `ffmpeg` binary via explicit override, `WX_FFMPEG_BIN`, or `PATH`.
@@ -109,7 +125,12 @@ pub fn probe_ffmpeg_capabilities(override_path: Option<&Path>) -> FfmpegVideoCap
                 ffmpeg_path: Some(ffmpeg.clone()),
                 h265_encode: has_codec(&encoders, "libx265"),
                 h264_encode: has_codec(&encoders, "libx264"),
+                hevc_videotoolbox: has_codec(&encoders, "hevc_videotoolbox"),
+                h264_videotoolbox: has_codec(&encoders, "h264_videotoolbox"),
                 jpeg_encode: has_codec(&encoders, "mjpeg"),
+                fps_mode: run_ffmpeg_text(ffmpeg, &["-hide_banner", "-h", "long"])
+                    .lines()
+                    .any(|line| line.starts_with("-fps_mode")),
             }
         }
         None => FfmpegVideoCapabilities::default(),
@@ -279,21 +300,65 @@ pub fn list_cameras() -> Vec<CameraDevice> {
     list_cameras_with_ffmpeg(None)
 }
 
-/// Enumerate local camera devices using an optional explicit `ffmpeg` binary path
-/// (used by the desktop app to point at its bundled sidecar).
+type CameraCache = Mutex<BTreeMap<PathBuf, (Instant, Vec<CameraDevice>)>>;
+static CAMERAS: OnceLock<CameraCache> = OnceLock::new();
+const CAMERA_CACHE_TTL: Duration = Duration::from_secs(15);
+const EMPTY_CAMERA_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Enumerate local camera devices, reusing a recent list for the resolved FFmpeg binary.
 pub fn list_cameras_with_ffmpeg(override_ffmpeg: Option<&Path>) -> Vec<CameraDevice> {
+    let resolved = find_ffmpeg(override_ffmpeg);
+    if let Some(ffmpeg) = &resolved {
+        if let Ok(cache) = CAMERAS.get_or_init(CameraCache::default).lock() {
+            if let Some((updated, cameras)) = cache.get(ffmpeg) {
+                let ttl = if cameras.is_empty() {
+                    EMPTY_CAMERA_CACHE_TTL
+                } else {
+                    CAMERA_CACHE_TTL
+                };
+                if updated.elapsed() < ttl {
+                    return cameras.clone();
+                }
+            }
+        }
+    }
+    refresh_cameras(resolved)
+}
+
+/// Bypass the camera-list cache and store the result of a fresh enumeration.
+pub fn list_cameras_fresh_with_ffmpeg(override_ffmpeg: Option<&Path>) -> Vec<CameraDevice> {
+    refresh_cameras(find_ffmpeg(override_ffmpeg))
+}
+
+fn refresh_cameras(ffmpeg: Option<PathBuf>) -> Vec<CameraDevice> {
+    let cameras = query_cameras(ffmpeg.as_deref());
+    if let Some(ffmpeg) = ffmpeg {
+        if let Ok(mut cache) = CAMERAS.get_or_init(CameraCache::default).lock() {
+            if cache.len() >= 8 && !cache.contains_key(&ffmpeg) {
+                if let Some(oldest) = cache.iter().min_by_key(|(_, (updated, _))| *updated) {
+                    let oldest = oldest.0.clone();
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(ffmpeg, (Instant::now(), cameras.clone()));
+        }
+    }
+    cameras
+}
+
+fn query_cameras(ffmpeg: Option<&Path>) -> Vec<CameraDevice> {
     #[cfg(target_os = "linux")]
     {
-        let _ = override_ffmpeg;
+        let _ = ffmpeg;
         list_linux_v4l2_cameras()
     }
     #[cfg(target_os = "macos")]
     {
-        let Some(ffmpeg) = find_ffmpeg(override_ffmpeg) else {
+        let Some(ffmpeg) = ffmpeg else {
             return Vec::new();
         };
         let output = run_ffmpeg_text(
-            &ffmpeg,
+            ffmpeg,
             &[
                 "-hide_banner",
                 "-f",
@@ -308,11 +373,11 @@ pub fn list_cameras_with_ffmpeg(override_ffmpeg: Option<&Path>) -> Vec<CameraDev
     }
     #[cfg(target_os = "windows")]
     {
-        let Some(ffmpeg) = find_ffmpeg(override_ffmpeg) else {
+        let Some(ffmpeg) = ffmpeg else {
             return Vec::new();
         };
         let output = run_ffmpeg_text(
-            &ffmpeg,
+            ffmpeg,
             &[
                 "-hide_banner",
                 "-list_devices",
@@ -327,7 +392,7 @@ pub fn list_cameras_with_ffmpeg(override_ffmpeg: Option<&Path>) -> Vec<CameraDev
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = override_ffmpeg;
+        let _ = ffmpeg;
         Vec::new()
     }
 }
@@ -477,6 +542,77 @@ pub fn client_video_capabilities(
     client_video_capabilities_with_receive(daemon_supports_video, override_ffmpeg, None)
 }
 
+fn videotoolbox_enabled() -> bool {
+    cfg!(target_os = "macos") && std::env::var("WX_CALL_SW_ENCODE").as_deref() != Ok("1")
+}
+
+fn codec_cache_key(codec: CallVideoCodec) -> u8 {
+    match codec {
+        CallVideoCodec::H265 => 1,
+        CallVideoCodec::H264 => 2,
+        CallVideoCodec::Jpeg => 3,
+    }
+}
+
+type FailedHardwareSet = Mutex<BTreeSet<(PathBuf, u8)>>;
+static FAILED_VIDEOTOOLBOX: OnceLock<FailedHardwareSet> = OnceLock::new();
+
+fn is_videotoolbox_failed(ffmpeg: &Path, codec: CallVideoCodec) -> bool {
+    FAILED_VIDEOTOOLBOX
+        .get_or_init(FailedHardwareSet::default)
+        .lock()
+        .is_ok_and(|guard| guard.contains(&(ffmpeg.to_path_buf(), codec_cache_key(codec))))
+}
+
+fn mark_videotoolbox_failed(ffmpeg: &Path, codec: CallVideoCodec) {
+    if let Ok(mut guard) = FAILED_VIDEOTOOLBOX
+        .get_or_init(FailedHardwareSet::default)
+        .lock()
+    {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert((ffmpeg.to_path_buf(), codec_cache_key(codec)));
+    }
+}
+
+fn has_software_encoder(caps: &FfmpegVideoCapabilities, codec: CallVideoCodec) -> bool {
+    match codec {
+        CallVideoCodec::H265 => caps.h265_encode,
+        CallVideoCodec::H264 => caps.h264_encode,
+        CallVideoCodec::Jpeg => caps.jpeg_encode,
+    }
+}
+
+fn has_videotoolbox_encoder(caps: &FfmpegVideoCapabilities, codec: CallVideoCodec) -> bool {
+    match codec {
+        CallVideoCodec::H265 => caps.hevc_videotoolbox,
+        CallVideoCodec::H264 => caps.h264_videotoolbox,
+        CallVideoCodec::Jpeg => false,
+    }
+}
+
+fn can_use_videotoolbox(
+    ffmpeg: &Path,
+    codec: CallVideoCodec,
+    caps: &FfmpegVideoCapabilities,
+    allow_videotoolbox: bool,
+) -> bool {
+    allow_videotoolbox
+        && has_videotoolbox_encoder(caps, codec)
+        && !is_videotoolbox_failed(ffmpeg, codec)
+}
+
+fn stderr_suggests_encoder_failure(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("videotoolbox")
+        || lower.contains("unrecognized option")
+        || lower.contains("unknown option")
+        || lower.contains("error initializing output stream")
+        || lower.contains("error while opening encoder")
+        || lower.contains("failed to create compression session")
+}
+
 /// Compute video capabilities this client should advertise in `call.ready`, with
 /// an optional receive-codec preference override (defaulting to standalone JPEG).
 pub fn client_video_capabilities_with_receive(
@@ -484,16 +620,34 @@ pub fn client_video_capabilities_with_receive(
     override_ffmpeg: Option<&Path>,
     receive_codecs: Option<Vec<CallVideoCodec>>,
 ) -> Option<CallVideoCapabilities> {
+    client_video_capabilities_inner(
+        daemon_supports_video,
+        override_ffmpeg,
+        receive_codecs,
+        videotoolbox_enabled(),
+    )
+}
+
+fn client_video_capabilities_inner(
+    daemon_supports_video: bool,
+    override_ffmpeg: Option<&Path>,
+    receive_codecs: Option<Vec<CallVideoCodec>>,
+    allow_videotoolbox: bool,
+) -> Option<CallVideoCapabilities> {
     if !daemon_supports_video {
         return None;
     }
     let host = probe_ffmpeg_capabilities(override_ffmpeg);
     let mut send_codecs = Vec::new();
-    if host.ffmpeg_path.is_some() {
-        if host.h265_encode {
+    if let Some(ffmpeg) = host.ffmpeg_path.as_deref() {
+        if host.h265_encode
+            || can_use_videotoolbox(ffmpeg, CallVideoCodec::H265, &host, allow_videotoolbox)
+        {
             send_codecs.push(CallVideoCodec::H265);
         }
-        if host.h264_encode {
+        if host.h264_encode
+            || can_use_videotoolbox(ffmpeg, CallVideoCodec::H264, &host, allow_videotoolbox)
+        {
             send_codecs.push(CallVideoCodec::H264);
         }
         if host.jpeg_encode {
@@ -577,8 +731,12 @@ struct CaptureWorker {
     child: Child,
     stop: Arc<AtomicBool>,
     reader: JoinHandle<()>,
+    stderr_reader: Option<JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
     frames: mpsc::Receiver<CapturedVideoFrame>,
     latest_jpeg: Option<Arc<LatestJpegSlot>>,
+    using_videotoolbox: bool,
+    resolved_device: Option<String>,
 }
 
 /// Live FFmpeg camera capture and encoder subprocess.
@@ -587,11 +745,18 @@ struct CaptureWorker {
 /// explicit pre-call preview, and terminated immediately when stopped.
 pub struct LocalVideoCapture {
     source: CameraSource,
+    resolved_device: Option<String>,
     format: CallVideoFormat,
     ffmpeg_path: PathBuf,
+    allow_videotoolbox: bool,
+    using_videotoolbox: bool,
+    received_any_frame: bool,
+    fallback_pending_latch: bool,
     child: Option<Child>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
     frames: mpsc::Receiver<CapturedVideoFrame>,
     latest_jpeg: Option<Arc<LatestJpegSlot>>,
     buffered: VecDeque<CapturedVideoFrame>,
@@ -609,19 +774,43 @@ impl LocalVideoCapture {
         format: CallVideoFormat,
         override_ffmpeg: Option<&Path>,
     ) -> Result<Self> {
+        Self::start_inner(source, format, override_ffmpeg, videotoolbox_enabled())
+    }
+
+    fn start_inner(
+        source: &CameraSource,
+        format: CallVideoFormat,
+        override_ffmpeg: Option<&Path>,
+        allow_videotoolbox: bool,
+    ) -> Result<Self> {
         ensure!(!source.is_off(), "camera source is set to off");
         let ffmpeg = find_ffmpeg(override_ffmpeg).context(
             "ffmpeg is required for outgoing camera capture; install ffmpeg or pass --camera-off",
         )?;
         let started_at = Instant::now();
-        let worker = spawn_capture(&ffmpeg, source, format, started_at)?;
+        let worker = spawn_capture(
+            &ffmpeg,
+            source,
+            None,
+            format,
+            started_at,
+            allow_videotoolbox,
+            true,
+        )?;
         Ok(Self {
             source: source.clone(),
+            resolved_device: worker.resolved_device,
             format,
             ffmpeg_path: ffmpeg,
+            allow_videotoolbox,
+            using_videotoolbox: worker.using_videotoolbox,
+            received_any_frame: false,
+            fallback_pending_latch: false,
             child: Some(worker.child),
             stop: worker.stop,
             reader: Some(worker.reader),
+            stderr_reader: worker.stderr_reader,
+            stderr_buf: worker.stderr_buf,
             frames: worker.frames,
             latest_jpeg: worker.latest_jpeg,
             buffered: VecDeque::with_capacity(16),
@@ -652,22 +841,35 @@ impl LocalVideoCapture {
     /// Await the freshest available captured frame without fixed-interval polling.
     /// Returns `None` once the capture worker exits.
     pub async fn recv_latest(&mut self) -> Option<CapturedVideoFrame> {
-        if let Some(slot) = self.latest_jpeg.clone() {
-            return slot.recv_latest().await;
-        }
-        if let Some(frame) = self.try_recv() {
-            return Some(frame);
-        }
-        let first = self.frames.recv().await?;
-        let mut latest = first;
-        if self.format.codec == CallVideoCodec::Jpeg {
-            while let Ok(frame) = self.frames.try_recv() {
-                latest = frame;
+        loop {
+            if let Some(slot) = self.latest_jpeg.clone() {
+                return slot.recv_latest().await;
             }
-            return Some(latest);
+            if let Some(frame) = self.try_recv() {
+                return Some(frame);
+            }
+            if let Some(first) = self.frames.recv().await {
+                if self.format.codec == CallVideoCodec::Jpeg {
+                    let mut latest = first;
+                    while let Ok(frame) = self.frames.try_recv() {
+                        latest = frame;
+                    }
+                    return Some(latest);
+                }
+                self.buffered.push_back(first);
+                if let Some(frame) = self.try_recv() {
+                    return Some(frame);
+                }
+                continue;
+            }
+            if self.using_videotoolbox
+                && !self.received_any_frame
+                && self.try_fallback_to_software()
+            {
+                continue;
+            }
+            return None;
         }
-        self.buffered.push_back(latest);
-        self.try_recv()
     }
 
     pub fn try_recv(&mut self) -> Option<CapturedVideoFrame> {
@@ -686,49 +888,224 @@ impl LocalVideoCapture {
         // P-frames are never dropped; only skip ahead when a newer self-contained
         // keyframe (IDR + inline parameter sets) is already ready. If overflow occurs,
         // wait for the next keyframe rather than forwarding broken P-frame references.
-        while let Ok(frame) = self.frames.try_recv() {
-            let is_idr_with_config = frame.flags & (FLAG_KEYFRAME | FLAG_CODEC_CONFIG)
-                == (FLAG_KEYFRAME | FLAG_CODEC_CONFIG);
-            if is_idr_with_config {
-                self.buffered.clear();
-                self.wait_for_keyframe = false;
-                self.buffered.push_back(frame);
-            } else if self.wait_for_keyframe {
-                continue;
-            } else if self.buffered.len() >= 32 {
-                self.wait_for_keyframe = true;
-            } else {
-                self.buffered.push_back(frame);
+        let mut disconnected = false;
+        loop {
+            match self.frames.try_recv() {
+                Ok(frame) => {
+                    let is_idr_with_config = frame.flags & (FLAG_KEYFRAME | FLAG_CODEC_CONFIG)
+                        == (FLAG_KEYFRAME | FLAG_CODEC_CONFIG);
+                    if is_idr_with_config {
+                        self.buffered.clear();
+                        self.wait_for_keyframe = false;
+                        self.buffered.push_back(frame);
+                    } else if self.wait_for_keyframe {
+                        continue;
+                    } else if self.buffered.len() >= 32 {
+                        self.wait_for_keyframe = true;
+                    } else {
+                        self.buffered.push_back(frame);
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
         }
-        self.buffered.pop_front()
+        if let Some(frame) = self.buffered.pop_front() {
+            self.note_frame_produced();
+            return Some(frame);
+        }
+        if disconnected && self.using_videotoolbox && !self.received_any_frame {
+            self.try_fallback_to_software();
+        }
+        None
     }
 
-    pub fn request_keyframe(&mut self) -> Result<()> {
-        // Capture pipelines already emit inline-header IDR keyframes every 1.0 s.
-        // Avoid killing and respawning FFmpeg on routine keyframe requests because
-        // doing so blocks the 20 ms audio loop and resets camera/testsrc2 state;
-        // only restart if the child process has unexpectedly exited.
-        let exited = self
-            .child
+    /// Returns whether the capture subprocess is no longer running.
+    ///
+    /// Non-blocking (`try_wait`); latency-sensitive audio loops can check this
+    /// before offloading [`Self::request_keyframe`] to a blocking worker thread.
+    pub fn has_exited(&mut self) -> bool {
+        self.child
             .as_mut()
-            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
-        if !exited {
+            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_)) | Err(_)))
+    }
+
+    /// Recover an exited capture subprocess.
+    ///
+    /// Capture pipelines already emit inline-header IDR keyframes every 1.0 s, so
+    /// this returns immediately without spawning anything while the subprocess is
+    /// still running. When it has unexpectedly exited, recovery may re-enumerate
+    /// OS cameras (to verify macOS AVFoundation indices against shifted screen
+    /// captures); callers on latency-sensitive audio loops should check
+    /// [`Self::has_exited`] and invoke this from a blocking background task.
+    pub fn request_keyframe(&mut self) -> Result<()> {
+        if !self.has_exited() {
             return Ok(());
         }
+        if self.using_videotoolbox && !self.received_any_frame {
+            match self.try_fallback_to_software_outcome() {
+                FallbackOutcome::Respawned => return Ok(()),
+                FallbackOutcome::EncoderUnavailable => bail!("video encoder unavailable"),
+                FallbackOutcome::InputError => {}
+            }
+        }
         self.stop_worker();
+        // Never forward reference frames from the old encoder after a restart,
+        // and never attribute a later input-recovery restart to VideoToolbox failure.
+        self.buffered.clear();
+        self.wait_for_keyframe = true;
+        self.fallback_pending_latch = false;
+        #[cfg(target_os = "macos")]
+        if let CameraSource::Device(id) = &self.source {
+            if id.bytes().all(|byte| byte.is_ascii_digit()) {
+                // A previously verified numeric AVFoundation index can shift onto a
+                // screen-capture source if a camera was unplugged. Re-verify against
+                // a fresh camera list before reopening.
+                ensure!(
+                    list_cameras_fresh_with_ffmpeg(Some(&self.ffmpeg_path))
+                        .iter()
+                        .any(|camera| camera.id == *id),
+                    "camera_unavailable"
+                );
+            }
+        }
         let worker = spawn_capture(
             &self.ffmpeg_path,
             &self.source,
+            None,
             self.format,
             self.started_at,
+            self.allow_videotoolbox,
+            true,
         )?;
+        self.install_worker(worker);
+        Ok(())
+    }
+
+    fn note_frame_produced(&mut self) {
+        if !self.received_any_frame {
+            self.received_any_frame = true;
+            if self.fallback_pending_latch {
+                self.fallback_pending_latch = false;
+                mark_videotoolbox_failed(&self.ffmpeg_path, self.format.codec);
+            }
+        }
+    }
+
+    fn read_stderr_summary(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|buf| {
+                String::from_utf8_lossy(&buf)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_default()
+    }
+
+    fn try_fallback_to_software(&mut self) -> bool {
+        matches!(
+            self.try_fallback_to_software_outcome(),
+            FallbackOutcome::Respawned
+        )
+    }
+
+    fn try_fallback_to_software_outcome(&mut self) -> FallbackOutcome {
+        self.stop_worker();
+        let stderr = self.read_stderr_summary();
+        self.using_videotoolbox = false;
+        self.buffered.clear();
+        self.wait_for_keyframe = true;
+
+        // Only treat pre-first-frame exits with encoder diagnostics (or an abrupt
+        // silent crash) as VideoToolbox failures. Input/device errors (busy camera,
+        // denied permission, unplugged USB device) must not respawn on a potentially
+        // shifted macOS device index or permanently disable VideoToolbox.
+        if !stderr.is_empty() && !stderr_suggests_encoder_failure(&stderr) {
+            debug_call(
+                "video-cap",
+                format_args!(
+                    "capture {:?} exited before first frame due to input error (keeping VideoToolbox enabled): {stderr}",
+                    self.format.codec
+                ),
+            );
+            return FallbackOutcome::InputError;
+        }
+
+        let caps = probe_ffmpeg_capabilities(Some(&self.ffmpeg_path));
+        if !has_software_encoder(&caps, self.format.codec) {
+            if stderr_suggests_encoder_failure(&stderr) {
+                mark_videotoolbox_failed(&self.ffmpeg_path, self.format.codec);
+            }
+            debug_call(
+                "video-cap",
+                format_args!(
+                    "VideoToolbox {:?} exited before first frame with no software fallback: {}",
+                    self.format.codec,
+                    if stderr.is_empty() {
+                        "(no stderr)"
+                    } else {
+                        &stderr
+                    }
+                ),
+            );
+            return FallbackOutcome::EncoderUnavailable;
+        }
+        debug_call(
+            "video-cap",
+            format_args!(
+                "VideoToolbox {:?} exited before first frame; falling back to software encoder: {}",
+                self.format.codec,
+                if stderr.is_empty() {
+                    "(no stderr)"
+                } else {
+                    &stderr
+                }
+            ),
+        );
+        // Reuse the concrete device resolved at initial startup so fallback never
+        // blocks the caller's audio loop re-enumerating cameras.
+        match spawn_capture(
+            &self.ffmpeg_path,
+            &self.source,
+            self.resolved_device.as_deref(),
+            self.format,
+            self.started_at,
+            false,
+            false,
+        ) {
+            Ok(worker) => {
+                self.allow_videotoolbox = false;
+                self.fallback_pending_latch = true;
+                self.install_worker(worker);
+                FallbackOutcome::Respawned
+            }
+            Err(error) => {
+                debug_call(
+                    "video-cap",
+                    format_args!("software video fallback failed to start: {error:#}"),
+                );
+                FallbackOutcome::EncoderUnavailable
+            }
+        }
+    }
+
+    fn install_worker(&mut self, worker: CaptureWorker) {
         self.child = Some(worker.child);
         self.stop = worker.stop;
         self.reader = Some(worker.reader);
+        self.stderr_reader = worker.stderr_reader;
+        self.stderr_buf = worker.stderr_buf;
         self.frames = worker.frames;
         self.latest_jpeg = worker.latest_jpeg;
-        Ok(())
+        self.using_videotoolbox = worker.using_videotoolbox;
+        self.resolved_device = worker.resolved_device;
     }
 
     fn stop_worker(&mut self) {
@@ -738,6 +1115,9 @@ impl LocalVideoCapture {
             let _ = child.wait();
         }
         if let Some(handle) = self.reader.take() {
+            join_reader(handle);
+        }
+        if let Some(handle) = self.stderr_reader.take() {
             let _ = handle.join();
         }
     }
@@ -749,11 +1129,26 @@ impl Drop for LocalVideoCapture {
     }
 }
 
-fn resolve_device_input(source: &CameraSource, ffmpeg: &Path) -> Result<String> {
+fn resolve_device_input(
+    source: &CameraSource,
+    ffmpeg: &Path,
+    allow_fresh_probe: bool,
+) -> Result<String> {
     match source {
         CameraSource::Device(device) => Ok(device.clone()),
         CameraSource::Auto => {
-            let cameras = list_cameras_with_ffmpeg(Some(ffmpeg));
+            #[cfg(target_os = "macos")]
+            let cameras = if allow_fresh_probe {
+                // AVFoundation camera indices can shift into the screen-capture range.
+                list_cameras_fresh_with_ffmpeg(Some(ffmpeg))
+            } else {
+                list_cameras_with_ffmpeg(Some(ffmpeg))
+            };
+            #[cfg(not(target_os = "macos"))]
+            let cameras = {
+                let _ = allow_fresh_probe;
+                list_cameras_with_ffmpeg(Some(ffmpeg))
+            };
             if let Some(first) = cameras.into_iter().next() {
                 return Ok(first.id);
             }
@@ -784,23 +1179,87 @@ fn resolve_device_input(source: &CameraSource, ffmpeg: &Path) -> Result<String> 
     }
 }
 
-fn spawn_capture(
+enum FallbackOutcome {
+    Respawned,
+    EncoderUnavailable,
+    InputError,
+}
+
+fn spawn_stderr_drain(
+    stderr: Option<std::process::ChildStderr>,
+    thread_name: &str,
+) -> (Arc<Mutex<Vec<u8>>>, Option<JoinHandle<()>>) {
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_reader = stderr.and_then(|mut stream| {
+        let buf = stderr_buf.clone();
+        thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = buf.lock() {
+                                let remaining =
+                                    MAX_CAPTURE_STDERR_BYTES.saturating_sub(guard.len());
+                                if remaining > 0 {
+                                    guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()
+    });
+    (stderr_buf, stderr_reader)
+}
+
+fn format_stderr_summary(stderr_buf: &Arc<Mutex<Vec<u8>>>) -> String {
+    stderr_buf
+        .lock()
+        .map(|buf| {
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_h26x_encoder(
+    ffmpeg: &Path,
+    codec: CallVideoCodec,
+    allow_videotoolbox: bool,
+) -> Result<bool> {
+    let pre_rotate_ccw = matches!(codec, CallVideoCodec::H265 | CallVideoCodec::H264);
+    let caps = probe_ffmpeg_capabilities(Some(ffmpeg));
+    let videotoolbox =
+        pre_rotate_ccw && can_use_videotoolbox(ffmpeg, codec, &caps, allow_videotoolbox);
+    if !videotoolbox && pre_rotate_ccw {
+        ensure!(
+            has_software_encoder(&caps, codec),
+            "ffmpeg has no available {:?} encoder",
+            codec
+        );
+    }
+    Ok(videotoolbox)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_camera_input_args(
+    cmd: &mut Command,
     ffmpeg: &Path,
     source: &CameraSource,
-    format: CallVideoFormat,
-    started_at: Instant,
-) -> Result<CaptureWorker> {
-    let width = format.max_width.clamp(160, 640) & !1;
-    let height = format.max_height.clamp(120, 480) & !1;
-    let max_fps = if format.codec == CallVideoCodec::Jpeg {
-        30
-    } else {
-        15
-    };
-    let fps = format.max_fps.clamp(1, max_fps);
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error"]);
-
+    pre_resolved_device: Option<&str>,
+    width: u16,
+    height: u16,
+    fps: u8,
+    allow_fresh_probe: bool,
+) -> Result<Option<String>> {
     match source {
         CameraSource::Test => {
             cmd.args([
@@ -810,6 +1269,7 @@ fn spawn_capture(
                 "-i",
                 &format!("testsrc2=size={width}x{height}:rate={fps}"),
             ]);
+            Ok(None)
         }
         CameraSource::Smpte => {
             cmd.args([
@@ -819,6 +1279,7 @@ fn spawn_capture(
                 "-i",
                 &format!("smptebars=size={width}x{height}:rate={fps}"),
             ]);
+            Ok(None)
         }
         CameraSource::Color(spec) => {
             ensure!(
@@ -836,6 +1297,7 @@ fn spawn_capture(
                 "-i",
                 &format!("color=c={spec}:size={width}x{height}:rate={fps}"),
             ]);
+            Ok(None)
         }
         CameraSource::File(path) => {
             ensure!(path.is_file(), "camera file not found: {}", path.display());
@@ -845,9 +1307,13 @@ fn spawn_capture(
             input.push(canonical.as_os_str());
             cmd.args(["-re", "-stream_loop", "-1", "-i"]);
             cmd.arg(input);
+            Ok(None)
         }
         CameraSource::Auto | CameraSource::Device(_) => {
-            let device = resolve_device_input(source, ffmpeg)?;
+            let device = match pre_resolved_device {
+                Some(device) => device.to_owned(),
+                None => resolve_device_input(source, ffmpeg, allow_fresh_probe)?,
+            };
             cmd.args(["-fflags", "nobuffer", "-flags", "low_delay"]);
             #[cfg(target_os = "linux")]
             {
@@ -866,42 +1332,76 @@ fn spawn_capture(
             {
                 // Request 30 fps from AVFoundation (omitting `-framerate` falls back to FFmpeg's
                 // 29.97 ntsc default, which some Apple Silicon FaceTime/Continuity cameras reject);
-                // the output `-vf fps={fps}` filter below enforces the negotiated call rate.
+                // the output `frame_rate_filter` below enforces the negotiated call rate.
                 cmd.args(["-f", "avfoundation", "-framerate", "30", "-i", &device]);
             }
             #[cfg(target_os = "windows")]
             {
-                // Let DirectShow negotiate the webcam's native rate; `-vf fps={fps}` throttles output.
+                // Let DirectShow negotiate the webcam's native rate; `frame_rate_filter` throttles output.
                 cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
             }
+            Ok(Some(device))
         }
         CameraSource::Off => bail!("camera source is off"),
     }
+}
 
-    // Pre-rotate outgoing wire H.265/H.264 90° CCW to match mobile/conference WeChat receivers
-    // (which apply +90° CW display rotation). Keep JPEG unrotated for local pre-call previews
-    // and daemon-side transcoded TX.
-    let pre_rotate_ccw = matches!(format.codec, CallVideoCodec::H265 | CallVideoCodec::H264);
-    let scale = match format.codec {
-        CallVideoCodec::H265 | CallVideoCodec::H264 => format!(
-            "fps={fps},scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,transpose=2"
-        ),
-        CallVideoCodec::Jpeg => format!(
-            "fps={fps},scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:out_range=full,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=full"
-        ),
-    };
-    cmd.args(["-vf", &scale, "-an", "-sn", "-dn"]);
+/// FFmpeg's option for repeating or dropping frames to fit the output rate.
+fn frame_sync_option(ffmpeg: &Path) -> &'static str {
+    if probe_ffmpeg_capabilities(Some(ffmpeg)).fps_mode {
+        "-fps_mode"
+    } else {
+        "-vsync"
+    }
+}
 
+/// Limit frames to `fps` without holding any back. FFmpeg's `fps` filter only passes a frame
+/// on once the next one arrives. A quarter of a frame period is allowed for timing jitter, and
+/// frames that arrive together after a stall still keep a minimum spacing.
+fn frame_rate_filter(fps: u8) -> String {
+    format!(
+        "select='if(isnan(t),1,if(gte(t,ld(0)-0.25/{fps})*(isnan(prev_selected_t)+gte(t-prev_selected_t,0.4/{fps})),st(0,max(ld(0)+1/{fps},t-0.5/{fps}));1,0))'"
+    )
+}
+
+fn append_encoder_output_args(
+    cmd: &mut Command,
+    ffmpeg: &Path,
+    format: CallVideoFormat,
+    fps: u8,
+    videotoolbox: bool,
+    jpeg_quality: &str,
+) {
     let gop = u32::from(fps).max(1);
-    let kbps = format.bitrate_kbps.unwrap_or(350).clamp(120, 1500);
+    let kbps = encoder_kbps(format);
     let bitrate = format!("{kbps}k");
     let maxrate = format!("{}k", kbps.saturating_mul(3) / 2);
     let bufsize = format!("{kbps}k");
 
-    match format.codec {
-        CallVideoCodec::H265 => {
+    // Repeat frames for a slow camera, to keep the bitrate and the one-second keyframe interval.
+    // Independent images gain nothing from it, and the repeats would hide newer ones.
+    let frame_sync = frame_sync_option(ffmpeg);
+    if format.codec == CallVideoCodec::Jpeg {
+        // Frames keep their own times; the default time base could round two to the same one.
+        cmd.args([frame_sync, "passthrough", "-enc_time_base", "1/1000"]);
+    } else {
+        cmd.args(["-r", &fps.to_string(), frame_sync, "cfr"]);
+    }
+    match (format.codec, videotoolbox) {
+        (_, true) => {
+            cmd.args([
+                "-pix_fmt",
+                "yuv420p",
+                "-flush_packets",
+                "1",
+                "-f",
+                "yuv4mpegpipe",
+                "pipe:1",
+            ]);
+        }
+        (CallVideoCodec::H265, false) => {
             let x265_params = format!(
-                "repeat-headers=1:bframes=0:frame-threads=1:keyint={gop}:min-keyint=1:scenecut=0:rc-lookahead=0:log-level=error"
+                "repeat-headers=1:open-gop=0:bframes=0:frame-threads=1:keyint={gop}:min-keyint=1:scenecut=0:rc-lookahead=0:log-level=error"
             );
             cmd.args([
                 "-c:v",
@@ -923,11 +1423,11 @@ fn spawn_capture(
                 "-flush_packets",
                 "1",
                 "-f",
-                "hevc",
+                "avi",
                 "pipe:1",
             ]);
         }
-        CallVideoCodec::H264 => {
+        (CallVideoCodec::H264, false) => {
             cmd.args([
                 "-c:v",
                 "libx264",
@@ -956,22 +1456,26 @@ fn spawn_capture(
                 "-flush_packets",
                 "1",
                 "-f",
-                "h264",
+                "avi",
                 "pipe:1",
             ]);
         }
-        CallVideoCodec::Jpeg => {
+        (CallVideoCodec::Jpeg, false) => {
             cmd.args([
                 "-strict",
                 "unofficial",
                 "-c:v",
                 "mjpeg",
+                // With a fixed quality the encoder otherwise uses frame threads, which hold
+                // a frame back.
+                "-threads",
+                "1",
                 "-pix_fmt",
                 "yuv420p",
                 "-color_range",
                 "pc",
                 "-q:v",
-                "7",
+                jpeg_quality,
                 "-flush_packets",
                 "1",
                 "-f",
@@ -980,6 +1484,58 @@ fn spawn_capture(
             ]);
         }
     }
+}
+
+fn spawn_capture(
+    ffmpeg: &Path,
+    source: &CameraSource,
+    pre_resolved_device: Option<&str>,
+    format: CallVideoFormat,
+    started_at: Instant,
+    allow_videotoolbox: bool,
+    allow_fresh_probe: bool,
+) -> Result<CaptureWorker> {
+    let width = format.max_width.clamp(160, 640) & !1;
+    let height = format.max_height.clamp(120, 480) & !1;
+    let max_fps = if format.codec == CallVideoCodec::Jpeg {
+        30
+    } else {
+        15
+    };
+    let fps = format.max_fps.clamp(1, max_fps);
+
+    // Pre-rotate outgoing wire H.265/H.264 90° CCW to match mobile/conference WeChat receivers
+    // (which apply +90° CW display rotation). Keep JPEG unrotated for local pre-call previews
+    // and daemon-side transcoded TX.
+    let pre_rotate_ccw = matches!(format.codec, CallVideoCodec::H265 | CallVideoCodec::H264);
+    let using_videotoolbox = resolve_h26x_encoder(ffmpeg, format.codec, allow_videotoolbox)?;
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    let resolved_device = append_camera_input_args(
+        &mut cmd,
+        ffmpeg,
+        source,
+        pre_resolved_device,
+        width,
+        height,
+        fps,
+        allow_fresh_probe,
+    )?;
+
+    let rate = frame_rate_filter(fps);
+    let range = raw_range(using_videotoolbox);
+    let scale = match format.codec {
+        CallVideoCodec::H265 | CallVideoCodec::H264 => format!(
+            "{rate},scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2{range},transpose=2"
+        ),
+        CallVideoCodec::Jpeg => format!(
+            "{rate},scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:out_range=full,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=full"
+        ),
+    };
+    cmd.args(["-vf", &scale, "-an", "-sn", "-dn"]);
+
+    append_encoder_output_args(&mut cmd, ffmpeg, format, fps, using_videotoolbox, "7");
 
     #[cfg(windows)]
     {
@@ -989,21 +1545,39 @@ fn spawn_capture(
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("failed to start ffmpeg camera capture")?;
-    let stdout = child.stdout.take().context("missing ffmpeg video stdout")?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("missing ffmpeg video stdout");
+    };
+    let (stderr_buf, stderr_reader) = spawn_stderr_drain(child.stderr.take(), "wx-call-video-err");
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
     let codec = format.codec;
     let latest_jpeg = (codec == CallVideoCodec::Jpeg).then(|| Arc::new(LatestJpegSlot::new()));
     let worker_jpeg = latest_jpeg.clone();
+    let worker_stderr = stderr_buf.clone();
     let channel_cap = if codec == CallVideoCodec::Jpeg { 1 } else { 32 };
     let (tx, rx) = mpsc::channel(channel_cap);
     let reader = match thread::Builder::new()
         .name("wx-call-video-cap".into())
         .spawn(move || {
             let rotation_flags = if pre_rotate_ccw { FLAG_ROTATE_90 } else { 0 };
+            if using_videotoolbox {
+                return read_raw_stream(
+                    stdout,
+                    format,
+                    fps,
+                    rotation_flags,
+                    &worker_stop,
+                    started_at,
+                    tx,
+                    &worker_stderr,
+                );
+            }
             read_captured_stream(
                 stdout,
                 codec,
@@ -1018,6 +1592,9 @@ fn spawn_capture(
         Err(error) => {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(handle) = stderr_reader {
+                let _ = handle.join();
+            }
             return Err(error).context("failed to spawn video capture reader");
         }
     };
@@ -1025,8 +1602,819 @@ fn spawn_capture(
         child,
         stop,
         reader,
+        stderr_reader,
+        stderr_buf,
         frames: rx,
         latest_jpeg,
+        using_videotoolbox,
+        resolved_device,
+    })
+}
+
+enum CameraFrameSink {
+    Encoder(std::sync::mpsc::SyncSender<Vec<u8>>),
+    JpegPassthrough(Arc<LatestJpegSlot>),
+}
+
+struct CameraStageWorker {
+    child: Child,
+    stop: Arc<AtomicBool>,
+    reader: JoinHandle<()>,
+    stderr_reader: Option<JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    self_view: Arc<LatestJpegSlot>,
+    sink: Arc<Mutex<Option<CameraFrameSink>>>,
+}
+
+struct EncoderWorker {
+    child: Child,
+    stop: Arc<AtomicBool>,
+    writer: JoinHandle<()>,
+    reader: JoinHandle<()>,
+    stderr_reader: Option<JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    input_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    frames: mpsc::Receiver<CapturedVideoFrame>,
+    using_videotoolbox: bool,
+}
+
+struct AttachedEncoder {
+    format: CallVideoFormat,
+    allow_videotoolbox: bool,
+    using_videotoolbox: bool,
+    received_any_frame: bool,
+    fallback_pending_latch: bool,
+    worker: Option<EncoderWorker>,
+    jpeg_passthrough: Option<Arc<LatestJpegSlot>>,
+    buffered: VecDeque<CapturedVideoFrame>,
+    wait_for_keyframe: bool,
+}
+
+impl AttachedEncoder {
+    fn stop_worker(&mut self, sink: &Arc<Mutex<Option<CameraFrameSink>>>) {
+        if let Ok(mut guard) = sink.lock() {
+            *guard = None;
+        }
+        self.jpeg_passthrough = None;
+        if let Some(mut worker) = self.worker.take() {
+            worker.stop.store(true, Ordering::Release);
+            drop(worker.input_tx);
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+            let _ = worker.writer.join();
+            join_reader(worker.reader);
+            if let Some(handle) = worker.stderr_reader {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Two-stage local camera capture with an attachable wire encoder.
+///
+/// Stage 1 opens the camera once and streams unrotated MJPEG frames for live
+/// local self-view (during preview, dialing/ringing, and connected calls).
+/// Stage 2 attaches when a call connects and encodes those frames to the
+/// negotiated wire codec (H.265/H.264 with macOS VideoToolbox + software
+/// fallback, or direct JPEG passthrough) without reopening the camera or
+/// decoding H.26x back for self-view.
+pub struct LocalCameraCapture {
+    source: CameraSource,
+    capture_width: u16,
+    capture_height: u16,
+    capture_fps: u8,
+    ffmpeg_path: PathBuf,
+    allow_videotoolbox: bool,
+    started_at: Instant,
+    stage1: Option<CameraStageWorker>,
+    desired_encoder_format: Option<CallVideoFormat>,
+    encoder: Option<AttachedEncoder>,
+}
+
+impl LocalCameraCapture {
+    /// Open the local camera for unrotated MJPEG self-view capture. No wire
+    /// encoder starts until [`Self::attach_encoder`] is called.
+    pub fn start(
+        source: &CameraSource,
+        max_width: u16,
+        max_height: u16,
+        max_fps: u8,
+        override_ffmpeg: Option<&Path>,
+    ) -> Result<Self> {
+        Self::start_inner(
+            source,
+            max_width,
+            max_height,
+            max_fps,
+            override_ffmpeg,
+            videotoolbox_enabled(),
+        )
+    }
+
+    fn start_inner(
+        source: &CameraSource,
+        max_width: u16,
+        max_height: u16,
+        max_fps: u8,
+        override_ffmpeg: Option<&Path>,
+        allow_videotoolbox: bool,
+    ) -> Result<Self> {
+        ensure!(!source.is_off(), "camera source is set to off");
+        let ffmpeg = find_ffmpeg(override_ffmpeg).context(
+            "ffmpeg is required for outgoing camera capture; install ffmpeg or pass --camera-off",
+        )?;
+        let capture_width = max_width.clamp(160, 640) & !1;
+        let capture_height = max_height.clamp(120, 480) & !1;
+        let capture_fps = max_fps.clamp(1, 30);
+        let started_at = Instant::now();
+        let stage1 = spawn_camera_stage(
+            &ffmpeg,
+            source,
+            capture_width,
+            capture_height,
+            capture_fps,
+            started_at,
+        )?;
+        Ok(Self {
+            source: source.clone(),
+            capture_width,
+            capture_height,
+            capture_fps,
+            ffmpeg_path: ffmpeg,
+            allow_videotoolbox,
+            started_at,
+            stage1: Some(stage1),
+            desired_encoder_format: None,
+            encoder: None,
+        })
+    }
+
+    /// Return the latest unrotated self-view JPEG without blocking.
+    pub fn try_recv_self_view(&self) -> Option<Vec<u8>> {
+        Some(self.stage1.as_ref()?.self_view.try_take()?.bytes)
+    }
+
+    /// Await the latest unrotated self-view JPEG; returns `None` once Stage 1 exits.
+    pub async fn recv_latest_self_view(&self) -> Option<Vec<u8>> {
+        let slot = self.stage1.as_ref()?.self_view.clone();
+        Some(slot.recv_latest().await?.bytes)
+    }
+
+    /// Return the currently attached wire encoder format, if any.
+    pub fn active_encoder_format(&self) -> Option<CallVideoFormat> {
+        self.encoder.as_ref().map(|enc| enc.format)
+    }
+
+    /// Check whether the underlying Stage 1 camera capture process is still alive.
+    pub fn is_camera_alive(&mut self) -> bool {
+        self.stage1
+            .as_mut()
+            .is_some_and(|stage| matches!(stage.child.try_wait(), Ok(None)))
+    }
+
+    /// Returns whether Stage 1 capture or an attached Stage 2 encoder subprocess
+    /// has unexpectedly exited (or needs re-attachment after an earlier failure).
+    ///
+    /// Non-blocking (`try_wait`); latency-sensitive audio loops can check this
+    /// before offloading [`Self::request_keyframe`] to a blocking worker thread.
+    pub fn has_exited(&mut self) -> bool {
+        if !self.is_camera_alive() {
+            return true;
+        }
+        let Some(enc) = self.encoder.as_mut() else {
+            return self.desired_encoder_format.is_some();
+        };
+        if enc.jpeg_passthrough.is_some() {
+            return false;
+        }
+        enc.worker
+            .as_mut()
+            .is_none_or(|w| matches!(w.child.try_wait(), Ok(Some(_)) | Err(_)))
+    }
+
+    #[cfg(test)]
+    fn stage1_pid(&self) -> Option<u32> {
+        self.stage1.as_ref().map(|stage| stage.child.id())
+    }
+
+    /// Attach or update the Stage 2 wire video encoder without reopening the camera.
+    pub fn attach_encoder(&mut self, format: CallVideoFormat) -> Result<()> {
+        self.desired_encoder_format = Some(format);
+        if let Some(existing) = self.encoder.as_mut() {
+            if existing.format == format {
+                let alive = existing.jpeg_passthrough.is_some()
+                    || existing
+                        .worker
+                        .as_mut()
+                        .is_some_and(|w| matches!(w.child.try_wait(), Ok(None)));
+                if alive {
+                    return Ok(());
+                }
+            }
+        }
+        self.stop_encoder();
+        let sink = self
+            .stage1
+            .as_ref()
+            .context("camera capture is not running")?
+            .sink
+            .clone();
+
+        if format.codec == CallVideoCodec::Jpeg {
+            let slot = Arc::new(LatestJpegSlot::new());
+            if let Ok(mut guard) = sink.lock() {
+                *guard = Some(CameraFrameSink::JpegPassthrough(slot.clone()));
+            }
+            self.encoder = Some(AttachedEncoder {
+                format,
+                allow_videotoolbox: false,
+                using_videotoolbox: false,
+                received_any_frame: false,
+                fallback_pending_latch: false,
+                worker: None,
+                jpeg_passthrough: Some(slot),
+                buffered: VecDeque::new(),
+                wait_for_keyframe: false,
+            });
+            return Ok(());
+        }
+
+        let worker = spawn_video_encoder(
+            &self.ffmpeg_path,
+            format,
+            self.started_at,
+            self.allow_videotoolbox,
+        )?;
+        let input_tx = worker.input_tx.clone();
+        let using_videotoolbox = worker.using_videotoolbox;
+        if let Ok(mut guard) = sink.lock() {
+            *guard = Some(CameraFrameSink::Encoder(input_tx));
+        }
+        self.encoder = Some(AttachedEncoder {
+            format,
+            allow_videotoolbox: self.allow_videotoolbox,
+            using_videotoolbox,
+            received_any_frame: false,
+            fallback_pending_latch: false,
+            worker: Some(worker),
+            jpeg_passthrough: None,
+            buffered: VecDeque::with_capacity(16),
+            wait_for_keyframe: false,
+        });
+        Ok(())
+    }
+
+    /// Stop Stage 2 wire encoding while keeping Stage 1 camera capture and self-view running.
+    pub fn detach_encoder(&mut self) {
+        self.desired_encoder_format = None;
+        self.stop_encoder();
+    }
+
+    fn stop_encoder(&mut self) {
+        if let Some(mut enc) = self.encoder.take() {
+            if let Some(stage1) = self.stage1.as_ref() {
+                enc.stop_worker(&stage1.sink);
+            } else {
+                let dummy = Arc::new(Mutex::new(None));
+                enc.stop_worker(&dummy);
+            }
+        }
+    }
+
+    /// Non-blocking drain of the next encoded wire frame from Stage 2.
+    pub fn try_recv_encoded(&mut self) -> Option<CapturedVideoFrame> {
+        let sink = self.stage1.as_ref()?.sink.clone();
+        let enc = self.encoder.as_mut()?;
+        if let Some(slot) = &enc.jpeg_passthrough {
+            return slot.try_take();
+        }
+        let mut disconnected = false;
+        if let Some(worker) = enc.worker.as_mut() {
+            loop {
+                match worker.frames.try_recv() {
+                    Ok(frame) => {
+                        let is_idr_with_config = frame.flags & (FLAG_KEYFRAME | FLAG_CODEC_CONFIG)
+                            == (FLAG_KEYFRAME | FLAG_CODEC_CONFIG);
+                        if is_idr_with_config {
+                            enc.buffered.clear();
+                            enc.wait_for_keyframe = false;
+                            enc.buffered.push_back(frame);
+                        } else if enc.wait_for_keyframe {
+                            continue;
+                        } else if enc.buffered.len() >= 32 {
+                            enc.wait_for_keyframe = true;
+                        } else {
+                            enc.buffered.push_back(frame);
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(frame) = enc.buffered.pop_front() {
+            if !enc.received_any_frame {
+                enc.received_any_frame = true;
+                if enc.fallback_pending_latch {
+                    enc.fallback_pending_latch = false;
+                    mark_videotoolbox_failed(&self.ffmpeg_path, enc.format.codec);
+                }
+            }
+            return Some(frame);
+        }
+        if disconnected && enc.using_videotoolbox && !enc.received_any_frame {
+            self.try_encoder_fallback_to_software(&sink);
+        }
+        None
+    }
+
+    /// Recover an exited Stage 2 encoder (without reopening Stage 1) or an exited
+    /// Stage 1 camera capture.
+    ///
+    /// Returns immediately while both running stages are healthy. When Stage 1 has
+    /// exited, recovery may re-enumerate OS cameras (to verify macOS AVFoundation
+    /// indices against shifted screen captures); callers on latency-sensitive audio
+    /// loops should check [`Self::has_exited`] and invoke this from a blocking task.
+    pub fn request_keyframe(&mut self) -> Result<()> {
+        // First recover Stage 1 only if the camera capture subprocess actually exited.
+        let stage1_exited = !self.is_camera_alive();
+        if stage1_exited {
+            self.stop_encoder();
+            self.stop_stage1();
+            #[cfg(target_os = "macos")]
+            if let CameraSource::Device(id) = &self.source {
+                if id.bytes().all(|byte| byte.is_ascii_digit()) {
+                    ensure!(
+                        list_cameras_fresh_with_ffmpeg(Some(&self.ffmpeg_path))
+                            .iter()
+                            .any(|camera| camera.id == *id),
+                        "camera_unavailable"
+                    );
+                }
+            }
+            let stage1 = spawn_camera_stage(
+                &self.ffmpeg_path,
+                &self.source,
+                self.capture_width,
+                self.capture_height,
+                self.capture_fps,
+                self.started_at,
+            )?;
+            self.stage1 = Some(stage1);
+            if let Some(format) = self.desired_encoder_format {
+                self.attach_encoder(format)?;
+            }
+            return Ok(());
+        }
+
+        // Stage 1 is healthy; re-attach Stage 2 if an earlier recovery left it unattached.
+        if self.encoder.is_none() {
+            if let Some(format) = self.desired_encoder_format {
+                self.attach_encoder(format)?;
+            }
+            return Ok(());
+        }
+
+        // Check whether Stage 2 needs recovery without touching the camera.
+        let Some(sink) = self.stage1.as_ref().map(|s| s.sink.clone()) else {
+            return Ok(());
+        };
+        let Some(enc) = self.encoder.as_mut() else {
+            return Ok(());
+        };
+        if enc.jpeg_passthrough.is_some() {
+            return Ok(());
+        }
+        let enc_exited = enc
+            .worker
+            .as_mut()
+            .is_none_or(|w| matches!(w.child.try_wait(), Ok(Some(_)) | Err(_)));
+        if !enc_exited {
+            return Ok(());
+        }
+        if enc.using_videotoolbox && !enc.received_any_frame {
+            match self.try_encoder_fallback_to_software(&sink) {
+                FallbackOutcome::Respawned => return Ok(()),
+                FallbackOutcome::EncoderUnavailable => bail!("video encoder unavailable"),
+                FallbackOutcome::InputError => {}
+            }
+        }
+        let Some(enc) = self.encoder.as_mut() else {
+            return Ok(());
+        };
+        let format = enc.format;
+        let allow_vt = enc.allow_videotoolbox;
+        enc.stop_worker(&sink);
+        enc.buffered.clear();
+        enc.wait_for_keyframe = true;
+        enc.fallback_pending_latch = false;
+        let worker = spawn_video_encoder(&self.ffmpeg_path, format, self.started_at, allow_vt)?;
+        let input_tx = worker.input_tx.clone();
+        enc.using_videotoolbox = worker.using_videotoolbox;
+        enc.worker = Some(worker);
+        if let Ok(mut guard) = sink.lock() {
+            *guard = Some(CameraFrameSink::Encoder(input_tx));
+        }
+        Ok(())
+    }
+
+    fn try_encoder_fallback_to_software(
+        &mut self,
+        sink: &Arc<Mutex<Option<CameraFrameSink>>>,
+    ) -> FallbackOutcome {
+        let Some(enc) = self.encoder.as_mut() else {
+            return FallbackOutcome::EncoderUnavailable;
+        };
+        let stderr_buf = enc.worker.as_ref().map(|w| w.stderr_buf.clone());
+        enc.stop_worker(sink);
+        let stderr = stderr_buf
+            .as_ref()
+            .map(format_stderr_summary)
+            .unwrap_or_default();
+        enc.using_videotoolbox = false;
+        enc.buffered.clear();
+        enc.wait_for_keyframe = true;
+
+        if !stderr.is_empty() && !stderr_suggests_encoder_failure(&stderr) {
+            debug_call(
+                "video-enc",
+                format_args!(
+                    "encoder {:?} exited before first frame due to non-encoder error (keeping VideoToolbox enabled): {stderr}",
+                    enc.format.codec
+                ),
+            );
+            return FallbackOutcome::InputError;
+        }
+
+        let caps = probe_ffmpeg_capabilities(Some(&self.ffmpeg_path));
+        if !has_software_encoder(&caps, enc.format.codec) {
+            if stderr_suggests_encoder_failure(&stderr) {
+                mark_videotoolbox_failed(&self.ffmpeg_path, enc.format.codec);
+            }
+            debug_call(
+                "video-enc",
+                format_args!(
+                    "VideoToolbox {:?} encoder exited before first frame with no software fallback: {}",
+                    enc.format.codec,
+                    if stderr.is_empty() {
+                        "(no stderr)"
+                    } else {
+                        &stderr
+                    }
+                ),
+            );
+            return FallbackOutcome::EncoderUnavailable;
+        }
+        debug_call(
+            "video-enc",
+            format_args!(
+                "VideoToolbox {:?} encoder exited before first frame; falling back to software (camera unchanged): {}",
+                enc.format.codec,
+                if stderr.is_empty() {
+                    "(no stderr)"
+                } else {
+                    &stderr
+                }
+            ),
+        );
+        match spawn_video_encoder(&self.ffmpeg_path, enc.format, self.started_at, false) {
+            Ok(worker) => {
+                let input_tx = worker.input_tx.clone();
+                enc.allow_videotoolbox = false;
+                enc.using_videotoolbox = false;
+                enc.fallback_pending_latch = true;
+                enc.worker = Some(worker);
+                if let Ok(mut guard) = sink.lock() {
+                    *guard = Some(CameraFrameSink::Encoder(input_tx));
+                }
+                FallbackOutcome::Respawned
+            }
+            Err(error) => {
+                debug_call(
+                    "video-enc",
+                    format_args!("software Stage 2 encoder fallback failed to start: {error:#}"),
+                );
+                FallbackOutcome::EncoderUnavailable
+            }
+        }
+    }
+
+    fn stop_stage1(&mut self) {
+        if let Some(mut stage1) = self.stage1.take() {
+            stage1.stop.store(true, Ordering::Release);
+            if let Ok(mut guard) = stage1.sink.lock() {
+                *guard = None;
+            }
+            stage1.self_view.close();
+            let _ = stage1.child.kill();
+            let _ = stage1.child.wait();
+            let _ = stage1.reader.join();
+            if let Some(handle) = stage1.stderr_reader {
+                let _ = handle.join();
+            }
+            let stderr = format_stderr_summary(&stage1.stderr_buf);
+            if !stderr.is_empty() {
+                debug_call("video-cam", format_args!("camera stage stderr: {stderr}"));
+            }
+        }
+    }
+}
+
+impl Drop for LocalCameraCapture {
+    fn drop(&mut self) {
+        self.detach_encoder();
+        self.stop_stage1();
+    }
+}
+
+fn spawn_camera_stage(
+    ffmpeg: &Path,
+    source: &CameraSource,
+    width: u16,
+    height: u16,
+    fps: u8,
+    started_at: Instant,
+) -> Result<CameraStageWorker> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    let _ = append_camera_input_args(&mut cmd, ffmpeg, source, None, width, height, fps, true)?;
+    let rate = frame_rate_filter(fps);
+    let filter = format!(
+        "{rate},scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:out_range=full,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=full"
+    );
+    cmd.args(["-vf", &filter, "-an", "-sn", "-dn"]);
+    let mjpeg_format = CallVideoFormat {
+        codec: CallVideoCodec::Jpeg,
+        mode: CallVideoMode::Transcoded,
+        max_width: width,
+        max_height: height,
+        max_fps: fps,
+        bitrate_kbps: None,
+    };
+    append_encoder_output_args(&mut cmd, ffmpeg, mjpeg_format, fps, false, "4");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start ffmpeg camera capture stage")?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("missing ffmpeg camera stage stdout");
+    };
+    let (stderr_buf, stderr_reader) = spawn_stderr_drain(child.stderr.take(), "wx-call-cam-err");
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let self_view = Arc::new(LatestJpegSlot::new());
+    let worker_self_view = self_view.clone();
+    let sink: Arc<Mutex<Option<CameraFrameSink>>> = Arc::new(Mutex::new(None));
+    let worker_sink = sink.clone();
+    let reader = match thread::Builder::new()
+        .name("wx-call-cam-read".into())
+        .spawn(move || {
+            read_camera_mjpeg_stream(
+                stdout,
+                &worker_stop,
+                started_at,
+                &worker_self_view,
+                &worker_sink,
+            )
+        }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = stderr_reader {
+                let _ = handle.join();
+            }
+            return Err(error).context("failed to spawn camera stage reader");
+        }
+    };
+    Ok(CameraStageWorker {
+        child,
+        stop,
+        reader,
+        stderr_reader,
+        stderr_buf,
+        self_view,
+        sink,
+    })
+}
+
+fn read_camera_mjpeg_stream(
+    mut stdout: impl Read,
+    stop: &AtomicBool,
+    started_at: Instant,
+    self_view: &LatestJpegSlot,
+    sink: &Mutex<Option<CameraFrameSink>>,
+) {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 8192];
+    while !stop.load(Ordering::Acquire) {
+        let n = match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        let timestamp_micros = started_at.elapsed().as_micros() as u64;
+        while let Some(bytes) = extract_jpeg_frame(&mut buf) {
+            if bytes.len() > MAX_VIDEO_PAYLOAD_BYTES {
+                continue;
+            }
+            if let Ok(mut guard) = sink.lock() {
+                match guard.as_ref() {
+                    Some(CameraFrameSink::Encoder(tx)) => {
+                        if matches!(
+                            tx.try_send(bytes.clone()),
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                        ) {
+                            *guard = None;
+                        }
+                    }
+                    Some(CameraFrameSink::JpegPassthrough(slot)) => {
+                        slot.publish(CapturedVideoFrame {
+                            codec: CallVideoCodec::Jpeg,
+                            flags: FLAG_KEYFRAME,
+                            timestamp_micros,
+                            bytes: bytes.clone(),
+                        });
+                    }
+                    None => {}
+                }
+            }
+            self_view.publish(CapturedVideoFrame {
+                codec: CallVideoCodec::Jpeg,
+                flags: FLAG_KEYFRAME,
+                timestamp_micros,
+                bytes,
+            });
+        }
+    }
+    if let Ok(guard) = sink.lock() {
+        if let Some(CameraFrameSink::JpegPassthrough(slot)) = guard.as_ref() {
+            slot.close();
+        }
+    }
+    self_view.close();
+}
+
+fn spawn_video_encoder(
+    ffmpeg: &Path,
+    format: CallVideoFormat,
+    started_at: Instant,
+    allow_videotoolbox: bool,
+) -> Result<EncoderWorker> {
+    ensure!(
+        matches!(format.codec, CallVideoCodec::H265 | CallVideoCodec::H264),
+        "Stage 2 encoder supports H.265 and H.264 only"
+    );
+    let width = format.max_width.clamp(160, 640) & !1;
+    let height = format.max_height.clamp(120, 480) & !1;
+    let fps = format.max_fps.clamp(1, 15);
+    let using_videotoolbox = resolve_h26x_encoder(ffmpeg, format.codec, allow_videotoolbox)?;
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "mpjpeg",
+        "-i",
+        "pipe:0",
+    ]);
+    // Pipe input has no capture times, so stamp frames as they arrive.
+    let rate = frame_rate_filter(fps);
+    let range = raw_range(using_videotoolbox);
+    let scale = format!(
+        "settb=1/1000,setpts='(RTCTIME-RTCSTART)/1000',{rate},scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2{range},transpose=2"
+    );
+    cmd.args(["-vf", &scale, "-an", "-sn", "-dn"]);
+    append_encoder_output_args(&mut cmd, ffmpeg, format, fps, using_videotoolbox, "7");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start ffmpeg wire video encoder")?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("missing ffmpeg video encoder stdin");
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("missing ffmpeg video encoder stdout");
+    };
+    let (stderr_buf, stderr_reader) = spawn_stderr_drain(child.stderr.take(), "wx-call-enc-err");
+    let stop = Arc::new(AtomicBool::new(false));
+    let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let writer_stop = stop.clone();
+    let writer = match thread::Builder::new()
+        .name("wx-call-enc-in".into())
+        .spawn(move || {
+            while !writer_stop.load(Ordering::Acquire) {
+                let Ok(bytes) = input_rx.recv() else {
+                    break;
+                };
+                // The `mjpeg` demuxer finds the end of an image at the start of the next one.
+                // `mpjpeg` takes the length up front and passes each image on at once.
+                let part = format!(
+                    "--frame\r\nContent-type: image/jpeg\r\nContent-length: {}\r\n\r\n",
+                    bytes.len()
+                );
+                if stdin.write_all(part.as_bytes()).is_err()
+                    || stdin.write_all(&bytes).is_err()
+                    || stdin.write_all(b"\r\n").is_err()
+                    || stdin.flush().is_err()
+                {
+                    break;
+                }
+            }
+        }) {
+        Ok(writer) => writer,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = stderr_reader {
+                let _ = handle.join();
+            }
+            return Err(error).context("failed to spawn video encoder writer");
+        }
+    };
+    let (tx, rx) = mpsc::channel(32);
+    let reader_stop = stop.clone();
+    let worker_stderr = stderr_buf.clone();
+    let codec = format.codec;
+    let reader = match thread::Builder::new()
+        .name("wx-call-enc-out".into())
+        .spawn(move || {
+            if using_videotoolbox {
+                return read_raw_stream(
+                    stdout,
+                    format,
+                    fps,
+                    FLAG_ROTATE_90,
+                    &reader_stop,
+                    started_at,
+                    tx,
+                    &worker_stderr,
+                );
+            }
+            read_captured_stream(
+                stdout,
+                codec,
+                FLAG_ROTATE_90,
+                reader_stop,
+                started_at,
+                tx,
+                None,
+            )
+        }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            stop.store(true, Ordering::Release);
+            drop(input_tx);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            if let Some(handle) = stderr_reader {
+                let _ = handle.join();
+            }
+            return Err(error).context("failed to spawn video encoder reader");
+        }
+    };
+    Ok(EncoderWorker {
+        child,
+        stop,
+        writer,
+        reader,
+        stderr_reader,
+        stderr_buf,
+        input_tx,
+        frames: rx,
+        using_videotoolbox,
     })
 }
 
@@ -1039,12 +2427,9 @@ fn read_captured_stream(
     tx: mpsc::Sender<CapturedVideoFrame>,
     latest_jpeg: Option<Arc<LatestJpegSlot>>,
 ) {
-    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut buf = Vec::new();
+    let mut frames = AviFrameReader::new(MAX_VIDEO_PAYLOAD_BYTES);
     let mut chunk = [0u8; 8192];
-    let mut pending_au = Vec::<u8>::new();
-    let mut pending_has_slice = false;
-    let mut pending_is_keyframe = false;
-    let mut pending_has_config = false;
     let mut wait_for_keyframe = false;
 
     while !stop.load(Ordering::Acquire) {
@@ -1053,10 +2438,10 @@ fn read_captured_stream(
             Ok(n) => n,
             Err(_) => break,
         };
-        buf.extend_from_slice(&chunk[..n]);
         let ts = started_at.elapsed().as_micros() as u64;
         match codec {
             CallVideoCodec::Jpeg => {
+                buf.extend_from_slice(&chunk[..n]);
                 while let Some(frame) = extract_jpeg_frame(&mut buf) {
                     if frame.len() <= MAX_VIDEO_PAYLOAD_BYTES {
                         let captured = CapturedVideoFrame {
@@ -1074,23 +2459,179 @@ fn read_captured_stream(
                 }
             }
             CallVideoCodec::H265 | CallVideoCodec::H264 => {
-                drain_annexb_frames(
-                    &mut buf,
-                    codec,
-                    rotation_flags,
-                    &mut pending_au,
-                    &mut pending_has_slice,
-                    &mut pending_is_keyframe,
-                    &mut pending_has_config,
-                    &mut wait_for_keyframe,
-                    ts,
-                    &tx,
-                );
+                frames.push(&chunk[..n]);
+                loop {
+                    match frames.next_frame() {
+                        Ok(Some(AviFrame::Frame(bytes))) => publish_encoded_frame(
+                            bytes,
+                            codec,
+                            rotation_flags,
+                            &mut wait_for_keyframe,
+                            ts,
+                            &tx,
+                        ),
+                        Ok(Some(AviFrame::TooLarge)) => wait_for_keyframe = true,
+                        Ok(None) => break,
+                        Err(error) => {
+                            debug_call(
+                                "video",
+                                format_args!("unreadable encoder output: {error:#}"),
+                            );
+                            return;
+                        }
+                    }
+                }
             }
         }
     }
     if let Some(slot) = &latest_jpeg {
         slot.close();
+    }
+}
+
+/// `VideoToolbox` gets limited-range pictures; FFmpeg's encoders convert on their own.
+fn raw_range(videotoolbox: bool) -> &'static str {
+    if videotoolbox {
+        ":out_range=tv"
+    } else {
+        ""
+    }
+}
+
+/// Wait for a reader whose FFmpeg has been stopped. One stuck inside VideoToolbox is left
+/// behind, so that it can't keep a call from ending.
+fn join_reader(handle: JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            debug_call("video", format_args!("video reader did not stop"));
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
+/// Outgoing bitrate for a negotiated format.
+fn encoder_kbps(format: CallVideoFormat) -> u32 {
+    format.bitrate_kbps.unwrap_or(350).clamp(120, 1500)
+}
+
+#[cfg(not(target_os = "macos"))]
+mod videotoolbox {
+    use super::CallVideoCodec;
+
+    /// VideoToolbox exists only on macOS.
+    pub(super) struct HardwareEncoder;
+
+    impl HardwareEncoder {
+        pub(super) fn new(
+            _codec: CallVideoCodec,
+            _size: (usize, usize),
+            _fps: u8,
+            _kbps: u32,
+            _sink: Box<dyn FnMut(Result<Vec<u8>, i32>) + Send>,
+        ) -> Result<Self, String> {
+            Err("VideoToolbox: not available on this system".into())
+        }
+
+        pub(super) fn encode(&mut self, _i420: &[u8]) -> Result<(), String> {
+            Err("VideoToolbox: not available on this system".into())
+        }
+    }
+}
+
+/// Encode FFmpeg's uncompressed pictures with VideoToolbox.
+///
+/// A failure is added to FFmpeg's own messages, which decide whether the software encoder takes
+/// over. Returning closes the frame queue and FFmpeg's output, so FFmpeg exits too.
+#[allow(clippy::too_many_arguments)]
+fn read_raw_stream(
+    mut stdout: impl Read,
+    format: CallVideoFormat,
+    fps: u8,
+    rotation_flags: u16,
+    stop: &AtomicBool,
+    started_at: Instant,
+    tx: mpsc::Sender<CapturedVideoFrame>,
+    messages: &Mutex<Vec<u8>>,
+) {
+    let fail = |error: &str| {
+        if let Ok(mut guard) = messages.lock() {
+            guard.extend_from_slice(error.as_bytes());
+            guard.push(b'\n');
+        }
+    };
+    let failed = Arc::new(Mutex::new(None::<i32>));
+    // Pictures encoded since the last result.
+    let unanswered = Arc::new(AtomicU32::new(0));
+    let mut pictures = Y4mReader::default();
+    let mut encoder: Option<videotoolbox::HardwareEncoder> = None;
+    let mut chunk = vec![0u8; 64 * 1024];
+    while !stop.load(Ordering::Acquire) {
+        let n = match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        pictures.push(&chunk[..n]);
+        loop {
+            let picture = match pictures.next_picture() {
+                Ok(Some(picture)) => picture,
+                Ok(None) => break,
+                Err(error) => return fail(&format!("VideoToolbox: {error}")),
+            };
+            let status = failed.lock().ok().and_then(|status| *status);
+            if let Some(status) = status {
+                return fail(&format!("VideoToolbox: frame not encoded ({status})"));
+            }
+            if encoder.is_none() {
+                let Some(size) = pictures.size() else { break };
+                let tx = tx.clone();
+                let failed = failed.clone();
+                let answered = unanswered.clone();
+                let codec = format.codec;
+                let mut wait_for_keyframe = false;
+                let created = videotoolbox::HardwareEncoder::new(
+                    codec,
+                    size,
+                    fps,
+                    encoder_kbps(format),
+                    Box::new(move |result| {
+                        answered.store(0, Ordering::Release);
+                        match result {
+                            Ok(bytes) if bytes.len() > MAX_VIDEO_PAYLOAD_BYTES => {
+                                wait_for_keyframe = true;
+                            }
+                            Ok(bytes) => publish_encoded_frame(
+                                bytes,
+                                codec,
+                                rotation_flags,
+                                &mut wait_for_keyframe,
+                                started_at.elapsed().as_micros() as u64,
+                                &tx,
+                            ),
+                            Err(status) => {
+                                if let Ok(mut failed) = failed.lock() {
+                                    *failed = Some(status);
+                                }
+                            }
+                        }
+                    }),
+                );
+                match created {
+                    Ok(created) => encoder = Some(created),
+                    Err(error) => return fail(&error),
+                }
+            }
+            if let Some(encoder) = encoder.as_mut() {
+                if let Err(error) = encoder.encode(&picture) {
+                    return fail(&error);
+                }
+                if unanswered.fetch_add(1, Ordering::AcqRel) > MAX_UNANSWERED_PICTURES {
+                    return fail("VideoToolbox: no frames came back");
+                }
+            }
+        }
     }
 }
 
@@ -1239,96 +2780,50 @@ fn split_start_codes(data: &[u8]) -> Vec<(usize, usize, usize)> {
     nalus
 }
 
-#[allow(clippy::too_many_arguments)]
-fn drain_annexb_frames(
-    buf: &mut Vec<u8>,
+/// Queue one complete Annex-B frame, marking keyframes and parameter sets. After a frame is
+/// lost, nothing is queued until a keyframe with parameter sets.
+fn publish_encoded_frame(
+    bytes: Vec<u8>,
     codec: CallVideoCodec,
     rotation_flags: u16,
-    pending_au: &mut Vec<u8>,
-    pending_has_slice: &mut bool,
-    pending_is_keyframe: &mut bool,
-    pending_has_config: &mut bool,
     wait_for_keyframe: &mut bool,
     timestamp_micros: u64,
     tx: &mpsc::Sender<CapturedVideoFrame>,
 ) {
-    let nalus = split_start_codes(buf);
-    if nalus.len() < 2 {
-        if buf.len() > MAX_CAPTURE_BUFFER_BYTES {
-            buf.clear();
-            pending_au.clear();
-            *pending_has_slice = false;
-            *pending_is_keyframe = false;
-            *pending_has_config = false;
-            *wait_for_keyframe = true;
-        }
-        return;
-    }
-    let mut consumed = 0usize;
-    for &(start, end, sc_len) in &nalus[..nalus.len() - 1] {
-        let nalu = &buf[start..end];
-        consumed = end;
-        let header = nalu[sc_len];
-        let (is_param, is_vcl, is_idr, is_aud) = match codec {
+    let mut flags = rotation_flags;
+    for (start, _, sc_len) in split_start_codes(&bytes) {
+        let header = bytes[start + sc_len];
+        let (is_param, is_idr) = match codec {
             CallVideoCodec::H265 => {
                 let t = (header >> 1) & 0x3f;
-                (matches!(t, 32..=34), t < 32, matches!(t, 16..=21), t == 35)
+                (matches!(t, 32..=34), matches!(t, 16..=21))
             }
             CallVideoCodec::H264 => {
                 let t = header & 0x1f;
-                (matches!(t, 7 | 8), matches!(t, 1..=5), t == 5, t == 9)
+                (matches!(t, 7 | 8), t == 5)
             }
-            CallVideoCodec::Jpeg => (false, true, true, false),
+            CallVideoCodec::Jpeg => (false, true),
         };
-        if *pending_has_slice && (is_param || is_vcl || is_aud) {
-            let mut flags = rotation_flags;
-            if *pending_is_keyframe {
-                flags |= FLAG_KEYFRAME;
-            }
-            if *pending_has_config {
-                flags |= FLAG_CODEC_CONFIG;
-            }
-            let bytes = std::mem::take(pending_au);
-            *pending_has_slice = false;
-            *pending_is_keyframe = false;
-            *pending_has_config = false;
-
-            let is_idr_with_config =
-                flags & (FLAG_KEYFRAME | FLAG_CODEC_CONFIG) == (FLAG_KEYFRAME | FLAG_CODEC_CONFIG);
-            if bytes.len() > MAX_VIDEO_PAYLOAD_BYTES {
-                *wait_for_keyframe = true;
-            } else if !*wait_for_keyframe || is_idr_with_config {
-                match tx.try_send(CapturedVideoFrame {
-                    codec,
-                    flags,
-                    timestamp_micros,
-                    bytes,
-                }) {
-                    Ok(()) => {
-                        *wait_for_keyframe = false;
-                    }
-                    Err(_) => {
-                        *wait_for_keyframe = true;
-                    }
-                }
-            }
+        if is_param {
+            flags |= FLAG_CODEC_CONFIG;
         }
-        if pending_au.len().saturating_add(nalu.len()) > MAX_VIDEO_PAYLOAD_BYTES {
-            pending_au.clear();
-            *pending_has_slice = false;
-            *pending_is_keyframe = false;
-            *pending_has_config = false;
-            *wait_for_keyframe = true;
-            continue;
+        if is_idr {
+            flags |= FLAG_KEYFRAME;
         }
-        pending_au.extend_from_slice(nalu);
-        *pending_has_config |= is_param;
-        *pending_is_keyframe |= is_idr;
-        *pending_has_slice |= is_vcl;
     }
-    if consumed > 0 {
-        buf.drain(..consumed);
+    let is_idr_with_config =
+        flags & (FLAG_KEYFRAME | FLAG_CODEC_CONFIG) == (FLAG_KEYFRAME | FLAG_CODEC_CONFIG);
+    if *wait_for_keyframe && !is_idr_with_config {
+        return;
     }
+    *wait_for_keyframe = tx
+        .try_send(CapturedVideoFrame {
+            codec,
+            flags,
+            timestamp_micros,
+            bytes,
+        })
+        .is_err();
 }
 
 /// Decoded RGB24 frame for clients that render raw pixels (such as the CLI).
@@ -1972,85 +3467,36 @@ mod tests {
     }
 
     #[test]
-    fn drain_annexb_waits_for_idr_with_config_after_channel_backpressure() {
+    fn encoded_frames_wait_for_idr_with_config_after_channel_backpressure() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut buf = Vec::new();
-        let mut pending_au = Vec::new();
-        let mut has_slice = false;
-        let mut is_kf = false;
-        let mut has_cfg = false;
         let mut wait_for_kf = false;
-
-        // Frame 1: SPS (7) + IDR (5)
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88]);
-        // Frame 2: P-frame (1) -> fills channel (cap 1) after Frame 1
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x01]);
-        // Frame 3: P-frame (1) -> triggers backpressure drop & sets wait_for_keyframe
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x02]);
-        // Frame 4: P-frame (1) -> must be dropped while waiting for keyframe
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x03]);
-        // Trailing start code to flush Frame 3
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x04]);
-
-        drain_annexb_frames(
-            &mut buf,
-            CallVideoCodec::H264,
-            FLAG_ROTATE_90,
-            &mut pending_au,
-            &mut has_slice,
-            &mut is_kf,
-            &mut has_cfg,
-            &mut wait_for_kf,
-            100,
-            &tx,
-        );
-        assert!(wait_for_kf);
+        let mut send = |bytes: &[u8]| {
+            publish_encoded_frame(
+                bytes.to_vec(),
+                CallVideoCodec::H264,
+                FLAG_ROTATE_90,
+                &mut wait_for_kf,
+                100,
+                &tx,
+            );
+            wait_for_kf
+        };
+        let idr = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88];
+        assert!(!send(&idr));
+        // The queue holds one frame, so the next one is lost.
+        assert!(send(&[0, 0, 0, 1, 0x41, 0x01]));
         let first = rx.try_recv().unwrap();
         assert_eq!(
             first.flags,
             FLAG_KEYFRAME | FLAG_CODEC_CONFIG | FLAG_ROTATE_90
         );
+        // There is room again, but this frame depends on the lost one.
+        assert!(send(&[0, 0, 0, 1, 0x41, 0x02]));
         assert!(rx.try_recv().is_err());
-
-        // Next P-frame must still be dropped even now that channel has room.
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x05]);
-        drain_annexb_frames(
-            &mut buf,
-            CallVideoCodec::H264,
-            FLAG_ROTATE_90,
-            &mut pending_au,
-            &mut has_slice,
-            &mut is_kf,
-            &mut has_cfg,
-            &mut wait_for_kf,
-            200,
-            &tx,
-        );
-        assert!(wait_for_kf);
-        assert!(rx.try_recv().is_err());
-
-        // New SPS + IDR followed by next slice + trailing boundary flushes SPS+IDR and resumes streaming.
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x99]);
-        buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x06, 0, 0, 0, 1, 0x41, 0x07]);
-        drain_annexb_frames(
-            &mut buf,
-            CallVideoCodec::H264,
-            FLAG_ROTATE_90,
-            &mut pending_au,
-            &mut has_slice,
-            &mut is_kf,
-            &mut has_cfg,
-            &mut wait_for_kf,
-            300,
-            &tx,
-        );
-        assert!(!wait_for_kf);
-        let resumed = rx.try_recv().unwrap();
-        assert_eq!(
-            resumed.flags,
-            FLAG_KEYFRAME | FLAG_CODEC_CONFIG | FLAG_ROTATE_90
-        );
-        assert!(resumed.bytes.ends_with(&[0x65, 0x99]));
+        assert!(!send(&idr));
+        assert_eq!(rx.try_recv().unwrap().bytes, idr);
+        assert!(!send(&[0, 0, 0, 1, 0x41, 0x03]));
+        assert_eq!(rx.try_recv().unwrap().flags, FLAG_ROTATE_90);
     }
 
     #[test]
@@ -2077,5 +3523,827 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[cfg(unix)]
+    struct TempFakeFfmpeg {
+        dir: PathBuf,
+        bin: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl TempFakeFfmpeg {
+        fn new(name: &str, script: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!(
+                "wx-video-test-{}-{}-{}",
+                std::process::id(),
+                name,
+                Instant::now().elapsed().as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("ffmpeg");
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir, bin }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempFakeFfmpeg {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn videotoolbox_startup_failure_falls_back_to_software_and_latches() {
+        let fake = TempFakeFfmpeg::new(
+            "vt-fallback",
+            r#"#!/bin/sh
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... h264_videotoolbox\n V..... hevc_videotoolbox\n V..... libx264\n V..... libx265\n V..... mjpeg\n'
+  exit 0
+fi
+args="$*"
+case "$args" in
+  *"yuv4mpegpipe"*)
+    echo "Error while opening encoder h264_videotoolbox: session failed" >&2
+    exit 1
+    ;;
+  *"libx264"*)
+    printf 'LIST\000\000\000\000movi00dc\014\000\000\000\000\000\000\001\147\102\000\000\000\001\145\210'
+    exec sleep 2
+    ;;
+esac
+exit 1
+"#,
+        );
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H264,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(350),
+        };
+        let caps = client_video_capabilities_inner(true, Some(&fake.bin), None, true).unwrap();
+        assert_eq!(caps.max_fps, Some(15));
+        assert!(caps.send_codecs.contains(&CallVideoCodec::H264));
+
+        let mut capture =
+            LocalVideoCapture::start_inner(&CameraSource::Test, format, Some(&fake.bin), true)
+                .unwrap();
+        assert!(capture.using_videotoolbox);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = None;
+        while Instant::now() < deadline {
+            if let Some(frame) = capture.try_recv() {
+                received = Some(frame);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let frame = received.expect("expected software fallback frame after VideoToolbox exit");
+        assert_eq!(frame.codec, CallVideoCodec::H264);
+        assert_eq!(
+            frame.flags,
+            FLAG_KEYFRAME | FLAG_CODEC_CONFIG | FLAG_ROTATE_90
+        );
+        assert!(!capture.using_videotoolbox);
+        assert!(is_videotoolbox_failed(&fake.bin, CallVideoCodec::H264));
+
+        // Subsequent capture starts directly on software without retrying VideoToolbox.
+        let second =
+            LocalVideoCapture::start_inner(&CameraSource::Test, format, Some(&fake.bin), true)
+                .unwrap();
+        assert!(!second.using_videotoolbox);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn videotoolbox_only_encoder_failure_stops_advertising_failed_codec() {
+        let fake = TempFakeFfmpeg::new(
+            "vt-only-fail",
+            r#"#!/bin/sh
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... hevc_videotoolbox\n V..... mjpeg\n'
+  exit 0
+fi
+case "$*" in
+  *"yuv4mpegpipe"*)
+    echo "Unrecognized option 'prio_speed'." >&2
+    exit 1
+    ;;
+esac
+exit 1
+"#,
+        );
+        let before = client_video_capabilities_inner(true, Some(&fake.bin), None, true).unwrap();
+        assert_eq!(
+            before.send_codecs,
+            vec![CallVideoCodec::H265, CallVideoCodec::Jpeg]
+        );
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H265,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(350),
+        };
+        let mut capture =
+            LocalVideoCapture::start_inner(&CameraSource::Test, format, Some(&fake.bin), true)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !is_videotoolbox_failed(&fake.bin, CallVideoCodec::H265)
+        {
+            let _ = capture.try_recv();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_videotoolbox_failed(&fake.bin, CallVideoCodec::H265));
+        let after = client_video_capabilities_inner(true, Some(&fake.bin), None, true).unwrap();
+        assert_eq!(after.send_codecs, vec![CallVideoCodec::Jpeg]);
+
+        // Re-starting H.265 on this VideoToolbox-only FFmpeg must fail cleanly rather
+        // than spawning a nonexistent libx265 encoder.
+        assert!(
+            LocalVideoCapture::start_inner(&CameraSource::Test, format, Some(&fake.bin), true)
+                .is_err()
+        );
+        assert!(capture.request_keyframe().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_failure_does_not_fallback_to_software_or_latch_videotoolbox_failed() {
+        let fake = TempFakeFfmpeg::new(
+            "vt-input-fail",
+            r#"#!/bin/sh
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... h264_videotoolbox\n V..... libx264\n V..... mjpeg\n'
+  exit 0
+fi
+case "$*" in
+  *"yuv4mpegpipe"*)
+    echo "avfoundation: camera device busy" >&2
+    exit 1
+    ;;
+  *"libx264"*)
+    printf 'LIST\000\000\000\000movi00dc\014\000\000\000\000\000\000\001\147\102\000\000\000\001\145\210'
+    exec sleep 2
+    ;;
+esac
+exit 1
+"#,
+        );
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H264,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(350),
+        };
+        let mut capture =
+            LocalVideoCapture::start_inner(&CameraSource::Test, format, Some(&fake.bin), true)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && capture.using_videotoolbox {
+            assert!(
+                capture.try_recv().is_none(),
+                "input error must not trigger software fallback"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!capture.using_videotoolbox);
+        assert!(capture.allow_videotoolbox);
+        assert!(
+            !is_videotoolbox_failed(&fake.bin, CallVideoCodec::H264),
+            "camera input failures must not permanently disable VideoToolbox"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_cache_reuses_recent_entries_and_fresh_bypasses_cache() {
+        let fake = TempFakeFfmpeg::new("cam-cache", "#!/bin/sh\nexit 0\n");
+        let cached_entry = vec![CameraDevice {
+            id: "cached-0".into(),
+            name: "Cached Camera".into(),
+            is_default: true,
+        }];
+        {
+            let mut cache = CAMERAS.get_or_init(CameraCache::default).lock().unwrap();
+            cache.insert(fake.bin.clone(), (Instant::now(), cached_entry.clone()));
+        }
+        assert_eq!(list_cameras_with_ffmpeg(Some(&fake.bin)), cached_entry);
+        let fresh = list_cameras_fresh_with_ffmpeg(Some(&fake.bin));
+        assert_ne!(
+            fresh, cached_entry,
+            "fresh listing must bypass pre-populated cache entry"
+        );
+        assert_eq!(
+            list_cameras_with_ffmpeg(Some(&fake.bin)),
+            fresh,
+            "fresh listing must refresh the cache"
+        );
+    }
+
+    #[test]
+    fn frames_after_a_stall_keep_increasing_times() {
+        let Some(ffmpeg) = find_ffmpeg(None) else {
+            return;
+        };
+        // A 30 fps camera that stalls, then delivers frames in pairs with the same time.
+        let output = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x64:rate=30:duration=3")
+            .arg("-vf")
+            .arg(format!(
+                "settb=1/30,setpts='if(lt(N,10),N,N+20-mod(N,2))',{}",
+                frame_rate_filter(15)
+            ))
+            .args([frame_sync_option(&ffmpeg), "passthrough"])
+            .args(["-c:v", "rawvideo", "-f", "framecrc", "pipe:1"])
+            .output()
+            .unwrap();
+        let times: Vec<i64> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split(',').nth(2).unwrap().trim().parse().unwrap())
+            .collect();
+        assert!(times.len() > 30, "{times:?}");
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "{times:?}");
+    }
+
+    #[test]
+    fn raw_stream_failures_join_the_messages_that_choose_the_fallback() {
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H264,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: None,
+        };
+        let run = |stream: &[u8]| {
+            let (tx, mut rx) = mpsc::channel(4);
+            let messages = Mutex::new(Vec::new());
+            read_raw_stream(
+                stream,
+                format,
+                15,
+                0,
+                &AtomicBool::new(false),
+                Instant::now(),
+                tx,
+                &messages,
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+            String::from_utf8(messages.into_inner().unwrap()).unwrap()
+        };
+        assert!(run(b"not raw video\n").contains("raw video header"));
+        // FFmpeg's own message explains an early end.
+        assert_eq!(run(b"YUV4MPEG2 W4 H2 C420jpeg\nFRAME\n"), "");
+        #[cfg(not(target_os = "macos"))]
+        assert!(stderr_suggests_encoder_failure(&run(
+            b"YUV4MPEG2 W4 H2 C420jpeg\nFRAME\nabcdefghijkl"
+        )));
+    }
+
+    /// Each image is sent only after the frame before it came out, so a frame held until the
+    /// next one arrives fails here.
+    #[test]
+    fn wire_encoder_returns_each_frame_before_the_next_image() {
+        let Some(ffmpeg) = find_ffmpeg(None) else {
+            return;
+        };
+        let caps = probe_ffmpeg_capabilities(Some(&ffmpeg));
+        for codec in [CallVideoCodec::H265, CallVideoCodec::H264] {
+            if !has_software_encoder(&caps, codec) {
+                continue;
+            }
+            let format = CallVideoFormat {
+                codec,
+                mode: CallVideoMode::Passthrough,
+                max_width: 320,
+                max_height: 240,
+                max_fps: 15,
+                bitrate_kbps: Some(300),
+            };
+            let mut worker = spawn_video_encoder(&ffmpeg, format, Instant::now(), false).unwrap();
+            for i in 0..6u8 {
+                let mut jpeg = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                    .encode_image(&image::RgbImage::from_pixel(
+                        320,
+                        240,
+                        image::Rgb([i * 30, 90, 120]),
+                    ))
+                    .unwrap();
+                worker.input_tx.send(jpeg).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let frame = loop {
+                    if let Ok(frame) = worker.frames.try_recv() {
+                        break frame;
+                    }
+                    assert!(Instant::now() < deadline, "{codec:?} held back frame {i}");
+                    thread::sleep(Duration::from_millis(2));
+                };
+                if i == 0 {
+                    assert_eq!(
+                        frame.flags,
+                        FLAG_KEYFRAME | FLAG_CODEC_CONFIG | FLAG_ROTATE_90
+                    );
+                }
+                // Stay within the frame rate limit.
+                thread::sleep(Duration::from_millis(80));
+            }
+            worker.stop.store(true, Ordering::Release);
+            drop(worker.input_tx);
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+            let _ = worker.writer.join();
+            let _ = worker.reader.join();
+        }
+    }
+
+    #[test]
+    fn frame_rate_filter_limits_every_camera_rate() {
+        let Some(ffmpeg) = find_ffmpeg(None) else {
+            return;
+        };
+        for camera_fps in [10, 15, 20, 24, 25, 30, 60] {
+            let output = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=size=64x64:rate={camera_fps}:duration=4"))
+                .args(["-vf", &frame_rate_filter(15)])
+                // A variable-rate format adds and drops no frames of its own.
+                .args(["-c:v", "rawvideo", "-f", "framecrc", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let frames = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .count();
+            let expected: usize = 4 * camera_fps.min(15);
+            assert!(
+                frames.abs_diff(expected) <= 1,
+                "{camera_fps} fps camera gave {frames} frames"
+            );
+        }
+    }
+
+    #[test]
+    fn split_camera_capture_streams_self_view_and_switches_codecs_without_reopening_camera() {
+        let Some(ffmpeg) = find_ffmpeg(None) else {
+            return;
+        };
+        let caps = probe_ffmpeg_capabilities(Some(&ffmpeg));
+        let mut capture =
+            LocalCameraCapture::start(&CameraSource::Test, 320, 240, 15, Some(&ffmpeg)).unwrap();
+        let stage1_pid = capture.stage1_pid().expect("Stage 1 PID should be present");
+
+        // Self-view JPEG flows before any wire encoder is attached.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut preview_jpeg = None;
+        while Instant::now() < deadline && preview_jpeg.is_none() {
+            assert!(
+                capture.try_recv_encoded().is_none(),
+                "no wire frames should be emitted before attach_encoder"
+            );
+            preview_jpeg = capture.try_recv_self_view();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let preview_jpeg = preview_jpeg.expect("Stage 1 should produce self-view JPEG");
+        assert!(preview_jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(preview_jpeg.ends_with(&[0xFF, 0xD9]));
+        assert_eq!(capture.stage1_pid(), Some(stage1_pid));
+
+        let try_codec = |capture: &mut LocalCameraCapture, codec: CallVideoCodec| {
+            let format = CallVideoFormat {
+                codec,
+                mode: if codec == CallVideoCodec::Jpeg {
+                    CallVideoMode::Transcoded
+                } else {
+                    CallVideoMode::Passthrough
+                },
+                max_width: 320,
+                max_height: 240,
+                max_fps: 15,
+                bitrate_kbps: Some(300),
+            };
+            capture.attach_encoder(format).unwrap();
+            assert_eq!(capture.stage1_pid(), Some(stage1_pid));
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut got_wire = None;
+            let mut got_self_view = None;
+            while Instant::now() < deadline && (got_wire.is_none() || got_self_view.is_none()) {
+                if got_wire.is_none() {
+                    got_wire = capture.try_recv_encoded();
+                }
+                if got_self_view.is_none() {
+                    got_self_view = capture.try_recv_self_view();
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let frame = got_wire.expect("attached encoder should produce a wire frame");
+            assert_eq!(frame.codec, codec);
+            assert_ne!(frame.flags & FLAG_KEYFRAME, 0);
+            if matches!(codec, CallVideoCodec::H265 | CallVideoCodec::H264) {
+                assert_ne!(frame.flags & FLAG_CODEC_CONFIG, 0);
+                assert_ne!(frame.flags & FLAG_ROTATE_90, 0);
+            } else {
+                assert!(frame.bytes.starts_with(&[0xFF, 0xD8]));
+            }
+            assert!(
+                got_self_view.is_some(),
+                "Stage 1 self-view should keep streaming while {codec:?} encoder is attached"
+            );
+            assert_eq!(
+                capture.stage1_pid(),
+                Some(stage1_pid),
+                "Stage 1 camera subprocess must not reopen when switching to {codec:?}"
+            );
+        };
+
+        if has_software_encoder(&caps, CallVideoCodec::H265) || caps.hevc_videotoolbox {
+            try_codec(&mut capture, CallVideoCodec::H265);
+        }
+        if has_software_encoder(&caps, CallVideoCodec::H264) || caps.h264_videotoolbox {
+            try_codec(&mut capture, CallVideoCodec::H264);
+        }
+        try_codec(&mut capture, CallVideoCodec::Jpeg);
+
+        capture.detach_encoder();
+        assert!(capture.active_encoder_format().is_none());
+        assert!(capture.try_recv_encoded().is_none());
+        assert_eq!(capture.stage1_pid(), Some(stage1_pid));
+        assert!(capture.is_camera_alive());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_encoder_videotoolbox_failure_falls_back_without_reopening_camera() {
+        let fake = TempFakeFfmpeg::new(
+            "split-vt-fallback",
+            r#"#!/bin/sh
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... hevc_videotoolbox\n V..... libx265\n V..... mjpeg\n'
+  exit 0
+fi
+case "$*" in
+  *"-f mjpeg pipe:1"*)
+    while true; do
+      printf '\377\330\377\340\000\020JFIF\000\001\001\000\000\001\000\001\000\000\377\331'
+      sleep 0.05
+    done
+    ;;
+  *"yuv4mpegpipe"*)
+    echo "Error while opening encoder for output stream #0:0 - maybe incorrect parameters" >&2
+    exit 1
+    ;;
+  *"libx265"*)
+    printf 'LIST\000\000\000\000movi00dc\030\000\000\000\000\000\000\001\100\001\000\000\000\001\102\001\000\000\000\001\104\001\000\000\000\001\046\001'
+    exec sleep 2
+    ;;
+esac
+exit 1
+"#,
+        );
+        let mut capture = LocalCameraCapture::start_inner(
+            &CameraSource::Test,
+            320,
+            240,
+            15,
+            Some(&fake.bin),
+            true,
+        )
+        .unwrap();
+        let stage1_pid = capture.stage1_pid().unwrap();
+
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H265,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(350),
+        };
+        capture.attach_encoder(format).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = None;
+        while Instant::now() < deadline && received.is_none() {
+            received = capture.try_recv_encoded();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let frame = received.expect("Stage 2 should transparently fall back to libx265");
+        assert_eq!(frame.codec, CallVideoCodec::H265);
+        assert_ne!(frame.flags & FLAG_KEYFRAME, 0);
+        assert_ne!(frame.flags & FLAG_CODEC_CONFIG, 0);
+        assert_eq!(
+            capture.stage1_pid(),
+            Some(stage1_pid),
+            "Stage 2 VideoToolbox fallback must not reopen Stage 1 camera"
+        );
+        assert!(is_videotoolbox_failed(&fake.bin, CallVideoCodec::H265));
+        assert!(capture.try_recv_self_view().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_encoder_stage2_crash_recovers_via_request_keyframe_without_reopening_camera() {
+        let fake = TempFakeFfmpeg::new(
+            "split-stage2-recover",
+            r#"#!/bin/sh
+MARKER="$(dirname "$0")/marker"
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... libx264\n V..... mjpeg\n'
+  exit 0
+fi
+case "$*" in
+  *"-f mjpeg pipe:1"*)
+    while true; do
+      printf '\377\330\377\340\000\020JFIF\000\001\001\000\000\001\000\001\000\000\377\331'
+      sleep 0.05
+    done
+    ;;
+  *"libx264"*)
+    if [ ! -f "$MARKER" ]; then
+      touch "$MARKER"
+      exit 1
+    fi
+    printf 'LIST\000\000\000\000movi00dc\014\000\000\000\000\000\000\001\147\102\000\000\000\001\145\210'
+    exec sleep 2
+    ;;
+esac
+exit 1
+"#,
+        );
+        let mut capture = LocalCameraCapture::start_inner(
+            &CameraSource::Test,
+            320,
+            240,
+            15,
+            Some(&fake.bin),
+            false,
+        )
+        .unwrap();
+        let stage1_pid = capture.stage1_pid().unwrap();
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H264,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(300),
+        };
+        capture.attach_encoder(format).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !capture.has_exited() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(capture.has_exited());
+        assert!(capture.is_camera_alive());
+
+        capture.request_keyframe().unwrap();
+        assert_eq!(capture.stage1_pid(), Some(stage1_pid));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut recovered = None;
+        while Instant::now() < deadline && recovered.is_none() {
+            recovered = capture.try_recv_encoded();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            recovered.is_some(),
+            "Stage 2 should emit frames after request_keyframe recovery"
+        );
+        assert_eq!(capture.stage1_pid(), Some(stage1_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_stage1_recovery_preserves_desired_encoder_across_failed_attempt() {
+        let fake = TempFakeFfmpeg::new(
+            "split-stage1-recover-retry",
+            r#"#!/bin/sh
+DIR="$(dirname "$0")"
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... libx264\n V..... mjpeg\n'
+  exit 0
+fi
+case "$*" in
+  *"-f mjpeg pipe:1"*)
+    if [ ! -f "$DIR/stage1-exited" ]; then
+      touch "$DIR/stage1-exited"
+      printf '\377\330\377\340\000\020JFIF\000\001\001\000\000\001\000\001\000\000\377\331'
+      exit 1
+    fi
+    while true; do
+      printf '\377\330\377\340\000\020JFIF\000\001\001\000\000\001\000\001\000\000\377\331'
+      sleep 0.05
+    done
+    ;;
+  *"libx264"*)
+    printf 'LIST\000\000\000\000movi00dc\014\000\000\000\000\000\000\001\147\102\000\000\000\001\145\210'
+    exec sleep 2
+    ;;
+esac
+exit 1
+"#,
+        );
+        let input_file = fake.dir.join("camera.mp4");
+        std::fs::write(&input_file, b"fake").unwrap();
+
+        let mut capture = LocalCameraCapture::start_inner(
+            &CameraSource::File(input_file.clone()),
+            320,
+            240,
+            15,
+            Some(&fake.bin),
+            false,
+        )
+        .unwrap();
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H264,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(300),
+        };
+        capture.attach_encoder(format).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && capture.is_camera_alive() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(capture.has_exited());
+
+        // Make the first recovery attempt fail before Stage 1 can respawn.
+        std::fs::remove_file(&input_file).unwrap();
+        assert!(capture.request_keyframe().is_err());
+        assert!(
+            capture.has_exited(),
+            "failed Stage 1 recovery must keep capture flagged as exited"
+        );
+        assert_eq!(
+            capture.desired_encoder_format,
+            Some(format),
+            "desired Stage 2 format must survive a failed Stage 1 recovery"
+        );
+
+        // Restore the source; the next request_keyframe must restart both Stage 1 and Stage 2.
+        std::fs::write(&input_file, b"fake").unwrap();
+        capture.request_keyframe().unwrap();
+        assert_eq!(capture.active_encoder_format(), Some(format));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut recovered = None;
+        while Instant::now() < deadline && recovered.is_none() {
+            recovered = capture.try_recv_encoded();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            recovered.is_some(),
+            "Stage 2 must re-attach and emit wire frames once Stage 1 recovers"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_encoder_videotoolbox_only_build_latches_failed_without_reopening_camera() {
+        let fake = TempFakeFfmpeg::new(
+            "split-vt-only",
+            r#"#!/bin/sh
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... hevc_videotoolbox\n V..... mjpeg\n'
+  exit 0
+fi
+case "$*" in
+  *"-f mjpeg pipe:1"*)
+    while true; do
+      printf '\377\330\377\340\000\020JFIF\000\001\001\000\000\001\000\001\000\000\377\331'
+      sleep 0.05
+    done
+    ;;
+  *"yuv4mpegpipe"*)
+    echo "Error while opening encoder for output stream #0:0" >&2
+    exit 1
+    ;;
+esac
+exit 1
+"#,
+        );
+        let mut capture = LocalCameraCapture::start_inner(
+            &CameraSource::Test,
+            320,
+            240,
+            15,
+            Some(&fake.bin),
+            true,
+        )
+        .unwrap();
+        let stage1_pid = capture.stage1_pid().unwrap();
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H265,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(350),
+        };
+        capture.attach_encoder(format).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !is_videotoolbox_failed(&fake.bin, CallVideoCodec::H265)
+        {
+            let _ = capture.try_recv_encoded();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_videotoolbox_failed(&fake.bin, CallVideoCodec::H265));
+        assert!(capture.request_keyframe().is_err());
+        assert_eq!(capture.stage1_pid(), Some(stage1_pid));
+        assert!(capture.is_camera_alive());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_encoder_non_encoder_stderr_keeps_videotoolbox_enabled() {
+        let fake = TempFakeFfmpeg::new(
+            "split-vt-non-enc",
+            r#"#!/bin/sh
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  printf ' V..... h264_videotoolbox\n V..... libx264\n V..... mjpeg\n'
+  exit 0
+fi
+case "$*" in
+  *"-f mjpeg pipe:1"*)
+    while true; do
+      printf '\377\330\377\340\000\020JFIF\000\001\001\000\000\001\000\001\000\000\377\331'
+      sleep 0.05
+    done
+    ;;
+  *"yuv4mpegpipe"*)
+    echo "pipe:0: Invalid data found when processing input" >&2
+    exit 1
+    ;;
+  *"libx264"*)
+    printf 'LIST\000\000\000\000movi00dc\014\000\000\000\000\000\000\001\147\102\000\000\000\001\145\210'
+    exec sleep 2
+    ;;
+esac
+exit 1
+"#,
+        );
+        let mut capture = LocalCameraCapture::start_inner(
+            &CameraSource::Test,
+            320,
+            240,
+            15,
+            Some(&fake.bin),
+            true,
+        )
+        .unwrap();
+        let stage1_pid = capture.stage1_pid().unwrap();
+        let format = CallVideoFormat {
+            codec: CallVideoCodec::H264,
+            mode: CallVideoMode::Passthrough,
+            max_width: 320,
+            max_height: 240,
+            max_fps: 15,
+            bitrate_kbps: Some(350),
+        };
+        capture.attach_encoder(format).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && capture
+                .encoder
+                .as_ref()
+                .is_some_and(|e| e.using_videotoolbox)
+        {
+            assert!(
+                capture.try_recv_encoded().is_none(),
+                "non-encoder input failure must not trigger software fallback"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(capture
+            .encoder
+            .as_ref()
+            .is_some_and(|e| !e.using_videotoolbox && e.allow_videotoolbox));
+        assert!(!is_videotoolbox_failed(&fake.bin, CallVideoCodec::H264));
+        assert_eq!(capture.stage1_pid(), Some(stage1_pid));
     }
 }

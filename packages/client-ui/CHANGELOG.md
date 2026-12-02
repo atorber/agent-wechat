@@ -1,5 +1,59 @@
 # @agent-wechat/client-ui
 
+## 0.10.0
+
+### Minor Changes
+
+- [#859](https://github.com/thisnick/agent-wechat/pull/859) [`477e352`](https://github.com/thisnick/agent-wechat/commit/477e3522b5b3b913eb21db55ecccba75f0ad0734) Thanks [@thisnick](https://github.com/thisnick)! - Replace the fixed-size video call popup with a full-app call stage that resizes with the window. Add a resizable Split Chat mode that shows the real conversation beside the video stage (or stacked vertically on narrow screens), an upgraded Pop out mode with corner snapping, resizing, aspect-aware portrait/landscape framing, and a context-aware return chip when browsing other chats, plus ambient portrait framing and zero-flicker Fullscreen.
+
+### Patch Changes
+
+- Updated dependencies [[`40c6e43`](https://github.com/thisnick/agent-wechat/commit/40c6e4340ff393b7cc8073f32fdea9a814a17955)]:
+  - @agent-wechat/shared@3.2.0
+
+## 0.9.0
+
+### Minor Changes
+
+- [#823](https://github.com/thisnick/agent-wechat/pull/823) [`7e67599`](https://github.com/thisnick/agent-wechat/commit/7e6759949e4df6b51f59788a1577e2aec3bf39fd) Thanks [@thisnick](https://github.com/thisnick)! - Messages being sent look like the messages they become: photos and videos show at once with a progress ring and a cancel button, and words appear only when a send fails or can't be confirmed.
+
+### Patch Changes
+
+- [#811](https://github.com/thisnick/agent-wechat/pull/811) [`f86a229`](https://github.com/thisnick/agent-wechat/commit/f86a2299b8164f18db8784792c79b3ed0dd604fb) Thanks [@teest114514](https://github.com/teest114514)! - A sent attachment's "Accepted" bubble no longer comes back after its message has loaded.
+
+## 0.8.1
+
+### Patch Changes
+
+- [#802](https://github.com/thisnick/agent-wechat/pull/802) [`141129c`](https://github.com/thisnick/agent-wechat/commit/141129c3c39dcdb70e32ac195776b268098481e7) Thanks [@thisnick](https://github.com/thisnick)! - Received stickers download from every sticker CDN host in the official client's approved list, plus the emoticon path on `mmbiz.qpic.cn`. These stickers previously failed with `sticker_source_not_allowed`.
+
+  - Any path: `snsvideo.hk.wechat.com`, `snsvideo.c2c.qq.com.cn`, `wxapp.tc.qq.com.cn`, `wxappthumb.tc.qq.com` and `wxappthumb.tc.qq.com.cn`.
+  - The numeric `/<region>/<id>/stodownload` path only, like `vweixinf.tc.qq.com`: `weixinf.tc.qq.com`, `vweixinthumb.tc.qq.com` and their `.com.cn` names.
+  - `mmbiz.qpic.cn/mmemoticon/<id>/<digits>` only.
+
+  A failed sticker download can be requested again, as images and voice notes already could: a new transfer request starts a fresh download instead of returning the failed job. Failed image, voice note and sticker assets now report `retryable: true`. The desktop and web client show **Retry** for them, and the OpenClaw media tools start the fresh download instead of reporting the old failure. Inbound message delivery still reports the earlier failure without fetching again. **Retry** also reruns a cancelled download. Automatic downloads no longer restart a download that already failed or was cancelled.
+
+## 0.8.0
+
+### Minor Changes
+
+- [#791](https://github.com/thisnick/agent-wechat/pull/791) [`2fd87b7`](https://github.com/thisnick/agent-wechat/commit/2fd87b7d4395e7e31446d6fdfa9c7bd03381b226) Thanks [@thisnick](https://github.com/thisnick)! - Add a typed `summary` (`MessageSummary`) field to messages, embedded quotes, and thread previews, with localized read-only UI cards and OpenClaw formatting while keeping plain-text `body` fallbacks.
+
+### Patch Changes
+
+- [#779](https://github.com/thisnick/agent-wechat/pull/779) [`6743768`](https://github.com/thisnick/agent-wechat/commit/67437687fd96e5072e21e47bfb6667e68d26f466) Thanks [@teest114514](https://github.com/teest114514)! - Share a single `IntersectionObserver` across avatar components with per-key subscriptions and `memo` to avoid full-list rerenders, evict idle offscreen avatar object URLs while pinning visible ones, and add short backoff on temporary cached-avatar fetch failures.
+
+- [#787](https://github.com/thisnick/agent-wechat/pull/787) [`4a35374`](https://github.com/thisnick/agent-wechat/commit/4a35374f38d332d0b2861b321798c987f8890cf2) Thanks [@thisnick](https://github.com/thisnick)! - Speed up desktop call startup and keep controls responsive by moving audio and camera opening/switching off the main call actor, showing live full-stage self-view with a working camera toggle while ringing, and scoping media teardown to each call.
+
+- [#787](https://github.com/thisnick/agent-wechat/pull/787) [`3b58428`](https://github.com/thisnick/agent-wechat/commit/3b58428674349d81474f7f269e741c6f2b64f4e8) Thanks [@thisnick](https://github.com/thisnick)! - Reduce desktop video call and camera preview CPU and memory usage by streaming frames over binary IPC and pausing video rendering while the window is hidden or minimized while audio continues playing.
+
+- [#782](https://github.com/thisnick/agent-wechat/pull/782) [`81b1270`](https://github.com/thisnick/agent-wechat/commit/81b12704ad05770d3b43f3fc6fe341da3b8a1e24) Thanks [@teest114514](https://github.com/teest114514)! - Retry bodyless desktop hub `GET`/`HEAD` reads once after a brief transport disconnect without retrying mutations, uploads, or timeouts. Watch the bundled local hub process directly so unexpected exits, clean stops, port conflicts, and official WeChat conflicts surface a `Troubleshoot` link to a dedicated Troubleshoot section in Desktop settings (with manual Start, Restart, Stop, Cancel, and issue-reporting controls instead of silent auto-restarts), while keeping Settings, hub switching, and Quit responsive during slow startups.
+
+- [#780](https://github.com/thisnick/agent-wechat/pull/780) [`dcf919d`](https://github.com/thisnick/agent-wechat/commit/dcf919da636b6c53fb855946c380aa206073f1da) Thanks [@teest114514](https://github.com/teest114514)! - When sticker pack thumbnails fail, share one pack download per account and pack to show the original stickers.
+
+- Updated dependencies [[`2fd87b7`](https://github.com/thisnick/agent-wechat/commit/2fd87b7d4395e7e31446d6fdfa9c7bd03381b226)]:
+  - @agent-wechat/shared@3.1.0
+
 ## 0.7.3
 
 ### Patch Changes

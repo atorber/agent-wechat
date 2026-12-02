@@ -1,5 +1,124 @@
 # @agent-wechat/desktop
 
+## 3.8.0
+
+### Minor Changes
+
+- [#850](https://github.com/thisnick/agent-wechat/pull/850) [`fde0b29`](https://github.com/thisnick/agent-wechat/commit/fde0b29e0a28ddd92d99a5beaf2d79305a4fdbc7) Thanks [@HypoxanthineOvO](https://github.com/HypoxanthineOvO)! - Accept sticker downloads from Tencent CDN domain suffixes (`*.qpic.cn`, `*.tc.qq.com`, `*.tc.qq.com.cn`, `*.wechat.com`), send verified PNG, JPEG, GIF and WXGF stickers (including Saved WXGF alternates under their canonical Saved MD5) using their native format codes without requiring FFmpeg for inspection, and decode official store packs whose `.gif` entries carry PNG/JPEG bytes or whose `.wxgf` entries write back to the profile.
+
+- [#863](https://github.com/thisnick/agent-wechat/pull/863) [`40c6e43`](https://github.com/thisnick/agent-wechat/commit/40c6e4340ff393b7cc8073f32fdea9a814a17955) Thanks [@thisnick](https://github.com/thisnick)! - Calls: support lip-synced synthetic audio/video and video interruption without toggling the camera off.
+
+  - Negotiate call protocol version 4 alongside version 3 (`supportedProtocolVersions: [3, 4]`) so older clients and daemons stay compatible both ways.
+  - Add opt-in `mediaSync: "shared_clock"` (with optional `maxSyncSkewMs`, default 400 ms, cap 1000 ms) on `media.attach` plus `timestampMicros` support on outgoing PCM so the daemon aligns bursted or skewed synthetic audio and video onto the wire together while keeping live calls unpaced with zero added delay.
+  - Add `call.clear_video` and `wx calls session clear-video` to drop queued outgoing video immediately without turning the camera off for the other party, restarting cleanly on a keyframe with parameter sets.
+  - Fix gradual outgoing audio drift (~1.9 ms/s) on multi-minute calls by pacing `CallService` audio output on a fixed cadence grid and keeping direct-call audio RTP timestamps advancing across underruns.
+
+### Patch Changes
+
+- [#859](https://github.com/thisnick/agent-wechat/pull/859) [`477e352`](https://github.com/thisnick/agent-wechat/commit/477e3522b5b3b913eb21db55ecccba75f0ad0734) Thanks [@thisnick](https://github.com/thisnick)! - Replace the fixed-size video call popup with a full-app call stage that resizes with the window. Add a resizable Split Chat mode that shows the real conversation beside the video stage (or stacked vertically on narrow screens), an upgraded Pop out mode with corner snapping, resizing, aspect-aware portrait/landscape framing, and a context-aware return chip when browsing other chats, plus ambient portrait framing and zero-flicker Fullscreen.
+
+- [#855](https://github.com/thisnick/agent-wechat/pull/855) [`ddb008d`](https://github.com/thisnick/agent-wechat/commit/ddb008dc4c08146463ff9730634eb58d3a433830) Thanks [@thisnick](https://github.com/thisnick)! - Fix Saved sticker sync (`scope=saved` / `scope=all`) failing on multi-page lists when the service paginates using an opaque continuation token without a numeric index, and report specific Saved/pack/profile failure codes and safe diagnostics on media jobs instead of collapsing them to `media_processing_failed` (#813).
+
+- [#852](https://github.com/thisnick/agent-wechat/pull/852) [`8e7e946`](https://github.com/thisnick/agent-wechat/commit/8e7e9465da9e36ab85269d12c7ba0697ef372e6b) Thanks [@thisnick](https://github.com/thisnick)! - Calls: send video with less delay. Frames used to wait for the frames after them in several places; now each one is sent as soon as it is encoded. Measured from camera to encoder output, this takes about 370 ms off the desktop app and 170 to 200 ms off `wx calls`. Video the daemon converts takes about 200 ms less, and received video it converts to JPEG about 65 ms less. On macOS, hardware encoding now calls VideoToolbox directly instead of through FFmpeg, which takes another 0.2 s off.
+
+- Updated dependencies [[`477e352`](https://github.com/thisnick/agent-wechat/commit/477e3522b5b3b913eb21db55ecccba75f0ad0734)]:
+  - @agent-wechat/client-ui@0.10.0
+
+## 3.7.0
+
+### Minor Changes
+
+- [#847](https://github.com/thisnick/agent-wechat/pull/847) [`fc1bd59`](https://github.com/thisnick/agent-wechat/commit/fc1bd596f44560c23314e265a10a87a121210eaf) Thanks [@thisnick](https://github.com/thisnick)! - Show when a transfer or red packet expires. WeChat's expiry updates are saved in the profile's payment tables like the official app does, the original message's status changes, and WeChat's notices about a transfer appear in the chat: the payer's expiry notice, and the receiver's reminder, which becomes the expiry notice. The official Linux app leaves the receiver's first reminder unchanged. A transfer's receipt or refund now also updates the original request's status.
+
+### Patch Changes
+
+- [#841](https://github.com/thisnick/agent-wechat/pull/841) [`99efbb6`](https://github.com/thisnick/agent-wechat/commit/99efbb65bd95c1a3e626f09ebbdc6e80049a66ce) Thanks [@thisnick](https://github.com/thisnick)! - Calls: receive phone video at up to 640 wide instead of 320. The call setup now says that Vcodec1, the format phones often send, can be received.
+
+- [#841](https://github.com/thisnick/agent-wechat/pull/841) [`4029af5`](https://github.com/thisnick/agent-wechat/commit/4029af5dee291b62f4ef9fa5f7fa04c42227c233) Thanks [@thisnick](https://github.com/thisnick)! - Calls: receive smoother video from phones. Reports to the server no longer carry a made-up bandwidth estimate, which made phones send 10 frames a second instead of 15 at 640 wide.
+
+- [#841](https://github.com/thisnick/agent-wechat/pull/841) [`e1daf98`](https://github.com/thisnick/agent-wechat/commit/e1daf98f111a040415e520da7857fecd3b513f86) Thanks [@thisnick](https://github.com/thisnick)! - Calls: show incoming video from phones with far fewer misplaced blocks. Phones often send WeChat's own Vcodec1 format, where a block marked as skipped does not move; the converted H.264 stream let decoders guess a movement for it.
+
+- [#841](https://github.com/thisnick/agent-wechat/pull/841) [`e6c557e`](https://github.com/thisnick/agent-wechat/commit/e6c557eb7fa854cd649c255e994ae10f91aa3289) Thanks [@thisnick](https://github.com/thisnick)! - Calls: show incoming video at its new size when the picture grows or turns during a call. The decoder kept the first size, so a video that started small stayed small.
+
+## 3.6.0
+
+### Minor Changes
+
+- [#836](https://github.com/thisnick/agent-wechat/pull/836) [`a9cbae5`](https://github.com/thisnick/agent-wechat/commit/a9cbae5fc62f4ed7ef8b7e57c1a7fe6287176310) Thanks [@thisnick](https://github.com/thisnick)! - Calls: let a client say whether it watches the incoming video. `call.watch` and `wx calls session watch on|off` turn it off and on during a video call, for everyone or for one participant. While it is off, the daemon doesn't decode or deliver the video, asks for a lower bitrate in direct calls, and unsubscribes from the participant in group calls.
+
+### Patch Changes
+
+- [#835](https://github.com/thisnick/agent-wechat/pull/835) [`979661d`](https://github.com/thisnick/agent-wechat/commit/979661d535a173da9cc3a96857069de177b50d6a) Thanks [@thisnick](https://github.com/thisnick)! - In calls, notice a video frame of which nothing arrived: wait briefly for it, then ask for a full picture instead of showing a damaged one. A lost frame that no later frame needs no longer freezes the picture.
+
+- [#834](https://github.com/thisnick/agent-wechat/pull/834) [`3fe419b`](https://github.com/thisnick/agent-wechat/commit/3fe419b459d9cfd6b7a1feef3ed84a40fa9b2eaa) Thanks [@thisnick](https://github.com/thisnick)! - Report a frozen call video the way official clients do: once, when a picture ends the freeze, and no freeze for the wait before the first picture. A freeze itself no longer lowers the reported bandwidth. In group calls, a freeze that ends while another member's report is sent goes into the member's next report.
+
+## 3.5.0
+
+### Minor Changes
+
+- [#823](https://github.com/thisnick/agent-wechat/pull/823) [`7e67599`](https://github.com/thisnick/agent-wechat/commit/7e6759949e4df6b51f59788a1577e2aec3bf39fd) Thanks [@thisnick](https://github.com/thisnick)! - Messages being sent look like the messages they become: photos and videos show at once with a progress ring and a cancel button, and words appear only when a send fails or can't be confirmed.
+
+### Patch Changes
+
+- [#809](https://github.com/thisnick/agent-wechat/pull/809) [`8da1985`](https://github.com/thisnick/agent-wechat/commit/8da1985bcac8c2d4f4ac4fede3ed74fb6a24a15d) Thanks [@teest114514](https://github.com/teest114514)! - Calls connect, answer and hang up faster: call requests on the async transport reuse the account's recent security handshake, for at most 15 minutes, instead of doing a new one for every request. If a request's exchange with the server fails, the next one starts with a new handshake; the failed request is never resent.
+
+- [#814](https://github.com/thisnick/agent-wechat/pull/814) [`95bd0c5`](https://github.com/thisnick/agent-wechat/commit/95bd0c5f1aa9d87de1afcfdf115d15bd49a3b75b) Thanks [@thisnick](https://github.com/thisnick)! - The daemon now starts when another SQLite program opened one of its databases while it was stopped and left a 0-byte `-wal` beside a 32 KiB `-shm` ("database WAL index references a missing log"). It starts only when the `-shm` and the database's size both show that every commit in the log was already saved into the database. Otherwise it still refuses, with the files unchanged. `wx daemon doctor` reports the same result, and its bug report now includes the part of the `-shm` header that records this.
+
+  When this device's hub stops with an error, the desktop app now shows that error instead of the hint to run `wx feedback`.
+
+- [#831](https://github.com/thisnick/agent-wechat/pull/831) [`e30c69a`](https://github.com/thisnick/agent-wechat/commit/e30c69a3c2c7bc77cbb6b99ae5234710ec5d164b) Thanks [@thisnick](https://github.com/thisnick)! - In one-to-one video calls, report on the other person's video from the start. An Android phone can send no video until it gets a report, so its video stayed black for about 2 minutes 40 seconds.
+
+- [#822](https://github.com/thisnick/agent-wechat/pull/822) [`74452a8`](https://github.com/thisnick/agent-wechat/commit/74452a86c76f623aecf0c83992a95e2311d8df84) Thanks [@thisnick](https://github.com/thisnick)! - When the Mac app runs without an app bundle, for example under `tauri dev`, alerts you don't click no longer pile up background threads and timers. Clicking one of those alerts no longer opens the chat or call. The downloaded app uses Apple's current notification system and is unchanged.
+
+- [#811](https://github.com/thisnick/agent-wechat/pull/811) [`f86a229`](https://github.com/thisnick/agent-wechat/commit/f86a2299b8164f18db8784792c79b3ed0dd604fb) Thanks [@teest114514](https://github.com/teest114514)! - A sent attachment's "Accepted" bubble no longer comes back after its message has loaded.
+
+- [#808](https://github.com/thisnick/agent-wechat/pull/808) [`3ead26d`](https://github.com/thisnick/agent-wechat/commit/3ead26dba30266c5797e5f9f1afca81e99ba41f0) Thanks [@teest114514](https://github.com/teest114514)! - After a lost video frame, calls keep showing the last good picture until a full picture arrives, for up to 5 s instead of 1.2 s, instead of switching to a damaged one. Video quality reports use the same limit.
+
+- Updated dependencies [[`f86a229`](https://github.com/thisnick/agent-wechat/commit/f86a2299b8164f18db8784792c79b3ed0dd604fb), [`7e67599`](https://github.com/thisnick/agent-wechat/commit/7e6759949e4df6b51f59788a1577e2aec3bf39fd)]:
+  - @agent-wechat/client-ui@0.9.0
+
+## 3.4.1
+
+### Patch Changes
+
+- [#802](https://github.com/thisnick/agent-wechat/pull/802) [`141129c`](https://github.com/thisnick/agent-wechat/commit/141129c3c39dcdb70e32ac195776b268098481e7) Thanks [@thisnick](https://github.com/thisnick)! - Received stickers download from every sticker CDN host in the official client's approved list, plus the emoticon path on `mmbiz.qpic.cn`. These stickers previously failed with `sticker_source_not_allowed`.
+
+  - Any path: `snsvideo.hk.wechat.com`, `snsvideo.c2c.qq.com.cn`, `wxapp.tc.qq.com.cn`, `wxappthumb.tc.qq.com` and `wxappthumb.tc.qq.com.cn`.
+  - The numeric `/<region>/<id>/stodownload` path only, like `vweixinf.tc.qq.com`: `weixinf.tc.qq.com`, `vweixinthumb.tc.qq.com` and their `.com.cn` names.
+  - `mmbiz.qpic.cn/mmemoticon/<id>/<digits>` only.
+
+  A failed sticker download can be requested again, as images and voice notes already could: a new transfer request starts a fresh download instead of returning the failed job. Failed image, voice note and sticker assets now report `retryable: true`. The desktop and web client show **Retry** for them, and the OpenClaw media tools start the fresh download instead of reporting the old failure. Inbound message delivery still reports the earlier failure without fetching again. **Retry** also reruns a cancelled download. Automatic downloads no longer restart a download that already failed or was cancelled.
+
+- Updated dependencies [[`141129c`](https://github.com/thisnick/agent-wechat/commit/141129c3c39dcdb70e32ac195776b268098481e7)]:
+  - @agent-wechat/client-ui@0.8.1
+
+## 3.4.0
+
+### Minor Changes
+
+- [#791](https://github.com/thisnick/agent-wechat/pull/791) [`2fd87b7`](https://github.com/thisnick/agent-wechat/commit/2fd87b7d4395e7e31446d6fdfa9c7bd03381b226) Thanks [@thisnick](https://github.com/thisnick)! - Add a typed `summary` (`MessageSummary`) field to messages, embedded quotes, and thread previews, with localized read-only UI cards and OpenClaw formatting while keeping plain-text `body` fallbacks.
+
+### Patch Changes
+
+- [#779](https://github.com/thisnick/agent-wechat/pull/779) [`6743768`](https://github.com/thisnick/agent-wechat/commit/67437687fd96e5072e21e47bfb6667e68d26f466) Thanks [@teest114514](https://github.com/teest114514)! - Share a single `IntersectionObserver` across avatar components with per-key subscriptions and `memo` to avoid full-list rerenders, evict idle offscreen avatar object URLs while pinning visible ones, and add short backoff on temporary cached-avatar fetch failures.
+
+- [#787](https://github.com/thisnick/agent-wechat/pull/787) [`4a35374`](https://github.com/thisnick/agent-wechat/commit/4a35374f38d332d0b2861b321798c987f8890cf2) Thanks [@thisnick](https://github.com/thisnick)! - Speed up desktop call startup and keep controls responsive by moving audio and camera opening/switching off the main call actor, showing live full-stage self-view with a working camera toggle while ringing, and scoping media teardown to each call.
+
+- [#787](https://github.com/thisnick/agent-wechat/pull/787) [`3b58428`](https://github.com/thisnick/agent-wechat/commit/3b58428674349d81474f7f269e741c6f2b64f4e8) Thanks [@thisnick](https://github.com/thisnick)! - Reduce desktop video call and camera preview CPU and memory usage by streaming frames over binary IPC and pausing video rendering while the window is hidden or minimized while audio continues playing.
+
+- [#787](https://github.com/thisnick/agent-wechat/pull/787) [`3dc5796`](https://github.com/thisnick/agent-wechat/commit/3dc57960291499fd8d679f5e8d9837e01aada049) Thanks [@thisnick](https://github.com/thisnick)! - Split desktop local camera capture from wire video encoding (`LocalCameraCapture`) so self-view streams directly from Stage 1 unrotated MJPEG without a second H.26x decode subprocess on macOS, Linux, or Windows, and mid-call encoder swaps or VideoToolbox fallbacks do not reopen the camera.
+
+- [#787](https://github.com/thisnick/agent-wechat/pull/787) [`f2bf146`](https://github.com/thisnick/agent-wechat/commit/f2bf14659bcd64394983a2461433610d7c107621) Thanks [@thisnick](https://github.com/thisnick)! - Use macOS VideoToolbox hardware encoding (`hevc_videotoolbox` / `h264_videotoolbox`) for outgoing call video when available with automatic runtime fallback to `libx265`/`libx264` (and `WX_CALL_SW_ENCODE=1` opt-out), and cache FFmpeg camera listings with fresh enumeration before opening macOS cameras.
+
+- [#782](https://github.com/thisnick/agent-wechat/pull/782) [`81b1270`](https://github.com/thisnick/agent-wechat/commit/81b12704ad05770d3b43f3fc6fe341da3b8a1e24) Thanks [@teest114514](https://github.com/teest114514)! - Retry bodyless desktop hub `GET`/`HEAD` reads once after a brief transport disconnect without retrying mutations, uploads, or timeouts. Watch the bundled local hub process directly so unexpected exits, clean stops, port conflicts, and official WeChat conflicts surface a `Troubleshoot` link to a dedicated Troubleshoot section in Desktop settings (with manual Start, Restart, Stop, Cancel, and issue-reporting controls instead of silent auto-restarts), while keeping Settings, hub switching, and Quit responsive during slow startups.
+
+- [#778](https://github.com/thisnick/agent-wechat/pull/778) [`13c63f3`](https://github.com/thisnick/agent-wechat/commit/13c63f3f371e4279bbbf4cd72247e8b0ea05f7ff) Thanks [@teest114514](https://github.com/teest114514)! - `OwnedAccount` caches the SHA-256 digest of the owner's stored credentials, excluding the cookie, so `begin`, `check`, `check_logout`, and `accept_*` do not re-hash the stored account state on every protocol exchange. `accept_cookie` still hashes and validates the worker-returned state.
+
+- [#780](https://github.com/thisnick/agent-wechat/pull/780) [`dcf919d`](https://github.com/thisnick/agent-wechat/commit/dcf919da636b6c53fb855946c380aa206073f1da) Thanks [@teest114514](https://github.com/teest114514)! - When sticker pack thumbnails fail, share one pack download per account and pack to show the original stickers.
+
+- Updated dependencies [[`6743768`](https://github.com/thisnick/agent-wechat/commit/67437687fd96e5072e21e47bfb6667e68d26f466), [`4a35374`](https://github.com/thisnick/agent-wechat/commit/4a35374f38d332d0b2861b321798c987f8890cf2), [`3b58428`](https://github.com/thisnick/agent-wechat/commit/3b58428674349d81474f7f269e741c6f2b64f4e8), [`81b1270`](https://github.com/thisnick/agent-wechat/commit/81b12704ad05770d3b43f3fc6fe341da3b8a1e24), [`2fd87b7`](https://github.com/thisnick/agent-wechat/commit/2fd87b7d4395e7e31446d6fdfa9c7bd03381b226), [`dcf919d`](https://github.com/thisnick/agent-wechat/commit/dcf919da636b6c53fb855946c380aa206073f1da)]:
+  - @agent-wechat/client-ui@0.8.0
+
 ## 3.3.0
 
 ### Minor Changes

@@ -59,7 +59,7 @@ class MockCallServer {
     const id = `client-${++this.counter}`;
     const socket = new MockSocket(value => {
       const command = JSON.parse(value);
-      if (command.type === 'call.hello') { assert.deepEqual(command.supportedProtocolVersions, [3]); return; }
+      if (command.type === 'call.hello') { assert.deepEqual(command.supportedProtocolVersions, [3, 4]); return; }
       if (this.hold) return;
       if (command.type === 'call.ready') { socket.ready = command.ready; this.result(socket, command.requestId); }
       else if (command.type === 'call.answer' || command.type === 'call.dial') {
@@ -168,6 +168,19 @@ test('ending stops audio but retains owner transports until terminal confirmatio
       await assert.rejects(owner.attachMedia('call-1'), error => error.code === 'not_owner');
     } finally { owner.close(); }
   }
+});
+
+test('a full daemon PCM queue closes media with the capacity code', async () => {
+  const server = new MockCallServer(); const owner = client(server);
+  try {
+    await owner.connect(); await owner.ready('ready', true); await owner.dial('dial', 'synthetic-contact');
+    const media = await owner.attachMedia('call-1');
+    const frame = media.frames()[Symbol.asyncIterator]().next();
+    media.sendPcm(new Int16Array(320), 1);
+    server.media[0].receive({ type: 'call.error', code: 'capacity' });
+    await assert.rejects(frame, error => error.code === 'capacity');
+    assert.throws(() => media.sendPcm(new Int16Array(320), 1), error => error.code === 'media_not_ready');
+  } finally { owner.close(); }
 });
 
 test('revocation closes media and rejects pending control operations without exposing server text', async () => {
@@ -462,11 +475,15 @@ test('video helpers exchange v3 capabilities, camera/mute controls, binary video
     await owner.dial('dial-v', 'alice', { callType: 'video', cameraEnabled: true, muted: true });
     await owner.setMute('mute-v', 'call-1', false);
     await owner.setCamera('cam-v', 'call-1', false);
+    await owner.setWatching('watch-all', 'call-1', false);
+    await owner.setWatching('watch-one', 'call-1', true, 65538);
     const cmds = server.controls[0].sent.map(s => JSON.parse(s));
     assert.deepEqual(cmds.find(c => c.requestId === 'ready-v').video, { sendCodecs: ['h265'], receiveCodecs: ['h265'], maxWidth: 640, maxHeight: 480, maxFps: 15 });
     assert.deepEqual(cmds.find(c => c.requestId === 'dial-v'), { type: 'call.dial', requestId: 'dial-v', target: { kind: 'direct', contactId: 'alice' }, callType: 'video', cameraEnabled: true, muted: true });
     assert.deepEqual(cmds.find(c => c.requestId === 'mute-v'), { type: 'call.mute', requestId: 'mute-v', callId: 'call-1', muted: false });
     assert.deepEqual(cmds.find(c => c.requestId === 'cam-v'), { type: 'call.camera', requestId: 'cam-v', callId: 'call-1', enabled: false });
+    assert.deepEqual(cmds.find(c => c.requestId === 'watch-all'), { type: 'call.watch', requestId: 'watch-all', callId: 'call-1', enabled: false });
+    assert.deepEqual(cmds.find(c => c.requestId === 'watch-one'), { type: 'call.watch', requestId: 'watch-one', callId: 'call-1', enabled: true, trackId: 65538 });
 
     const media = await owner.attachMedia('call-1');
     assert.equal(media.tracks().receiveTracks.length, 1);
@@ -667,4 +684,113 @@ test('call.peer_status is delivered and unknown future server event types are ig
   const preHelloClient = client(preHelloServer);
   await assert.rejects(preHelloClient.connect(), error => error.code === 'missing_hello');
   preHelloClient.close();
+});
+
+test('protocol v3/v4 compatibility: clearVideo and shared_clock gate on v3 and work on v4', async () => {
+  // 1. New client talking to an old v3 daemon: clearVideo & mediaSync reject locally
+  // without sending unknown commands that would close the control socket.
+  const v3Server = new MockCallServer();
+  v3Server.protocolVersion = 3;
+  v3Server.mediaProtocolVersion = 3;
+  const v3Client = client(v3Server);
+  try {
+    await v3Client.connect();
+    assert.equal(v3Client.protocolVersion(), 3);
+    assert.equal(v3Client.supportsSyntheticMedia(), false);
+    await v3Client.ready('r-v3', true);
+    await v3Client.dial('d-v3', 'synthetic-contact');
+    const sentBefore = v3Server.controls[0].sent.length;
+    await assert.rejects(
+      v3Client.clearVideo('cv-v3', 'call-1'),
+      error => error instanceof NativeCallError && error.code === 'unsupported_protocol_version',
+    );
+    // Nothing was sent on the control socket and it stayed open.
+    assert.equal(v3Server.controls[0].sent.length, sentBefore);
+    assert.equal(v3Server.controls[0].readyState, 1);
+    await assert.rejects(
+      v3Client.attachMedia('call-1', { mediaSync: 'shared_clock' }),
+      error => error instanceof NativeCallError && error.code === 'unsupported_protocol_version',
+    );
+    // Normal unpaced attach still works cleanly against v3 daemon.
+    const mediaV3 = await v3Client.attachMedia('call-1');
+    mediaV3.close();
+  } finally {
+    v3Client.close();
+  }
+
+  // 2. New client talking to a v4 daemon: clearVideo, mediaSync, and PCM timestamps work.
+  const v4Server = new MockCallServer();
+  v4Server.protocolVersion = 4;
+  v4Server.mediaProtocolVersion = 4;
+  v4Server.capabilities = { directAudio: true, directVideo: true };
+  const videoSend = {
+    media: 'video',
+    id: 65537,
+    generation: 1,
+    direction: 'send',
+    active: true,
+    format: { codec: 'h265', mode: 'passthrough', maxWidth: 640, maxHeight: 480, maxFps: 15 },
+  };
+  v4Server.tracks.sendTracks.push(videoSend);
+  const attachCommands = [];
+  const pcmFrames = [];
+  const origFactory = v4Server.factory;
+  v4Server.factory = (url, options) => {
+    if (!url.endsWith('/media')) return origFactory(url, options);
+    let attached = false;
+    const socket = new MockSocket(value => {
+      if (!attached) {
+        const cmd = JSON.parse(value);
+        attachCommands.push(cmd);
+        attached = true;
+        queueMicrotask(() => socket.receive({ type: 'media.ready', protocolVersion: 4, ...structuredClone(v4Server.tracks) }));
+      } else if (value instanceof Uint8Array) {
+        pcmFrames.push(decodeWxcm(value));
+      }
+    });
+    v4Server.sockets.push(socket);
+    v4Server.media.push(socket);
+    queueMicrotask(() => socket.open());
+    return socket;
+  };
+  const v4Client = client(v4Server);
+  try {
+    await v4Client.connect();
+    assert.equal(v4Client.protocolVersion(), 4);
+    assert.equal(v4Client.supportsSyntheticMedia(), true);
+    await v4Client.ready('r-v4', true, audio, undefined, { sendCodecs: ['h265'], receiveCodecs: ['h265'] });
+    await v4Client.dial('d-v4', 'synthetic-contact', { callType: 'video', cameraEnabled: true });
+
+    await assert.rejects(
+      v4Client.attachMedia('call-1', { mediaSync: 'shared_clock', maxSyncSkewMs: 2000 }),
+      error => error instanceof NativeCallError && error.code === 'invalid_request',
+    );
+    const media = await v4Client.attachMedia('call-1', { mediaSync: 'shared_clock', maxSyncSkewMs: 300 });
+    assert.deepEqual(attachCommands[0].supportedProtocolVersions, [3, 4]);
+    assert.equal(attachCommands[0].mediaSync, 'shared_clock');
+    assert.equal(attachCommands[0].maxSyncSkewMs, 300);
+
+    // sendPcm carries timestampMicros in WXCM v3 header.
+    media.sendPcm(new Int16Array(320), 1, { timestampMicros: 123456 });
+    assert.equal(pcmFrames.length, 1);
+    assert.equal(pcmFrames[0].timestampMicros, 123456);
+    assert.throws(
+      () => media.sendPcm(new Int16Array(320), 1, { timestampMicros: -5 }),
+      error => error instanceof NativeCallError && error.code === 'invalid_pcm',
+    );
+
+    // Incoming PCM frame exposes timestampMicros.
+    receivePcm(v4Server.media[0], new Uint8Array(640), 1, 2, { sampleOffset: 640 });
+    const rxFrame = (await media.frames()[Symbol.asyncIterator]().next()).value;
+    assert.equal(rxFrame.timestampMicros, 40000);
+
+    // clearVideo sends call.clear_video on control socket.
+    const res = await v4Client.clearVideo('cv-v4', 'call-1');
+    assert.equal(res.status, 'accepted');
+    const lastCmd = JSON.parse(v4Server.controls[0].sent.at(-1));
+    assert.deepEqual(lastCmd, { type: 'call.clear_video', requestId: 'cv-v4', callId: 'call-1' });
+    media.close();
+  } finally {
+    v4Client.close();
+  }
 });

@@ -9,8 +9,13 @@ use rusqlite::Connection;
 use serde::Serialize;
 use std::{fs, io::Read, path::Path};
 
+/// The inspected friend-request and payment-status tables of `general.db`.
+pub(crate) const GENERAL_LAYOUT: &str = concat!(
+    include_str!("layout/general.db.sql"),
+    include_str!("layout/general_payments.sql")
+);
 pub(crate) const LAYOUTS: &[(&str, &str)] = &[
-    ("general/general.db", include_str!("layout/general.db.sql")),
+    ("general/general.db", GENERAL_LAYOUT),
     (
         "emoticon/emoticon.db",
         include_str!("layout/emoticon.db.sql"),
@@ -239,18 +244,20 @@ fn publish_directory(source: &Path, target: &Path) -> Result<()> {
         let b = std::ffi::CString::new(target.as_os_str().as_bytes())
             .map_err(|_| ProfileError::InvalidProfile)?;
         // Both platforms can exchange an existing empty home atomically.
+        // musl <= 1.2.5 omits the renameat2 libc wrapper even though libc declares it.
         #[cfg(target_os = "linux")]
         let rename = |exchange| unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::c_long::from(libc::AT_FDCWD),
                 a.as_ptr(),
-                libc::AT_FDCWD,
+                libc::c_long::from(libc::AT_FDCWD),
                 b.as_ptr(),
-                if exchange {
+                libc::c_ulong::from(if exchange {
                     libc::RENAME_EXCHANGE
                 } else {
                     libc::RENAME_NOREPLACE
-                },
+                }),
             )
         };
         #[cfg(target_os = "macos")]

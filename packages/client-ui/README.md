@@ -297,9 +297,11 @@ favorites and an outgoing sticker picker are not implemented.
 **Attach file** opens a review with the recipient and attachment type. The browser preview
 accepts sources up to 25 MiB; the native backend has separate per-kind limits. Choose file, image, video or voice; voice preparation
 and splitting happen in the existing Rust job pipeline. The client retains only
-source IDs, filenames and job receipts across reload, never file bytes. Rejected,
-partial and uncertain outcomes remain distinct. **Check status** only reads the
-same receipt; uncertain sends are never retried automatically.
+source IDs, filenames and job receipts across reload, never file bytes. While a
+message is being sent, its bubble shows the picked photo or video with a ring and a
+cancel button beside it; after a reload a placeholder stands in for the picture. A
+failed, partial or uncertain send says so under the bubble. **Check status** only
+reads the same receipt; uncertain sends are never retried automatically.
 
 The simulator now supplies checked PNG, text, MP4 and SILK fixtures, and accepts
 outgoing media through its decoded local transport. Production preparation,
@@ -467,14 +469,15 @@ Each scene runs against a fresh simulator hub with a fixed account, a simulator
 clock that never advances on its own, a fixed browser clock, locale and time zone,
 frozen animations and no network beyond loopback. Screenshots are named
 `<scene>@<viewport>`; `desktop` is 1280x800, `narrow` is 390x844 and
-`compact` is a 320x700 touch viewport. After the English capture, each scene
-switches to every translation in place and is captured again as
-`<scene>@<viewport>@<language>`, for example `chat-list@desktop@zh-CN`.
+`compact` is a 320x700 touch viewport. Each scene is captured in English at every
+viewport it lists. At desktop size (or its first viewport if it has no desktop one) it
+then switches to every translation in place and is captured again as
+`<scene>@<viewport>@<language>`, for example `chat-list@desktop@zh-CN`; layout at the
+smaller sizes is reviewed in English.
 
 ```sh
 pnpm --filter @agent-wechat/client-ui scenes                  # run every scene
 pnpm --filter @agent-wechat/client-ui scenes --grep chat-list
-pnpm --filter @agent-wechat/client-ui scenes:list             # rewrite interfaces/ui/scenes.txt
 ```
 
 The run prints its duration and leaves the PNGs in `packages/client-ui/.scenes/screenshots/`
@@ -484,12 +487,33 @@ pinned `@playwright/test`: `npx playwright install chromium`. A copy already in
 `~/.cache/ms-playwright` is used when its revision matches. Install `fonts-noto-cjk` and
 `fonts-noto-color-emoji` to render text as CI does.
 
-In CI, `.github/workflows/ui-screenshots.yml` uploads the screenshots to Argos with
-GitHub Actions OIDC. Argos compares a pull request with the latest `main` build and
-adds a check the owner approves; builds on `main` become the baselines. To add a
-scene, add it to `scenes/scenes.mjs` and run `scenes:list`. Wait for what the screen
-needs by role and text, never by sleeping, and mask what is random (the QR code, the
-hub address). The tests fail when a route has no scene.
+In CI, `.github/workflows/ui-screenshots.yml` compares a pull request's screenshots
+with those of the `main` commit it is built on, and posts what changed in one PR
+comment: each changed screenshot's changed area, zoomed, as before, after and the
+changed pixels, plus a link to GitHub's image diff. The "Visual approval" status passes
+when nothing changed or once the owner adds the `visual-approved` label; a push that
+changes the screenshots removes the label. Each push to `main` stores its screenshots
+under `refs/ui-baselines/<commit>`, with a README that shows them by scene. To compare
+two local runs, copy `.scenes/screenshots` aside before the second and run
+`node scripts/compare-screenshots.mjs <before> .scenes/screenshots .scenes/review`. To add a
+scene, add it to `scenes/scenes.mjs`; `scenes/check.mjs` checks its name, route,
+viewports and one-sentence description in the unit tests and before each run. Wait for
+what the screen needs by role and text, never by sleeping, and mask what is random (the
+QR code, the hub address). The tests fail when a route has no scene.
+
+A scene that checks behavior (a retry, a sync, a second way to open the same card) and
+ends on a screen another scene already captures takes no screenshot: give it
+`coveredBy: "<scene>"`, naming the scene whose screenshot shows that screen at every
+viewport it uses. "That screen" means the same layout and components; values the
+scene's own checks assert, such as a switch state or a name, may differ. It still runs
+its setup, actions and checks. Don't use it for a scene whose point is how a state
+looks, such as a label that appears only for some contacts.
+
+The UI screenshots comment lists possible duplicates: a new or changed screenshot
+that looks like another scene's at the same viewport and language, at most 1% of
+its pixels apart. A pair that was already that close on `main` isn't listed again,
+and each baseline's README lists every close pair. It's a warning, not a failed
+check.
 
 ## Videos of the UI
 
@@ -562,8 +586,10 @@ static builds into `DIR` (add it to `PATH`); CI uses those. Their FFmpeg has no
 > - Videos are published only for branches of this repository. A fork's pull
 >   request keeps them in the workflow run's `ui-videos` artifact. Each PR's files
 >   stay under `refs/ui-videos/pr-<number>`, a Git ref that is not a branch, so plain
->   clones don't fetch it; delete old ones with
->   `git push origin --delete refs/ui-videos/pr-<number>`.
+>   clones don't fetch it. The weekly Prune hidden refs workflow
+>   (`.github/workflows/prune-refs.yml`) deletes it 30 days after the PR closes, and
+>   the comment's videos stop showing then. A PR reopened after that shows only the
+>   videos recorded since.
 
 ## Verification
 
