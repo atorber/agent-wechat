@@ -1,5 +1,11 @@
 # @agent-wechat/client-ui
 
+## 0.11.0
+
+### Minor Changes
+
+- [`4c8deec`](https://github.com/thisnick/agent-wechat/commit/4c8deecf6d7e10f5033e9de3405a58cf2e948fcc) Thanks [@atorber](https://github.com/atorber)! - Add a desktop Message webhook setting that POSTs live incoming WeChat messages to a user-configured HTTP(S) URL while the app is running.
+
 ## 0.10.0
 
 ### Minor Changes
