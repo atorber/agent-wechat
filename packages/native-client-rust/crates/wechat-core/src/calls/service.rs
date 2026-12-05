@@ -28,6 +28,11 @@ use wechat_calls::audio::AudioFormat;
 mod ingress;
 #[path = "service/output.rs"]
 mod output;
+#[cfg(test)]
+#[path = "service/test_entries.rs"]
+mod test_entries;
+#[path = "service/ticket.rs"]
+mod ticket;
 
 type BackendFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 #[derive(Clone, Copy, Debug)]
@@ -234,7 +239,7 @@ pub trait CallBackend: Send + Sync {
     /// Called outside the sync staging/account-lock path, once per reservation.
     /// Install the exact actor/mailbox and mark request.registration before the first preparation await so a
     /// concurrent Cancel can be admitted before Auth completes and ACK begins.
-    /// Returning Acked also requires that actor to handle Answer/Reject.
+    /// Returning Acked also requires that actor to handle Answer/Reject and to end an unanswered offer at `expires`.
     fn prepare_incoming(
         &self,
         _request: super::notifications::IncomingRequest,
@@ -772,7 +777,7 @@ impl CallService {
     }
     /// Stop admission, then give the existing native actor one opportunity to
     /// finish its known call. This never reconstructs or resends an operation.
-    pub async fn shutdown(&self) {
+    pub(crate) async fn shutdown(&self) {
         if self
             .shutdown_state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -835,7 +840,7 @@ impl CallService {
         self.shutdown_state.store(2, Ordering::Release);
         self.shutdown_done.notify_waiters();
     }
-    pub fn new(backend: Arc<dyn CallBackend>) -> Self {
+    pub(crate) fn new(backend: Arc<dyn CallBackend>) -> Self {
         let (incoming_preparations, preparations) = mpsc::channel(1);
         let (incoming_cancellations, cancellations) = mpsc::channel(8);
         Self {
@@ -858,7 +863,7 @@ impl CallService {
     /// Install an unresolved operational journal record before serving clients.
     /// No owner, direction, room context or terminal result is fabricated. The
     /// account barrier remains until a separately verified recovery resolves it.
-    pub fn recover_unknown(&self, account_id: &str, public_call_id: &str) -> Result<()> {
+    pub(crate) fn recover_unknown(&self, account_id: &str, public_call_id: &str) -> Result<()> {
         if [account_id, public_call_id].into_iter().any(|value| {
             value.is_empty() || value.len() > 200 || value.chars().any(char::is_control)
         }) {
@@ -1314,15 +1319,6 @@ impl CallService {
         let s = self.lock()?;
         Ok(self.snapshot(&s, account, None))
     }
-    pub async fn connect(
-        self: &Arc<Self>,
-        account: &str,
-        principal: &str,
-        can_control: bool,
-    ) -> Result<ControlConnection> {
-        self.connect_with_protocol(account, principal, can_control, CALL_PROTOCOL_VERSION)
-            .await
-    }
     /// Open a control connection announcing the negotiated call protocol version.
     pub async fn connect_with_protocol(
         self: &Arc<Self>,
@@ -1422,19 +1418,7 @@ impl CallService {
             self.drop_client(s, &id);
         }
     }
-    /// Trusted account actors only; incoming offers never auto-answer.
-    pub async fn offer(
-        self: &Arc<Self>,
-        authority: AccountAuthority,
-        call_id: String,
-        caller: String,
-        ttl: std::time::Duration,
-    ) -> Result<CallIdentity> {
-        self.offer_with_type(authority, call_id, caller, CallType::Voice, ttl)
-            .await
-    }
-
-    /// Trusted account actors only; incoming voice or video offers never auto-answer.
+    /// Raise an offer directly, not through a notification; it never auto-answers.
     pub async fn offer_with_type(
         self: &Arc<Self>,
         authority: AccountAuthority,
@@ -1589,30 +1573,6 @@ impl CallService {
                 })
             && self.backend.authority(&authority.account_id).as_ref() == Some(authority)
     }
-    fn ticket_current(&self, s: &State, ticket: &Ticket) -> bool {
-        let Some(call) = s.call.as_ref().filter(|call| {
-            call.identity == ticket.identity()
-                && &call.authority == ticket.authority()
-                && !call.revoked
-                && !call.cancellation_requested
-                && matches!(
-                    call.state,
-                    CallState::Dialing
-                        | CallState::Ringing
-                        | CallState::Connecting
-                        | CallState::Connected
-                )
-        }) else {
-            return false;
-        };
-        let Some(owner) = call.owner.as_ref().and_then(|owner| s.clients.get(owner)) else {
-            return false;
-        };
-        owner.control
-            && !owner.events.is_closed()
-            && owner.authority == call.authority
-            && self.backend.authority(&call.authority.account_id).as_ref() == Some(&call.authority)
-    }
     fn cancel_pending_start(
         &self,
         s: &mut State,
@@ -1637,7 +1597,8 @@ impl CallService {
         if call.revision != revision {
             return Err(error(CallErrorCode::Stale));
         }
-        if !call.cancellation_requested {
+        // As for Hangup, there is nothing to cancel once the actor is ending.
+        if !call.cancellation_requested && call.state != CallState::Ending {
             call.cancellation_requested = true;
             call.state = CallState::Ending;
             call.revision = call
@@ -1746,6 +1707,7 @@ impl CallService {
         }
         Ok((identity, generation))
     }
+    #[expect(clippy::too_many_lines)]
     pub async fn command(self: &Arc<Self>, client: &str, command: CallCommand) -> Result<()> {
         if self.shutdown_state.load(Ordering::Acquire) != 0 {
             return Err(error(CallErrorCode::Closed));
@@ -1917,6 +1879,7 @@ impl CallService {
         }
         Ok(())
     }
+    #[expect(clippy::too_many_lines)]
     fn prepare(&self, client: &str, command: CallCommand) -> Result<Prepared> {
         let request_id = command.request_id().to_owned();
         let mut s = self.lock()?;
@@ -2585,12 +2548,15 @@ impl CallService {
 
     fn outcome(&self, ticket: &Ticket, outcome: BackendOutcome) -> Result<()> {
         let mut s = self.lock()?;
-        let outcome =
-            if !matches!(outcome, BackendOutcome::Ended) && !self.ticket_current(&s, ticket) {
-                BackendOutcome::Uncertain
-            } else {
-                outcome
-            };
+        let late = matches!(outcome, BackendOutcome::Admitted) && self.ticket_ending(&s, ticket);
+        let outcome = if !matches!(outcome, BackendOutcome::Ended)
+            && !late
+            && !self.ticket_current(&s, ticket)
+        {
+            BackendOutcome::Uncertain
+        } else {
+            outcome
+        };
         let phase = match outcome {
             BackendOutcome::Admitted => Some(if ticket.operation() == Operation::Dial {
                 Phase::Dialing
@@ -2612,10 +2578,12 @@ impl CallService {
         s.ownership.result(ticket, phase)?;
         let mut changed = false;
         if let Some(c) = s.call.as_mut().filter(|c| c.identity == ticket.identity()) {
-            // Media readiness (`connected()`) can legitimately race ahead of the
-            // actor's `Admitted` callback for the same ticket; never regress
-            // `Connected` back to `Ringing`/`Connecting`.
-            if matches!(outcome, BackendOutcome::Admitted) && c.state == CallState::Connected {
+            // Media readiness (`connected()`) and the actor's `ending()` can
+            // legitimately race ahead of its `Admitted` callback for the same
+            // ticket; never regress `Connected` or `Ending`.
+            if matches!(outcome, BackendOutcome::Admitted)
+                && matches!(c.state, CallState::Connected | CallState::Ending)
+            {
                 return Ok(());
             }
             if matches!(outcome, BackendOutcome::Connected) && !c.peer.ends_with("@chatroom") {
@@ -2922,28 +2890,10 @@ impl CallService {
         let s = self.lock()?;
         Ok(self.media_transport(&s, id)?.state == CallState::Connected)
     }
-    pub async fn attach_media(
-        &self,
-        account: &str,
-        principal: &str,
-        call_id: &str,
-        client: &str,
-        owner_token: &str,
-    ) -> Result<MediaConnection> {
-        self.attach_media_with_options(
-            account,
-            principal,
-            call_id,
-            client,
-            owner_token,
-            CALL_PROTOCOL_VERSION,
-            None,
-        )
-        .await
-    }
     /// Attach a media socket with a negotiated call protocol version and optional
     /// cross-stream A/V sync configuration.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_lines)]
     pub async fn attach_media_with_options(
         &self,
         account: &str,
@@ -3112,7 +3062,7 @@ impl CallService {
             },
         })
     }
-    pub async fn media_frame(&self, id: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) async fn media_frame(&self, id: &str, bytes: &[u8]) -> Result<()> {
         self.maintenance().await;
         let request = {
             let mut s = self.lock()?;

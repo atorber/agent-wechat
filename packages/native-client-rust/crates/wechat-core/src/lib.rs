@@ -1,4 +1,5 @@
 //! Account coordination, durable intents and profile application barriers.
+mod account_lock;
 mod account_network;
 mod async_bridge;
 mod business_contacts;
@@ -6,13 +7,32 @@ pub mod call_types;
 
 pub mod calls;
 mod contact_cards;
+pub use contact_cards::ContactCardSendRequest;
+mod contact_sort;
+pub mod downloads;
+pub use downloads::{
+    DownloadBundleReason, DownloadBundleState, DownloadError, DownloadFallbackReason,
+    DownloadItemKind, DownloadItemReason, DownloadItemState, DownloadOriginalUpgrade,
+    DownloadPackaging, DownloadQuality, DownloadVariant, MessageDownload, MessageDownloadContent,
+    MessageDownloadItem, MessageDownloadPreview, MessageDownloadRequest, MessageDownloadSummary,
+};
+mod chat_history;
+pub use chat_history::{ChatHistory, ChatHistoryItem, ChatHistoryItemKind, ChatHistoryUnavailable};
 mod format;
+mod forward_handle;
+pub use forward_handle::ForwardAccount;
 mod forwarded;
+mod group_handle;
+pub use group_handle::GroupAccount;
+mod loop_counts;
+pub use loop_counts::{LoopGuard, LoopKind, LoopSnapshot};
 mod links;
 pub use links::{LinkCard, ShareSendRequest};
 mod locations;
 pub use locations::{LocationCard, LocationCoordinateSystem};
 mod media;
+mod media_handle;
+pub use media_handle::MediaAccount;
 mod message_summary;
 pub use message_summary::{
     CallMedia, CallOutcome, ChannelsLiveStatus, ContactCardKind, MessageSummary, RedPacketScene,
@@ -37,8 +57,10 @@ mod quote_send;
 mod quotes;
 mod read_view;
 pub use read_view::ReadTimings;
+mod contact_handle;
 mod long_link;
 mod readonly_summaries;
+pub use contact_handle::ContactAccount;
 mod sticker_control;
 mod sticker_handle;
 mod sticker_metadata_cache;
@@ -53,6 +75,7 @@ mod thread_summaries;
 pub use media_types::*;
 mod runtime;
 pub mod upstream;
+mod xml_writer;
 pub use pagination::*;
 pub use profile::*;
 pub use runtime::*;

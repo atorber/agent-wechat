@@ -1,0 +1,37 @@
+{
+  "mode": "pre",
+  "tag": "beta",
+  "initialVersions": {
+    "@agent-wechat/agent-wechat": "3.10.0",
+    "@agent-wechat/cli": "3.10.0",
+    "@agent-wechat/client-ui": "0.12.0",
+    "@agent-wechat/deepseek-harness-extension": "3.3.0",
+    "@agent-wechat/desktop": "3.10.0",
+    "@agent-wechat/docs": "0.0.1",
+    "@agent-wechat/rust-crates": "3.10.0",
+    "@agent-wechat/shared": "3.2.0"
+  },
+  "changesets": [
+    "call-ending-not-uncertain",
+    "call-ring-timeout-crates",
+    "call-ring-timeouts",
+    "calls-session-wait-offers",
+    "chat-history-item-media",
+    "chat-history-items",
+    "chat-history-viewer",
+    "dm-avatar-contact-card",
+    "error-statuses",
+    "fewer-idle-store-reads",
+    "fewer-receive-writes",
+    "fix-combine-record-xml-cdata",
+    "held-batch-reasons",
+    "image-upload-releases-account",
+    "large-file-first-range-readback",
+    "live-media-error",
+    "multi-select-message-download",
+    "remove-legacy-protocol-api",
+    "remove-unused-route-aliases",
+    "sticker-id-validation",
+    "sticker-signed-out-read-state-not-found"
+  ]
+}

@@ -144,6 +144,7 @@ impl Engine {
             requests: Mutex::default(),
         })
     }
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn request(&self, request: Request) -> Result<Value> {
         *self
             .requests
@@ -155,10 +156,11 @@ impl Engine {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("simulator_unavailable"))?;
-        let send_kind = if matches!(&request, Request::SendQuote { .. }) {
-            49
-        } else {
-            1
+        let send_kind = match &request {
+            Request::SendQuote { .. } => 49,
+            Request::SendContactCard { msg_type, .. } => *msg_type,
+            Request::SendLocation { .. } => 48,
+            _ => 1,
         };
         let source = match &request {
             Request::SendTextWithSource { source, .. } => Some(source.clone()),
@@ -225,13 +227,15 @@ impl Engine {
             Request::Contacts { session, ids } => {
                 check_session(&db, &session)?;
                 ensure!(!ids.is_empty() && ids.len() <= 200, "invalid_contact_batch");
+                let self_user = own(&session.account);
                 for username in &ids {
-                    validate_destination(&db, &session.account, username)?;
+                    if username != &self_user {
+                        validate_destination(&db, &session.account, username)?;
+                    }
                 }
                 take_metadata_fault(&db, &session.account, MetadataKind::Contacts)?;
                 let mut fields = vec![p::bytes(1, &p::uint(1, 0)), p::uint(2, ids.len() as u64)];
                 for username in &ids {
-                    validate_destination(&db, &session.account, username)?;
                     fields.push(p::bytes(
                         3,
                         &groups::contact(&db, &session.account, username)?,
@@ -417,6 +421,21 @@ impl Engine {
                 created_at,
                 client_id,
                 source: _,
+            }
+            | Request::SendContactCard {
+                session,
+                destination,
+                content,
+                msg_type: _,
+                created_at,
+                client_id,
+            }
+            | Request::SendLocation {
+                session,
+                destination,
+                content,
+                created_at,
+                client_id,
             } => {
                 check_session(&db, &session)?;
                 validate_destination(&db, &session.account, &destination)?;
@@ -436,6 +455,18 @@ impl Engine {
                     send_kind != 49
                         || (content.contains("<type>57</type>") && content.contains("<refermsg>")),
                     "invalid_quote_send"
+                );
+                ensure!(
+                    !matches!(send_kind, 42 | 66 | 67) || content.contains("<msg"),
+                    "invalid_contact_card_send"
+                );
+                ensure!(
+                    send_kind != 48 || content.contains("<location"),
+                    "invalid_location_send"
+                );
+                ensure!(
+                    matches!(send_kind, 1 | 42 | 48 | 49 | 66 | 67),
+                    "invalid_send"
                 );
                 ensure!(
                     source
@@ -507,6 +538,95 @@ impl Engine {
                     server_id,
                 })?)
             }
+            Request::SendAppMsg {
+                session,
+                destination,
+                client_id,
+                created_at,
+                subtype,
+                content,
+            } => {
+                check_session(&db, &session)?;
+                validate_destination(&db, &session.account, &destination)?;
+                ensure!(
+                    !client_id.is_empty()
+                        && client_id.len() <= 1024
+                        && !client_id.chars().any(char::is_control)
+                        && !content.is_empty()
+                        && content.len() <= wechat_protocol::forward::MAX_FORWARD_APP_MSG_XML_BYTES
+                        && !content.contains('\0')
+                        && content.contains("<appmsg")
+                        && subtype > 0
+                        && created_at > 0,
+                    "invalid_app_msg_send"
+                );
+                let hash = format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&(
+                        49u32,
+                        subtype,
+                        destination.as_str(),
+                        content.as_str(),
+                        created_at,
+                    ))?)
+                );
+                let old: Option<(String, Option<String>, bool)> = db
+                    .query_row(
+                        "SELECT hash,server_id,accepted FROM media_sends WHERE account=?1 AND client_id=?2",
+                        params![session.account, client_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((old_hash, server_id, accepted)) = old {
+                    ensure!(old_hash == hash, "simulator_send_identity_conflict");
+                    return Ok(serde_json::to_value(SendReply {
+                        accepted,
+                        server_id,
+                    })?);
+                }
+                let tx = db.transaction()?;
+                let fault: String = tx.query_row(
+                    "SELECT fault FROM accounts WHERE id=?1",
+                    [&session.account],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE accounts SET fault='none' WHERE id=?1",
+                    [&session.account],
+                )?;
+                let accepted = fault != "reject";
+                let server_id = if accepted {
+                    let stored_xml = if content.trim_start().starts_with("<msg") {
+                        content.clone()
+                    } else {
+                        format!("<msg>{content}</msg>")
+                    };
+                    let (sid, _) = store_message(
+                        &tx,
+                        &session.account,
+                        49,
+                        &own(&session.account),
+                        &destination,
+                        (stored_xml.as_bytes(), "<msgsource/>"),
+                        created_at,
+                    )?;
+                    Some(sid)
+                } else {
+                    None
+                };
+                tx.execute(
+                    "INSERT INTO media_sends VALUES(?1,?2,?3,?4,?5)",
+                    params![session.account, client_id, hash, server_id, accepted],
+                )?;
+                tx.commit()?;
+                if fault == "lost_acknowledgment" {
+                    bail!("simulated_lost_acknowledgment");
+                }
+                Ok(serde_json::to_value(SendReply {
+                    accepted,
+                    server_id,
+                })?)
+            }
             Request::Poll { session, after } => {
                 check_session(&db, &session)?;
                 let sequence: u64 = db.query_row(
@@ -521,6 +641,7 @@ impl Engine {
             }
         }
     }
+    #[expect(clippy::too_many_lines)]
     pub fn control(&self, control: Control) -> Result<Value> {
         let mut db = self
             .db
@@ -849,7 +970,7 @@ impl Engine {
     }
 }
 
-fn own(account: &str) -> String {
+pub(super) fn own(account: &str) -> String {
     format!("sim_{account}")
 }
 fn validate_account(account: &str) -> Result<()> {
@@ -982,6 +1103,7 @@ fn seed(db: &mut Connection, account: &str) -> Result<()> {
         ("sim_daniel".into(), "Daniel Park"),
         ("filehelper".into(), "File Transfer"),
     ] {
+        let (initials, quan_pin) = groups::pinyin_fields(name);
         append(
             &tx,
             account,
@@ -990,6 +1112,8 @@ fn seed(db: &mut Connection, account: &str) -> Result<()> {
                 payload: p::message(&[
                     p::bytes(1, &p::bytes(1, id.as_bytes())),
                     p::bytes(2, &p::bytes(1, name.as_bytes())),
+                    p::bytes(3, &p::bytes(1, initials.as_bytes())),
+                    p::bytes(4, &p::bytes(1, quan_pin.as_bytes())),
                     p::uint(7, u32::MAX.into()),
                     p::uint(8, if id == "filehelper" { 0 } else { 1 }),
                 ])?,

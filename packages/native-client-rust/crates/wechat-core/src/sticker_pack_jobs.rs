@@ -1,5 +1,6 @@
 //! Idempotent pack membership and reconciliation, independent of media acquisition.
 use super::*;
+use wechat_error::codes;
 use wechat_protocol::{protobuf as pb, sticker_packs as wire};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -33,7 +34,7 @@ struct PackJob {
 }
 impl Core {
     /// Request Saved, added packs, or both through one asynchronous operation.
-    pub fn sync_stickers(
+    pub(crate) fn sync_stickers(
         self: &Arc<Self>,
         account: &str,
         key: &str,
@@ -76,7 +77,7 @@ impl Core {
     }
     /// Establish or remove eligible-free membership with a stable submission key.
     /// This does not initiate the separate pack media acquisition operation.
-    pub fn set_sticker_pack_membership(
+    pub(crate) fn set_sticker_pack_membership(
         self: &Arc<Self>,
         account: &str,
         key: &str,
@@ -85,7 +86,7 @@ impl Core {
     ) -> Result<MediaJob> {
         ensure!(
             !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control),
-            "invalid_sticker_pack_id"
+            codes::INVALID_STICKER_PACK_ID
         );
         self.queue_pack_job(
             account,
@@ -106,13 +107,14 @@ impl Core {
             !key.is_empty()
                 && key.len() <= 200
                 && key.bytes().all(|b| b.is_ascii_graphic() || b == b' '),
-            "invalid_idempotency_key"
+            codes::INVALID_IDEMPOTENCY_KEY
         );
         let key = format!("pack:{key}");
         let hash = digest(&serde_json::to_vec(&intent)?);
         if let Some(row) = self.store.find_media_job(account, &key, &hash)? {
             return Ok(public_job(account, &row));
         }
+        self.account_state(account)?;
         let fence = self.media_authorization_fence(account)?;
         self.write_options(account, "pack-admission")?;
         let id = format!("job_{}", uuid::Uuid::new_v4());
@@ -175,7 +177,7 @@ impl Core {
         ensure!(
             plan.reads.len() < 250
                 && plan.reads.iter().map(Vec::len).sum::<usize>() + raw.len() <= 8 * 1024 * 1024,
-            "sticker_receipt_limit"
+            codes::STICKER_RECEIPT_LIMIT
         );
         plan.reads.push(raw.to_vec());
         self.save_pack_job(account, id, plan)
@@ -205,17 +207,17 @@ impl Core {
                     stage: "sticker_pack_list",
                     code,
                 })
-                .context("sticker_pack_list_rejected"));
+                .context(codes::STICKER_PACK_LIST_REJECTED));
             }
             let page = wire::decode_sticker_pack_page(&raw)?;
-            ensure!(!page.restart, "sticker_pack_list_restarted");
+            ensure!(!page.restart, codes::STICKER_PACK_LIST_RESTARTED);
             for summary in page.items {
                 ensure!(
                     items.len() < 1000
                         && !items
                             .iter()
                             .any(|item: &wire::StickerPackSummary| item.id == summary.id),
-                    "sticker_pack_list_invalid"
+                    codes::STICKER_PACK_LIST_INVALID
                 );
                 items.push(summary);
             }
@@ -224,11 +226,11 @@ impl Core {
             }
             ensure!(
                 !page.next_cursor.is_empty() && page.next_cursor != cursor,
-                "sticker_cursor_not_advancing"
+                codes::STICKER_CURSOR_NOT_ADVANCING
             );
             cursor = page.next_cursor;
         }
-        bail!("sticker_page_limit")
+        bail!(codes::STICKER_PAGE_LIMIT)
     }
     fn reconcile_added_pack_list(
         &self,
@@ -264,6 +266,7 @@ impl Core {
         }
         self.project_sticker_packs(account, records)
     }
+    #[expect(clippy::too_many_lines)]
     pub(super) fn perform_sticker_pack_job(
         &self,
         account: &str,
@@ -278,11 +281,11 @@ impl Core {
         )?)?;
         ensure!(
             !plan.submitted || plan.accepted,
-            "sticker_submission_needs_review"
+            codes::STICKER_SUBMISSION_NEEDS_REVIEW
         );
         ensure!(
             !plan.grant_submitted || plan.grant_accepted,
-            "sticker_submission_needs_review"
+            codes::STICKER_SUBMISSION_NEEDS_REVIEW
         );
         self.ensure_sticker_database(account, id)?;
         if matches!(plan.intent, PackIntent::Sync { saved: true, .. }) {
@@ -321,12 +324,12 @@ impl Core {
                         stage: "sticker_pack_detail",
                         code,
                     })
-                    .context("sticker_pack_detail_rejected"));
+                    .context(codes::STICKER_PACK_DETAIL_REJECTED));
                 }
                 let detail = wire::decode_sticker_pack_detail(&raw, &pack)?;
                 ensure!(
                     super::sticker_catalog::eligible_pack(&detail.summary),
-                    "sticker_pack_not_eligible"
+                    codes::STICKER_PACK_NOT_ELIGIBLE
                 );
                 if added && !plan.grant_accepted {
                     // Eligible-free activation is separate from membership. The
@@ -349,7 +352,7 @@ impl Core {
                             stage: "acquisition",
                             code,
                         })
-                        .context("sticker_pack_acquisition_rejected"));
+                        .context(codes::STICKER_PACK_ACQUISITION_REJECTED));
                     }
                     wire::decode_sticker_pack_acquisition(&raw)?;
                     plan.grant_accepted = true;
@@ -373,7 +376,7 @@ impl Core {
                         stage: "membership",
                         code,
                     })
-                    .context("sticker_pack_membership_rejected"));
+                    .context(codes::STICKER_PACK_MEMBERSHIP_REJECTED));
                 }
                 plan.accepted = true;
                 self.save_pack_job(account, id, &plan)?;
@@ -383,7 +386,7 @@ impl Core {
             }
             ensure!(
                 summaries.iter().any(|summary| summary.id == pack) == added,
-                "sticker_pack_readback_mismatch"
+                codes::STICKER_PACK_READBACK_MISMATCH
             );
             if added {
                 self.promote_owned_sticker_pack(account, &pack)?;
@@ -437,7 +440,7 @@ impl Core {
             &format!("media-job:{id}"),
             &row.payload,
         )?)?;
-        ensure!(plan.accepted, "sticker_submission_needs_review");
+        ensure!(plan.accepted, codes::STICKER_SUBMISSION_NEEDS_REVIEW);
         let PackIntent::Membership { id: pack, added } = plan.intent else {
             return Ok(false);
         };

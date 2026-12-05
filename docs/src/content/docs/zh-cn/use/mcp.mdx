@@ -1,7 +1,7 @@
 ---
 title: MCP 服务
 description: 通过独立的 stdio 服务把任意 MCP 客户端（Claude Code、Codex、Cursor、DeepSeek Harness）接入 agent-wechat 守护进程。
-sourceHash: "38eb52dd99fe"
+sourceHash: "d1f9d03d1bea"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -9,11 +9,11 @@ import { Aside } from '@astrojs/starlight/components';
 `@agent-wechat/mcp-server` npm 包把守护进程的 HTTP API 封装成基于 stdio 的
 [模型上下文协议（MCP）](https://modelcontextprotocol.io)工具。任何 MCP 客户端都能使用——
 Claude Code、Codex、Cursor、DeepSeek Harness 以及其他智能体框架。该包完全独立：
-运行时不依赖本仓库的其他代码，只与守护进程的 [HTTP API](/use/api/) 和
-[`wx` CLI](/use/cli/) 的配置约定耦合。
+运行时不依赖本仓库的其他代码，只与守护进程的 [HTTP API](/api/overview/) 和
+[`wx` CLI](/use/read/) 的配置约定耦合。
 
-开始之前，你需要一个正在运行的守护进程（见[连接账号](/setup/connect/)）和一个
-API 令牌（见 [API 令牌](/reference/tokens/)）。
+开始之前，你需要一个正在运行的守护进程（见[连接账号](/start/connect/)）和一个
+API 令牌（见 [API 令牌](/api/tokens/)）。
 
 ## 工具
 
@@ -129,7 +129,7 @@ env = { "AGENT_WECHAT_TOKEN_FILE" = "/srv/agent-wechat/api-token" }
 <Aside title="使用提示">
 - `needs_review` 表示结果未知而非失败：微信可能已接收。先按幂等键查询再做
   其他事。
-- `wechat_push` 只能发文本。发附件请用 [HTTP API](/use/api/) 或 CLI。
+- `wechat_push` 只能发文本。发附件请用 [HTTP API](/api/overview/) 或 CLI。
 - 共用令牌的所有客户端共享同一套微信账号：守护进程每个账号只登录一次，
   而不是每个客户端各登录一次。
 </Aside>

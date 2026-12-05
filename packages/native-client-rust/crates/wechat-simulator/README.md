@@ -80,6 +80,7 @@ Representative JSON control bodies:
 {"op":"advertise_image","account":"personal","peer":"sim_mei"}
 {"op":"receive_media","account":"personal","peer":"sim_mei","kind":"sticker"}
 {"op":"receive_media","account":"personal","peer":"<group room ID>","sender":"sim_daniel","kind":"image"}
+{"op":"receive_media","account":"personal","peer":"sim_mei","kind":"chat_history"}
 {"op":"seed_groups","account":"personal","count":100}
 ```
 
@@ -160,7 +161,9 @@ read-state synchronization for these controls is not implemented here.
   implement WeChat wire encryption or establish protocol compatibility.
 - Supported operations are synthetic QR/saved-session login, heartbeat, sync,
   text/media sends, group creation/settings/member changes and rosters, push hints, read notifications, contact/avatar refresh and
-  logout. Incoming fixture kinds are image, file, video, voice and animated sticker.
+  logout. Incoming fixture kinds are image, file, video, voice, animated sticker and
+  `chat_history`, a Combine and Forward message whose image, file and video items
+  (and a nested history) carry CDN references the simulator serves.
   Outgoing kinds are image, file, video and voice. Sources, preparation, jobs,
   readback and history still use the production hub pipeline. Media objects and
   send acceptance are account-scoped in the separate simulator database.
@@ -177,6 +180,24 @@ read-state synchronization for these controls is not implemented here.
 - An outgoing message from another simulated device tests classification and
   projection. Live official-client self-send delivery, timing and coexistence
   require separate evidence.
+
+## Work counts
+
+`wx-dev hub` also answers `GET /wx-dev/counts`, with the hub token, with what
+the hub has counted since it started (#960): connections opened (those for
+read snapshots also on their own) and closed, transactions by kind,
+statements, rows changed, empty write transactions, rollbacks and abandoned
+transactions on its own databases, each labelled with the database and the
+store call; account lock acquisitions by the code that took the lock; and the
+passes begun and under way and the loops running for its background loops
+(worker, push, push heartbeat, received media, event stream), read both
+before and after the store counts so a window between two reports can be
+bounded by the passes it contains. With
+`--print-counts-on-exit` it prints the same report as one JSON line on stdout
+after it has stopped and closed its store. The counts live in memory; reading
+them writes nothing. The daemon's own API (`wx serve`) has no such route.
+`scripts/smoke/soak.mjs` reads them to check the hub's idle, per-operation and
+shutdown work.
 
 ## Verification
 

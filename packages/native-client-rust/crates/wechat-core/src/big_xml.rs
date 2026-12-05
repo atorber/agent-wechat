@@ -14,6 +14,7 @@
 use super::*;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
+use wechat_error::codes;
 use wechat_profile::AppMessageExpansion;
 use wechat_protocol::{AppAttachRequest, ServiceRejected};
 
@@ -82,15 +83,12 @@ fn parse_positive_i32(value: Option<String>) -> Option<i32> {
 
 fn is_session_superseded(error: &anyhow::Error) -> bool {
     wechat_protocol::AccountInterrupted::find(error).is_some()
-        || error.chain().any(|cause| {
-            matches!(
-                cause.to_string().as_str(),
-                "session_superseded"
-                    | "push_session_superseded"
-                    | "authorization_generation_changed"
-                    | "account runtime stopped"
-            )
-        })
+        || codes::SESSION_SUPERSEDED.is_in(error)
+        || codes::PUSH_SESSION_SUPERSEDED.is_in(error)
+        || codes::AUTHORIZATION_GENERATION_CHANGED.is_in(error)
+        || error
+            .chain()
+            .any(|cause| cause.to_string() == "account runtime stopped")
 }
 
 fn strip_xml_prolog(text: &str) -> Result<&str> {
@@ -99,11 +97,11 @@ fn strip_xml_prolog(text: &str) -> Result<&str> {
         .strip_prefix("<?xml")
         .filter(|rest| rest.starts_with(char::is_whitespace))
     {
-        let end = rest.find("?>").context("invalid_big_xml_payload")?;
+        let end = rest.find("?>").context(codes::INVALID_BIG_XML_PAYLOAD)?;
         current = rest[end + 2..].trim_start();
     }
     while let Some(rest) = current.strip_prefix("<!--") {
-        let end = rest.find("-->").context("invalid_big_xml_payload")?;
+        let end = rest.find("-->").context(codes::INVALID_BIG_XML_PAYLOAD)?;
         current = rest[end + 3..].trim_start();
     }
     Ok(current)
@@ -203,14 +201,14 @@ fn assemble_expanded_xml(
 ) -> Result<(u32, String, String)> {
     ensure!(
         !raw.is_empty() && raw.len() <= MAX_EXPANDED_XML_BYTES,
-        "invalid_big_xml_length"
+        codes::INVALID_BIG_XML_LENGTH
     );
-    let text = std::str::from_utf8(raw).context("invalid_big_xml_utf8")?;
+    let text = std::str::from_utf8(raw).context(codes::INVALID_BIG_XML_UTF8)?;
     ensure!(
         !text.contains('\0')
             && !text.to_ascii_uppercase().contains("<!DOCTYPE")
             && !text.to_ascii_uppercase().contains("<!ENTITY"),
-        "invalid_big_xml_payload"
+        codes::INVALID_BIG_XML_PAYLOAD
     );
     let after_prolog = strip_xml_prolog(text)?;
     let has_msg_root = after_prolog
@@ -219,14 +217,17 @@ fn assemble_expanded_xml(
     let wrapped = if has_msg_root {
         after_prolog.to_owned()
     } else {
-        format!("<msg>{after_prolog}</msg>")
+        crate::xml_writer::wrap_msg(after_prolog)
     };
     let (subtype, title) = super::sync_projection::app_fields(wrapped.as_bytes())?;
-    ensure!(subtype > 0 && subtype != 40, "invalid_big_xml_inner_type");
+    ensure!(
+        subtype > 0 && subtype != 40,
+        codes::INVALID_BIG_XML_INNER_TYPE
+    );
     if let Some(expected) = expected_inner_type {
         ensure!(
             expected > 0 && subtype == expected as u32,
-            "big_xml_inner_type_mismatch"
+            codes::BIG_XML_INNER_TYPE_MISMATCH
         );
     }
     // Verify the expanded payload fits our bounded readers so expansion can
@@ -234,12 +235,12 @@ fn assemble_expanded_xml(
     if subtype == 19 {
         ensure!(
             crate::forwarded::render(&wrapped).is_some(),
-            "invalid_big_xml_payload"
+            codes::INVALID_BIG_XML_PAYLOAD
         );
     } else {
         ensure!(
             crate::quotes::app_message(&wrapped).is_some(),
-            "invalid_big_xml_payload"
+            codes::INVALID_BIG_XML_PAYLOAD
         );
     }
     let stored = if peer.ends_with("@chatroom") && !outgoing && !sender.is_empty() {
@@ -249,7 +250,7 @@ fn assemble_expanded_xml(
     };
     ensure!(
         stored.len() <= MAX_EXPANDED_XML_BYTES,
-        "invalid_big_xml_length"
+        codes::INVALID_BIG_XML_LENGTH
     );
     Ok((subtype, stored, title.unwrap_or_default()))
 }
@@ -375,7 +376,7 @@ impl Core {
         let server_message_id = job
             .server_id
             .parse::<u64>()
-            .context("invalid_big_xml_server_id")?;
+            .context(codes::INVALID_BIG_XML_SERVER_ID)?;
         let mut total_length = job.advertised_total_len;
         let mut start_pos = 0u32;
         let mut assembled = Vec::new();
@@ -398,7 +399,7 @@ impl Core {
             )?;
             ensure!(
                 assembled.len().saturating_add(chunk.bytes.len()) <= MAX_EXPANDED_XML_BYTES,
-                "big_xml_too_large"
+                codes::BIG_XML_TOO_LARGE
             );
             assembled.extend_from_slice(&chunk.bytes);
             total_length = chunk.total_length;
@@ -406,12 +407,12 @@ impl Core {
             if chunk.complete {
                 ensure!(
                     assembled.len() == total_length as usize,
-                    "big_xml_incomplete"
+                    codes::BIG_XML_INCOMPLETE
                 );
                 return Ok(assembled);
             }
         }
-        bail!("big_xml_chunk_limit_exceeded")
+        bail!(codes::BIG_XML_CHUNK_LIMIT_EXCEEDED)
     }
 
     fn big_xml_rpc<T, F>(
@@ -438,13 +439,13 @@ impl Core {
         };
         ensure!(
             self.store.runtime(account, "logout-epoch")?.as_deref() == epoch,
-            "authorization_generation_changed"
+            codes::AUTHORIZATION_GENERATION_CHANGED
         );
         let mut state = self.session_state(account, &active_fence)?;
         let expected = self
             .store
             .runtime(account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         let before_bytes = zeroize::Zeroizing::new(serde_json::to_vec(&state)?);
         let upstream = self.account_upstream(account)?;
         let value = match permit {
@@ -453,14 +454,14 @@ impl Core {
         };
         ensure!(
             self.store.runtime(account, "logout-epoch")?.as_deref() == epoch,
-            "authorization_generation_changed"
+            codes::AUTHORIZATION_GENERATION_CHANGED
         );
         let returned_bytes = zeroize::Zeroizing::new(serde_json::to_vec(&state)?);
         if returned_bytes.as_slice() == before_bytes.as_slice() {
             self.session_state(account, &active_fence)?;
             ensure!(
                 self.store.runtime(account, "desired")?.as_deref() == active_desired.as_deref(),
-                "session_superseded"
+                codes::SESSION_SUPERSEDED
             );
             self.check_state_profile(account, &state)?;
         } else {
@@ -555,6 +556,7 @@ impl Core {
         self.refresh_big_xml_with_permit(account, allow_fetch, None, None, None)
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn refresh_big_xml_with_permit(
         &self,
         account: &str,

@@ -1,6 +1,6 @@
 # @agent-wechat/deepseek-harness-extension
 
-## 3.3.0
+## 4.0.0-beta.0
 
 ### Minor Changes
 

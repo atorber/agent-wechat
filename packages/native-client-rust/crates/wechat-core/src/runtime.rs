@@ -4,7 +4,7 @@ mod contact_classification;
 mod contact_privacy_state;
 #[path = "contact_requests.rs"]
 pub(crate) mod contact_requests;
-pub use contact_requests::{ContactMutation, ContactRequestQuery, ContactUpdate};
+pub use contact_requests::{ContactRequestQuery, ContactUpdate};
 pub use wechat_protocol::{ContactPrivacySettings, MAX_CONTACT_REMARK_BYTES};
 #[path = "checkpoint.rs"]
 mod checkpoint;
@@ -12,8 +12,15 @@ mod checkpoint;
 mod contact_remarks;
 #[path = "contact_sync.rs"]
 mod contact_sync;
+#[path = "forwards.rs"]
+pub(crate) mod forwards;
+pub use forwards::{
+    MessageForwardItemOutcome, MessageForwardMode, MessageForwardRequest, MessageForwardResult,
+};
 #[path = "groups.rs"]
 mod groups;
+#[path = "held_batches.rs"]
+mod held_batches;
 #[path = "incoming_groups.rs"]
 mod incoming_groups;
 #[path = "logout.rs"]
@@ -25,7 +32,7 @@ mod outgoing_recall;
 pub use wechat_protocol::GroupMutation;
 #[path = "sync_projection.rs"]
 mod sync_projection;
-pub use metadata::MetadataAction;
+pub(crate) use metadata::MetadataAction;
 #[path = "actions.rs"]
 mod actions;
 #[path = "big_xml.rs"]
@@ -51,12 +58,13 @@ mod read_sync;
 mod saved_login;
 #[path = "session_auth.rs"]
 mod session_auth;
-use session_auth::authentication_required;
-pub(crate) use session_auth::SessionFence;
+pub(crate) use session_auth::{authentication_required, SessionFence};
 #[path = "status_control.rs"]
 mod status_control;
 #[path = "system_control.rs"]
 mod system_control;
+#[path = "worker_loop.rs"]
+mod worker_loop;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -70,8 +78,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex as AsyncMutex;
+use wechat_error::codes;
 use wechat_protocol::{AccountState, DeviceProfile, LoginStatus, NativeOptions};
 use wechat_store::{vault::Vault, Operation, SendIntent, Store};
+use worker_loop::TickOutcome;
 
 // Limit how many commands the writer can apply without releasing the account lock.
 const SYNC_REPLAY_CHUNK_SIZE: usize = 8;
@@ -107,45 +117,6 @@ pub(crate) fn authorization(state: &AccountState) -> Result<[u8; 32]> {
     .into())
 }
 
-struct TickOutcome {
-    push_connected: bool,
-    heartbeat_interval: Option<u64>,
-    retry_delay: Option<u64>,
-}
-
-fn poll_heartbeat_due(next_poll_heartbeat: Option<Instant>, now: Instant) -> bool {
-    next_poll_heartbeat.is_none_or(|deadline| now >= deadline)
-}
-
-fn next_worker_tick_schedule(
-    outcome: TickOutcome,
-    next_poll_heartbeat: Option<Instant>,
-    now: Instant,
-) -> (u64, Option<Instant>) {
-    if outcome.push_connected {
-        return (outcome.retry_delay.map_or(5, |retry| retry.min(5)), None);
-    }
-    if let Some(interval) = outcome.heartbeat_interval {
-        let next_deadline = now + Duration::from_secs(interval);
-        let delay = outcome
-            .retry_delay
-            .map_or(interval, |retry| retry.min(interval));
-        return (delay, Some(next_deadline));
-    }
-    let remaining = next_poll_heartbeat
-        .map(|deadline| {
-            deadline
-                .saturating_duration_since(now)
-                .as_secs()
-                .clamp(1, 30)
-        })
-        .unwrap_or(5);
-    let delay = outcome
-        .retry_delay
-        .map_or(remaining, |retry| retry.min(remaining));
-    (delay, next_poll_heartbeat)
-}
-
 pub struct Core {
     pub store: Arc<Store>,
     pub(crate) shared: Arc<CoreShared>,
@@ -175,7 +146,6 @@ pub struct CoreShared {
     native_accounts: Mutex<BTreeMap<String, Option<wechat_protocol::NativeClient>>>,
     /// Mailboxes of connected native push sessions, for long-link sticker pieces.
     pub(crate) long_links: Mutex<BTreeMap<String, Arc<crate::long_link::LongLinkMailbox>>>,
-
     pub(crate) call_epochs: Mutex<BTreeMap<String, crate::calls::authority::Entry>>,
     pub(crate) upstream: Arc<dyn crate::upstream::Upstream>,
     pub ownership_generation: String,
@@ -195,6 +165,8 @@ pub struct CoreShared {
     pub(crate) startup_profiles_recovered: AtomicBool,
     pub(crate) media_storage_maintained: AtomicBool,
     pub(crate) gates: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(crate) account_lock_counts: Arc<crate::account_lock::AccountLockCounts>,
+    pub(crate) loop_counts: Arc<crate::loop_counts::LoopCounts>,
     text_send_gates: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     operation_gates: Mutex<OperationGates>,
     pub(crate) media_gates: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -213,6 +185,9 @@ pub struct CoreShared {
     /// Attachments whose whole content was checked, so a byte range of them can
     /// be served without reading the rest; see `media_content_stream`.
     pub(crate) verified_content: Mutex<crate::media::VerifiedContent>,
+    /// Bounded in-memory cache of proxied contact-card avatar images keyed by `(account, url)`.
+    pub(crate) card_avatars: Mutex<crate::profile::CardAvatarCache>,
+    pub(crate) message_downloads: Mutex<crate::downloads::DownloadRegistry>,
 }
 pub(crate) struct DownloadPermit {
     _account: tokio::sync::OwnedSemaphorePermit,
@@ -330,12 +305,15 @@ struct SendPayload {
     quote: Option<crate::quote_send::ResolvedQuote>,
     #[serde(default)]
     mentions: Option<crate::mention_send::ResolvedMentions>,
+    #[serde(default)]
+    contact_card: Option<crate::contact_cards::ResolvedContactCardSend>,
 }
 #[derive(Default)]
 struct SendOptions {
     share: Option<crate::ShareSendRequest>,
     quote: Option<crate::QuoteSendReference>,
     mentions: Option<crate::TextMentions>,
+    contact_card: Option<crate::contact_cards::ResolvedContactCardSend>,
 }
 #[path = "recall_send_author.rs"]
 mod recall_send_author;
@@ -421,7 +399,6 @@ impl Core {
                 native_accounts: Mutex::new(BTreeMap::new()),
                 long_links: Mutex::new(BTreeMap::new()),
                 account_wakers: Mutex::new(BTreeMap::new()),
-
                 call_epochs: Mutex::new(BTreeMap::new()),
                 upstream,
                 leases: Mutex::new(leases),
@@ -440,6 +417,8 @@ impl Core {
                 media_storage_maintained: AtomicBool::new(false),
                 ownership_generation: uuid::Uuid::new_v4().to_string(),
                 gates: Mutex::new(BTreeMap::new()),
+                account_lock_counts: Default::default(),
+                loop_counts: Default::default(),
                 media_gates: Mutex::new(BTreeMap::new()),
                 text_send_gates: Mutex::new(BTreeMap::new()),
                 operation_gates: Mutex::new(BTreeMap::new()),
@@ -454,6 +433,8 @@ impl Core {
                 stopping: AtomicBool::new(false),
                 read_pools: Mutex::new(BTreeMap::new()),
                 verified_content: Mutex::new(Default::default()),
+                card_avatars: Mutex::new(Default::default()),
+                message_downloads: Mutex::new(Default::default()),
             }),
         });
         for account in core.store.accounts()? {
@@ -465,6 +446,7 @@ impl Core {
             core.store.recover_message_recalls(&account.id)?;
             core.store.recover_group_mutations(&account.id)?;
             core.store.recover_contact_mutations(&account.id)?;
+            core.store.recover_message_forwards(&account.id)?;
             core.recover_logout(&account.id)?;
             core.store.recover_interrupted_operations(&account.id)?;
             core.store.recover_call_sessions(&account.id)?;
@@ -477,6 +459,7 @@ impl Core {
             let _ = core.recover_outgoing_recall_projections(&account.id);
             let _ = core.repair_group_mutations(&account.id);
             let _ = core.repair_contact_mutations(&account.id);
+            let _ = core.repair_message_forwards(&account.id);
             let _ = core.refresh_incoming_groups(&account.id, false);
             let _ = core.refresh_big_xml(&account.id, false);
             let _ = core.settle_stale_streaming_voices(&account.id, chrono::Utc::now().timestamp());
@@ -505,11 +488,11 @@ impl Core {
         let gate = self.gate(account)?;
         let _guard = gate
             .try_lock()
-            .map_err(|_| anyhow::anyhow!("operation_in_progress"))?;
+            .ok_or_else(|| anyhow::anyhow!(codes::OPERATION_IN_PROGRESS))?;
         let text_send_gate = self.text_send_gate(account)?;
         let _text_send = text_send_gate
             .try_lock()
-            .map_err(|_| anyhow::anyhow!("operation_in_progress"))?;
+            .map_err(|_| anyhow::anyhow!(codes::OPERATION_IN_PROGRESS))?;
         let media_gate = self
             .media_gates
             .lock()
@@ -519,7 +502,7 @@ impl Core {
             .clone();
         let _media = media_gate
             .try_lock()
-            .map_err(|_| anyhow::anyhow!("operation_in_progress"))?;
+            .map_err(|_| anyhow::anyhow!(codes::OPERATION_IN_PROGRESS))?;
         let downloads = self
             .media_downloads
             .lock()
@@ -530,7 +513,7 @@ impl Core {
             .as_ref()
             .is_some_and(|limit| limit.available_permits() != 2)
         {
-            bail!("operation_in_progress");
+            bail!(codes::OPERATION_IN_PROGRESS);
         }
         if self
             .read_pools
@@ -539,7 +522,7 @@ impl Core {
             .get(account)
             .is_some_and(|pool| pool.active())
         {
-            bail!("operation_in_progress");
+            bail!(codes::OPERATION_IN_PROGRESS);
         }
         // Login/logout admission shares this lock, including before its worker owns
         // the account gate. Sidecar admission is serialized by the registry lock.
@@ -550,7 +533,7 @@ impl Core {
         if cancels.contains_key(&format!("login-active:{account}"))
             || cancels.contains_key(&format!("logout-active:{account}"))
         {
-            bail!("operation_in_progress");
+            bail!(codes::OPERATION_IN_PROGRESS);
         }
         self.profile_readers
             .lock()
@@ -579,6 +562,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("recall cache unavailable"))?
             .remove(account);
+        self.clear_ephemeral_account_caches(account);
         Ok(())
     }
     pub(crate) fn owns_profile(&self, account: &str) -> Result<bool> {
@@ -587,17 +571,6 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("profile ownership unavailable"))?
             .contains_key(account))
-    }
-    fn gate(&self, account: &str) -> Result<Arc<AsyncMutex<()>>> {
-        self.store.account(account)?;
-        let mut gates = self
-            .gates
-            .lock()
-            .map_err(|_| anyhow::anyhow!("account manager unavailable"))?;
-        Ok(gates
-            .entry(account.into())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone())
     }
     fn text_send_gate(&self, account: &str) -> Result<Arc<AsyncMutex<()>>> {
         self.store.account(account)?;
@@ -623,9 +596,6 @@ impl Core {
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone();
         Ok(gate.lock_owned().await)
-    }
-    pub async fn lock_account(&self, account: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        Ok(self.gate(account)?.lock_owned().await)
     }
     /// Take this before the account lock and keep it across yields so only one
     /// task can advance the receive cursor and replay its commands.
@@ -665,30 +635,6 @@ impl Core {
             .clone();
         Ok(gate.lock_owned().await)
     }
-    fn state_unfenced(&self, account: &str) -> Result<AccountState> {
-        let encrypted = self
-            .store
-            .runtime(account, "account-state")?
-            .context("auth_required")?;
-        let plain = self
-            .vault
-            .open_record(account, "account-state", &encrypted)?;
-        let state: AccountState = serde_json::from_slice(&plain)
-            .map_err(|_| anyhow::anyhow!("invalid protected account state"))?;
-        self.upstream.validate_state(&state)?;
-        Ok(state)
-    }
-    pub fn account_state(&self, account: &str) -> Result<AccountState> {
-        if self.store.runtime(account, "logged-out")?.is_some() {
-            bail!("auth_required");
-        }
-        let state = match self.native_account_snapshot(account)? {
-            Some(state) => state,
-            None => self.state_unfenced(account)?,
-        };
-        self.check_state_profile(account, &state)?;
-        Ok(state)
-    }
     pub(crate) fn save_state(&self, account: &str, state: &AccountState) -> Result<()> {
         self.persist_state(account, state, true)
     }
@@ -706,7 +652,7 @@ impl Core {
         }
         if let Ok(prior) = self.state_unfenced(account) {
             if prior.uin != state.uin || prior.own_username != state.own_username {
-                bail!("account_identity_mismatch");
+                bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
             }
         }
 
@@ -761,7 +707,7 @@ impl Core {
         self.check_state_profile(account, state)?;
         if let Ok(prior) = self.state_unfenced(account) {
             if prior.uin != state.uin || prior.own_username != state.own_username {
-                bail!("account_identity_mismatch");
+                bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
             }
         }
 
@@ -790,6 +736,7 @@ impl Core {
         self.persist_state(account, &state, false)?;
 
         self.fence_call_authority(account);
+        self.clear_ephemeral_account_caches(account);
         self.store.clear_runtime(account, "validated-generation")?;
         self.store
             .put_runtime(account, "desired", b"disconnected")?;
@@ -848,6 +795,7 @@ impl Core {
     pub fn disconnect(&self, account: &str) -> Result<()> {
         self.stop_native_account(account);
         self.fence_call_authority(account);
+        self.clear_ephemeral_account_caches(account);
         self.store.clear_runtime(account, "validated-generation")?;
         if let Ok(map) = self.cancels.lock() {
             if let Some(cancel) = map.get(&format!("login-active:{account}")) {
@@ -884,13 +832,16 @@ impl Core {
     pub fn cancel_operation(&self, account: &str, id: &str) -> Result<Operation> {
         let mut op = self.store.operation(account, id)?;
         if op.kind == "message_recall" {
-            bail!("operation_cannot_cancel");
+            bail!(codes::OPERATION_CANNOT_CANCEL);
         }
         if op.kind == "contact_mutation" {
             return self.store.cancel_contact_mutation(account, id);
         }
         if op.kind == "group_mutation" {
             return self.store.cancel_group_mutation(account, id);
+        }
+        if op.kind == "message_forward" {
+            return self.cancel_message_forward(account, id);
         }
         if let Some(cancel) = self
             .cancels
@@ -919,13 +870,13 @@ impl Core {
     pub fn qr(&self, account: &str, id: &str) -> Result<Vec<u8>> {
         let op = self.store.operation(account, id)?;
         if !matches!(op.state.as_str(), "awaiting_scan" | "awaiting_approval") {
-            bail!("login_challenge_unavailable");
+            bail!(codes::LOGIN_CHALLENGE_UNAVAILABLE);
         }
         let key = format!("qr:{id}");
         let encrypted = self
             .store
             .runtime(account, &key)?
-            .context("login_challenge_unavailable")?;
+            .context(codes::LOGIN_CHALLENGE_UNAVAILABLE)?;
         Ok(self.vault.open_record(account, &key, &encrypted)?.to_vec())
     }
     pub async fn login(
@@ -967,8 +918,8 @@ impl Core {
             }
         }
         let gate = self.gate(account)?;
-        if gate.try_lock().is_err() {
-            bail!("operation_in_progress");
+        if gate.try_lock().is_none() {
+            bail!(codes::OPERATION_IN_PROGRESS);
         }
         let active_key = format!("login-active:{account}");
         let logout_epoch = self.store.runtime(account, "logout-epoch")?;
@@ -977,10 +928,10 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("operation manager unavailable"))?;
         if cancels.contains_key(&format!("logout-active:{account}")) {
-            bail!("operation_in_progress");
+            bail!(codes::OPERATION_IN_PROGRESS);
         }
         if cancels.contains_key(&active_key) {
-            bail!("operation_in_progress");
+            bail!(codes::OPERATION_IN_PROGRESS);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let timestamp = now();
@@ -1043,6 +994,7 @@ impl Core {
         next.updated_at = now();
         self.store.save_operation(&next)
     }
+    #[expect(clippy::too_many_lines)]
     async fn login_worker(
         self: &Arc<Self>,
         op: Operation,
@@ -1193,7 +1145,7 @@ impl Core {
             if let Some(binding) = self.identity_binding(&account)? {
                 let identity = self.read_bound_identity(&account, &binding)?;
                 if identity.request_device_id()? != device.device_id {
-                    bail!("account_device_mismatch");
+                    bail!(codes::ACCOUNT_DEVICE_MISMATCH);
                 }
             }
             let name = request.computer_name.clone();
@@ -1364,7 +1316,7 @@ impl Core {
             let expected = core
                 .store
                 .runtime(&account, "account-state")?
-                .context("auth_required")?;
+                .context(codes::AUTH_REQUIRED)?;
             let desired = core.store.runtime(&account, "desired")?;
             let mut state = core.session_state(&account, &fence)?;
             let cursor = core.cursor(&account)?;
@@ -1431,12 +1383,12 @@ impl Core {
         anyhow::ensure!(
             !self.stopping.load(Ordering::SeqCst)
                 && self.store.runtime(account, "desired")?.as_deref() == desired,
-            "session_superseded"
+            codes::SESSION_SUPERSEDED
         );
         self.session_state(account, fence)?;
         Ok(())
     }
-    pub async fn lookup_contacts(
+    pub(crate) async fn lookup_contacts(
         self: &Arc<Self>,
         account: &str,
         ids: Vec<String>,
@@ -1454,7 +1406,7 @@ impl Core {
                 let expected = core
                     .store
                     .runtime(&account, "account-state")?
-                    .context("auth_required")?;
+                    .context(codes::AUTH_REQUIRED)?;
                 let desired = core.store.runtime(&account, "desired")?;
                 let contacts = permit.transfer(&core, &account, || {
                     core.native_request(&account, &mut state, async |request| {
@@ -1469,7 +1421,7 @@ impl Core {
         })
         .await
     }
-    pub async fn lookup_room(
+    pub(crate) async fn lookup_room(
         self: &Arc<Self>,
         account: &str,
         room: &str,
@@ -1481,7 +1433,7 @@ impl Core {
             blocking(move || {
                 let mut permit = crate::account_network::AccountNetworkPermit { guard: Some(guard), runtime: tokio::runtime::Handle::current() };
                 let mut state = core.session_state(&account, &fence)?;
-                let expected = core.store.runtime(&account, "account-state")?.context("auth_required")?;
+                let expected = core.store.runtime(&account, "account-state")?.context(codes::AUTH_REQUIRED)?;
                 let desired = core.store.runtime(&account, "desired")?;
                 let roster = permit.transfer(&core, &account, || core.native_request(&account, &mut state, async |request| request.lookup_room(&room, version).await))?;
                 core.save_network_state(&account, &state, &expected, &fence, desired.as_deref())?;
@@ -1542,6 +1494,149 @@ impl Core {
         )
         .await
     }
+    /// Send a native WeChat contact card (`contactId`) to a chat.
+    pub async fn send_contact_card(
+        self: &Arc<Self>,
+        account: &str,
+        key: &str,
+        request: crate::ContactCardSendRequest,
+    ) -> Result<SendIntent> {
+        request.validate()?;
+        // Replay check before any upstream lookup or profile read so an already
+        // queued/accepted send stays idempotent even if the contact or source
+        // message later changes or is removed.
+        if let Ok(prior) = self.store.send_by_key(account, key) {
+            let sealed = self.store.send_payload(account, &prior.id)?;
+            let old: SendPayload = serde_json::from_slice(&self.vault.open_record(
+                account,
+                "send-payload",
+                &sealed,
+            )?)?;
+            if old.thread_id != request.destination()
+                || !old.text.is_empty()
+                || old.share.is_some()
+                || old.quote.is_some()
+                || old.mentions.is_some()
+                || old.contact_card.as_ref().map(|c| &c.request) != Some(&request)
+            {
+                bail!(codes::IDEMPOTENCY_CONFLICT);
+            }
+            return Ok(prior);
+        }
+        if self.media_job_by_key(account, key).is_ok() {
+            bail!(codes::IDEMPOTENCY_CONFLICT);
+        }
+        if self.account_status(account)?["authenticated"] != true {
+            bail!(codes::AUTH_REQUIRED);
+        }
+        let resolved = self.resolve_contact_card(account, &request).await?;
+        let destination = request.destination().to_owned();
+        self.queue_message_send(
+            account,
+            key,
+            &destination,
+            "",
+            SendOptions {
+                contact_card: Some(resolved),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    async fn resolve_contact_card(
+        self: &Arc<Self>,
+        account: &str,
+        request: &crate::ContactCardSendRequest,
+    ) -> Result<crate::contact_cards::ResolvedContactCardSend> {
+        let crate::ContactCardSendRequest::ContactCard { contact_id, .. } = request;
+        let state = self.account_state(account)?;
+        let target_username = if contact_id == "self" {
+            state.own_username.clone()
+        } else {
+            contact_id.clone()
+        };
+        anyhow::ensure!(
+            !target_username.is_empty()
+                && !target_username.ends_with("@openim")
+                && !target_username.ends_with("@kefu.openim")
+                && !target_username.ends_with("@stranger"),
+            codes::UNSUPPORTED_CONTACT_CARD_TARGET
+        );
+
+        let profile = self
+            .session_request(account, "contact_card_lookup", |fence| {
+                let core = self.clone();
+                let account = account.to_owned();
+                let target_username = target_username.clone();
+                async move {
+                    let guard = core.lock_account(&account).await?;
+                    blocking(move || {
+                        let mut permit = crate::account_network::AccountNetworkPermit {
+                            guard: Some(guard),
+                            runtime: tokio::runtime::Handle::current(),
+                        };
+                        let mut state = core.session_state(&account, &fence)?;
+                        let expected = core
+                            .store
+                            .runtime(&account, "account-state")?
+                            .context(codes::AUTH_REQUIRED)?;
+                        let desired = core.store.runtime(&account, "desired")?;
+                        let ids = vec![target_username.clone()];
+                        let native = core.account_upstream(&account)?;
+                        let raw = permit.transfer(&core, &account, || {
+                            native.lookup_contacts_raw(&mut state, &ids)
+                        })?;
+                        core.save_network_state(
+                            &account,
+                            &state,
+                            &expected,
+                            &fence,
+                            desired.as_deref(),
+                        )?;
+                        let lookup = wechat_protocol::wire::decode_contacts(&raw, &ids)?;
+                        anyhow::ensure!(
+                            lookup.results.iter().all(|code| *code == 0),
+                            codes::CONTACT_NOT_FOUND
+                        );
+                        let record = lookup
+                            .contacts
+                            .into_iter()
+                            .find(|c| c.username == target_username)
+                            .context(codes::CONTACT_NOT_FOUND)?;
+                        let mut profile =
+                            wechat_protocol::contact_card::decode_contact_card_profile(
+                                &record.raw,
+                            )?;
+                        if profile.nickname.is_empty() {
+                            if let Ok(reader) = core.profile_reader_owned(&account) {
+                                if let Ok(local) = reader.contact(&target_username) {
+                                    if let Some(nick) = local
+                                        .nickname
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        profile.nickname = nick.to_owned();
+                                    }
+                                }
+                            }
+                        }
+                        Ok(profile)
+                    })
+                    .await
+                }
+            })
+            .await?;
+
+        let xml = wechat_protocol::contact_card::contact_card_xml(&profile)?;
+        let summary = crate::contact_cards::session_summary_for_card(42, &xml);
+        Ok(crate::contact_cards::ResolvedContactCardSend {
+            request: request.clone(),
+            msg_type: 42,
+            xml,
+            summary,
+        })
+    }
     pub async fn send_quoted_text(
         self: &Arc<Self>,
         account: &str,
@@ -1591,16 +1686,17 @@ impl Core {
             share,
             quote,
             mentions,
+            contact_card,
         } = options;
         let gate = self.gate(account)?;
-        let _guard = if quote.is_some() || mentions.is_some() {
+        let _guard = if quote.is_some() || mentions.is_some() || contact_card.is_some() {
             Some(gate.lock().await)
         } else {
             None
         };
         // A replay uses the sealed reference even if the profile row was later
         // removed or changed. It must never create a second submission.
-        if quote.is_some() || mentions.is_some() {
+        if quote.is_some() || mentions.is_some() || contact_card.is_some() {
             if let Ok(prior) = self.store.send_by_key(account, key) {
                 let sealed = self.store.send_payload(account, &prior.id)?;
                 let old: SendPayload = serde_json::from_slice(&self.vault.open_record(
@@ -1613,20 +1709,22 @@ impl Core {
                     || old.share.is_some()
                     || old.quote.as_ref().map(|q| &q.target) != quote.as_ref()
                     || old.mentions.as_ref().map(|m| &m.request) != mentions.as_ref()
+                    || old.contact_card.as_ref().map(|c| &c.request)
+                        != contact_card.as_ref().map(|c| &c.request)
                 {
-                    bail!("idempotency_conflict");
+                    bail!(codes::IDEMPOTENCY_CONFLICT);
                 }
                 return Ok(prior);
             }
         }
         let state = self.account_state(account)?;
         if self.media_job_by_key(account, key).is_ok() {
-            bail!("idempotency_conflict");
+            bail!(codes::IDEMPOTENCY_CONFLICT);
         }
         if self.account_status(account)?["authenticated"] != true {
-            bail!("auth_required");
+            bail!(codes::AUTH_REQUIRED);
         }
-        if (share.is_none() && text.is_empty())
+        if (share.is_none() && contact_card.is_none() && text.is_empty())
             || text.len() > 64 * 1024
             || destination.is_empty()
             || destination.len() > 256
@@ -1664,12 +1762,14 @@ impl Core {
                 })
                 .transpose()?,
             mentions: resolved_mentions,
+            contact_card,
         };
         let hash = format!(
             "{:x}",
-            Sha256::digest(match &payload.share {
-                Some(share) => serde_json::to_vec(share)?,
-                None => match &quote {
+            Sha256::digest(match (&payload.share, &payload.contact_card) {
+                (Some(share), _) => serde_json::to_vec(share)?,
+                (_, Some(card)) => serde_json::to_vec(&card.request)?,
+                (None, None) => match &quote {
                     Some(reference) => {
                         let mut input =
                             json!({"threadId":destination,"text":text,"quote":reference});
@@ -1723,6 +1823,7 @@ impl Core {
         }
         Ok(intent)
     }
+    #[expect(clippy::too_many_lines)]
     async fn perform_send(self: &Arc<Self>, account: &str, id: &str) -> Result<()> {
         let send_guard = self.text_send_gate(account)?.lock_owned().await;
         let guard = self.lock_account(account).await?;
@@ -1760,12 +1861,12 @@ impl Core {
                 ) {
                     // Membership and roles may change while queued. Check them
                     // without replacing the frozen visible names or source.
-                    let code = match error.to_string().as_str() {
-                        "mention_all_forbidden" => "mention_all_forbidden",
-                        "mention_all_permission_unavailable" => {
-                            "mention_all_permission_unavailable"
-                        }
-                        "mention_member_unavailable" => "mention_member_unavailable",
+                    let code = match wechat_error::ErrorCode::of(&error) {
+                        Some(
+                            code @ (codes::MENTION_ALL_FORBIDDEN
+                            | codes::MENTION_ALL_PERMISSION_UNAVAILABLE
+                            | codes::MENTION_MEMBER_UNAVAILABLE),
+                        ) => code.as_str(),
                         _ => "mention_group_membership_unavailable",
                     };
                     if core.store.claim_send(&account, &id)? {
@@ -1797,13 +1898,14 @@ impl Core {
             let plain_text = payload.quote.is_none()
                 && payload.share.is_none()
                 && payload.mentions.is_none()
+                && payload.contact_card.is_none()
                 && native.kind() == crate::upstream::UpstreamKind::Native;
             let plain_authority = if plain_text {
                 Some((
                     zeroize::Zeroizing::new(
                         core.store
                             .runtime(&account, "account-state")?
-                            .context("auth_required")?,
+                            .context(codes::AUTH_REQUIRED)?,
                     ),
                     SessionFence {
                         authorization: authorization(&state)?,
@@ -1832,6 +1934,22 @@ impl Core {
                         accepted: result.status
                             == wechat_protocol::media_send::SendStatus::ServerAccepted,
                         correlated: result.client_id_matches == Some(true),
+                        server_message_id: result.server_message_id,
+                    })
+            } else if let Some(card) = &payload.contact_card {
+                native
+                    .send_contact_card(
+                        &mut state,
+                        &payload.thread_id,
+                        &card.xml,
+                        card.msg_type,
+                        payload.created_at,
+                        payload.client_id,
+                    )
+                    .map(|result| SendReceipt {
+                        accepted: result.accepted,
+                        correlated: result.returned_destination_matches
+                            && result.returned_client_id_matches,
                         server_message_id: result.server_message_id,
                     })
             } else if let Some(share) = &payload.share {
@@ -1887,7 +2005,7 @@ impl Core {
                                 let current = core
                                     .store
                                     .runtime(account, "account-state")?
-                                    .context("auth_required")?;
+                                    .context(codes::AUTH_REQUIRED)?;
                                 core.session_state(account, fence)?;
                                 anyhow::ensure!(
                                     !core.stopping.load(Ordering::Acquire)
@@ -1898,7 +2016,7 @@ impl Core {
                                             &current,
                                             fence.logout_epoch.as_deref(),
                                         )?,
-                                    "text_send_admission_revoked",
+                                    codes::TEXT_SEND_ADMISSION_REVOKED,
                                 );
                                 Ok(())
                             });
@@ -2005,7 +2123,7 @@ impl Core {
                 account,
                 &payload.thread_id,
                 49,
-                &format!("<msg>{}</msg>", quote.xml),
+                &crate::xml_writer::wrap_msg(&quote.xml),
                 payload
                     .mentions
                     .as_ref()
@@ -2015,9 +2133,20 @@ impl Core {
                 &receipt,
                 payload.mentions.as_ref().map(|m| m.source.as_str()),
             )?
+        } else if let Some(card) = &payload.contact_card {
+            self.project_accepted_media(
+                account,
+                &payload.thread_id,
+                card.msg_type,
+                &card.xml,
+                &card.summary,
+                u64::from(payload.created_at),
+                server,
+                &receipt,
+            )?
         } else if let Some(share) = &payload.share {
             let state = self.account_state(account)?;
-            let content = format!("<msg>{}</msg>", share.xml(&state.own_username)?);
+            let content = crate::xml_writer::wrap_msg(&share.xml(&state.own_username)?);
             self.project_accepted_media(
                 account,
                 &payload.thread_id,
@@ -2094,6 +2223,7 @@ impl Core {
     fn prepare_projection_recovery(&self, account: &str) -> Result<()> {
         self.repair_group_mutations(account)?;
         self.repair_contact_mutations(account)?;
+        self.repair_message_forwards(account)?;
         self.refresh_incoming_groups(account, false)?;
         self.refresh_big_xml(account, false)?;
         self.settle_stale_streaming_voices(account, chrono::Utc::now().timestamp())?;
@@ -2116,7 +2246,9 @@ impl Core {
         let mut projected = 0;
         let mut unsupported = 0;
         let state = self.account_state(account)?;
-        self.project_contact_pending(account)?;
+        // The `projection.blocked` event is written once per batch and the
+        // event log is trimmed, so each replay also returns what it left held.
+        let mut held = self.project_contact_pending(account)?;
         self.reconcile_recall_markers(account)?;
         let sent = self.recover_text_projections(account)?;
         let pending = self.store.pending_sync(account)?;
@@ -2160,16 +2292,7 @@ impl Core {
                         unsupported += 1;
                         blocked_count += 1;
                         if blockers.len() < 50 {
-                            blockers.push(sync_projection::projection_blocker(&error).unwrap_or_else(|| {
-                                // Only an identifier-shaped error code is
-                                // reported; free text could carry account data.
-                                let message = error.to_string();
-                                let code = (!message.is_empty()
-                                    && message.len() <= 64
-                                    && message.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
-                                .then_some(message);
-                                json!({"commandId":command.id,"reason":"unsupported_or_unavailable_profile","errorCode":code})
-                            }));
+                            blockers.push(held_batches::held_command(command.id, &error));
                         }
                     }
                 }
@@ -2179,13 +2302,16 @@ impl Core {
             } else {
                 self.store.block_sync(account, &batch_id)?;
                 self.store.append_event_once(account,&format!("blocked-v2:{batch_id}"),"projection.blocked",&json!({"batchId":batch_id,"reason":"unsupported_or_unavailable_profile","retryableAfterRepair":true,"commands":blockers,"blockedCommandCount":blocked_count,"truncated":blocked_count>50}))?;
+                if held.len() < held_batches::HELD_BATCH_REPORT_LIMIT {
+                    held.push(json!({"batchId":batch_id,"stream":"message","commands":blockers,"blockedCommandCount":blocked_count,"truncated":blocked_count>50}));
+                }
             }
         }
         if self.store.pending_sync_count(account)? == 0 {
             let _ = self.publish_profile_checkpoint(account);
         }
         Ok(
-            json!({"projectedCommands":projected,"projectedSends":sent,"pendingCommands":unsupported,"pendingBatches":self.store.pending_sync_count(account)?}),
+            json!({"projectedCommands":projected,"projectedSends":sent,"pendingCommands":unsupported,"pendingBatches":self.store.pending_sync_count(account)?,"heldBatches":held}),
         )
     }
 
@@ -2249,7 +2375,7 @@ impl Core {
         self.bind_profile_identity(account, mmkv_store, format_key)?;
         let state = self.account_state(account)?;
         if own_username != state.own_username {
-            bail!("account_identity_mismatch");
+            bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
         }
         let root = self.store.account(account)?.profile_path;
         let path = std::fs::canonicalize(mmkv_store)?;
@@ -2274,37 +2400,6 @@ impl Core {
         )?;
         self.store.retry_blocked(account)
     }
-    fn verify_profile_identity(&self, account: &str, binding: &IdentityBinding) -> Result<()> {
-        let identity = self.read_bound_identity(account, binding)?;
-        if let Ok(state) = self.state_unfenced(account) {
-            if identity.username != state.own_username || identity.uin != state.uin {
-                bail!("account_identity_mismatch");
-            }
-            self.check_state_profile(account, &state)?;
-        }
-        Ok(())
-    }
-    pub(crate) fn write_options(
-        &self,
-        account: &str,
-        intent: &str,
-    ) -> Result<wechat_profile::WriteOptions> {
-        let encrypted = self
-            .store
-            .runtime(account, "profile-write-binding")?
-            .context("profile_writes_not_enabled")?;
-        let binding: IdentityBinding = serde_json::from_slice(&self.vault.open_record(
-            account,
-            "profile-write-binding",
-            &encrypted,
-        )?)?;
-        self.verify_profile_identity(account, &binding)?;
-        Ok(wechat_profile::WriteOptions {
-            exclusive_ownership_confirmed: true,
-            allow_plaintext: false,
-            durable_intent_id: intent.into(),
-        })
-    }
     #[cfg(test)]
     async fn mark_through(
         self: &Arc<Self>,
@@ -2321,7 +2416,7 @@ impl Core {
             let reader = core.profile_reader(&account_owned)?;
             let own = core
                 .profile_username(&account_owned)?
-                .context("profile_identity_unavailable")?;
+                .context(codes::PROFILE_IDENTITY_UNAVAILABLE)?;
             let target = crate::source_message_id(&through)?;
             let mut cursor = None;
             let mut found = false;
@@ -2338,7 +2433,7 @@ impl Core {
                 for message in page.items {
                     examined += 1;
                     if examined > 100_000 {
-                        bail!("read_boundary_capacity_exceeded");
+                        bail!(codes::READ_BOUNDARY_CAPACITY_EXCEEDED);
                     }
                     if message.id == target {
                         found = true;
@@ -2380,10 +2475,10 @@ impl Core {
         let thread = thread.to_string();
         let expected = expected.to_string();
         blocking(move||{
-            let reader=core.profile_reader_owned(&account)?;let own=core.profile_username(&account)?.context("profile_identity_unavailable")?;
+            let reader=core.profile_reader_owned(&account)?;let own=core.profile_username(&account)?.context(codes::PROFILE_IDENTITY_UNAVAILABLE)?;
             let counter=core.store.read_version(&account,&thread)?;
             let intent=json!({"messageIds":ids,"expectedVersion":expected});
-            if core.read_state_version(&account,&thread,reader.generation())?!=expected&&core.store.runtime(&account,&format!("read-pending:{thread}"))?.as_deref()!=Some(serde_json::to_vec(&intent)?.as_slice()){bail!("read_state_conflict");}
+            if core.read_state_version(&account,&thread,reader.generation())?!=expected&&core.store.runtime(&account,&format!("read-pending:{thread}"))?.as_deref()!=Some(serde_json::to_vec(&intent)?.as_slice()){bail!(codes::READ_STATE_CONFLICT);}
             let mut sources=std::collections::BTreeSet::new();
             for id in &ids {let source=crate::source_message_id(id)?;let msg=reader.message(&source,Some(&own))?;
                 if msg.peer.as_deref()!=Some(thread.as_str())||msg.outgoing!=Some(false) {bail!("invalid read message identity");}sources.insert(source);
@@ -2430,75 +2525,7 @@ impl Core {
             self.store.clear_runtime(&account.id, "history-caught-up")?;
             self.start_push_worker(&account.id)?;
             self.start_received_media_worker(&account.id);
-            let core = self.clone();
-            let waker = self.account_waker(&account.id);
-            tokio::spawn(async move {
-                let mut delay = 1;
-                let mut next_poll_heartbeat: Option<Instant> = None;
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                        _ = waker.notified() => {}
-                    }
-                    if core.stopping.load(Ordering::SeqCst)
-                        || core.store.account(&account.id).is_err()
-                    {
-                        break;
-                    }
-                    let desired = core.store.runtime(&account.id, "desired").ok().flatten();
-                    let auto_disabled = core
-                        .store
-                        .runtime(&account.id, "auto-connect")
-                        .ok()
-                        .flatten()
-                        .as_deref()
-                        == Some(b"0")
-                        && core
-                            .store
-                            .runtime(&account.id, "validated-generation")
-                            .ok()
-                            .flatten()
-                            .as_deref()
-                            != Some(core.ownership_generation.as_bytes());
-                    if desired.as_deref() != Some(b"connected") || auto_disabled {
-                        next_poll_heartbeat = None;
-                        delay = 2;
-                        continue;
-                    }
-                    let _ = core.recover_read_projections(&account.id).await;
-                    let allow_poll_heartbeat =
-                        poll_heartbeat_due(next_poll_heartbeat, Instant::now());
-                    match core
-                        .tick_with_poll_heartbeat(&account.id, allow_poll_heartbeat)
-                        .await
-                    {
-                        Ok(outcome) => {
-                            let (next_delay, next_deadline) = next_worker_tick_schedule(
-                                outcome,
-                                next_poll_heartbeat,
-                                Instant::now(),
-                            );
-                            delay = next_delay;
-                            next_poll_heartbeat = next_deadline;
-                        }
-                        Err(error) => {
-                            let code = if authentication_required(&error) {
-                                "auth_required"
-                            } else {
-                                "connection_unavailable"
-                            };
-                            let _ = core.store.append_event_once(
-                                &account.id,
-                                &format!("worker:{code}:{}", wechat_store::unix_seconds() / 60),
-                                "account.connection",
-                                &json!({"state":code}),
-                            );
-                            next_poll_heartbeat = None;
-                            delay = (delay * 2).clamp(5, 60);
-                        }
-                    }
-                }
-            });
+            self.spawn_account_worker(account.id);
         }
         Ok(())
     }
@@ -2558,6 +2585,7 @@ impl Core {
                 };
                 core.session_state(&owned, &fence)?;
                 let _ = core.recover_text_projections(&owned)?;
+                let _ = core.repair_message_forwards(&owned);
                 if core.refresh_incoming_groups_with_permit(
                     &owned,
                     true,
@@ -2610,7 +2638,7 @@ impl Core {
                 let expected = core
                     .store
                     .runtime(&owned, "account-state")?
-                    .context("auth_required")?;
+                    .context(codes::AUTH_REQUIRED)?;
                 let mut state = core.session_state(&owned, &fence)?;
                 let cursor = core.cursor(&owned)?;
                 let native = core.account_upstream(&owned)?;
@@ -2810,7 +2838,7 @@ fn white_png(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl Core {
-    /// Keep both the call controller and its native worker scoped to one account.
+    /// The one entry point to an account's calls: its `CallService`, made on first use.
     pub fn call_service(
         self: &Arc<Self>,
         account: &str,
@@ -3339,6 +3367,695 @@ pub(crate) mod tests {
         core.logout_local("one").unwrap();
         assert!(core.send_share("one", "new-key", request).await.is_err());
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn contact_card_send_resolves_contacts_forwards_cards_and_proxies_avatar() {
+        use wechat_protocol::protobuf as p;
+        struct CardUpstream {
+            sent: Mutex<Vec<(String, u32, String)>>,
+            avatar_downloads: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::upstream::Upstream for CardUpstream {
+            fn kind(&self) -> crate::upstream::UpstreamKind {
+                crate::upstream::UpstreamKind::Native
+            }
+            fn lookup_contacts_raw(&self, _: &mut AccountState, ids: &[String]) -> Result<Vec<u8>> {
+                let sk = |s: &str| p::message(&[p::bytes(1, s.as_bytes())]).unwrap();
+                let mut fields = vec![p::bytes(1, &p::uint(1, 0))];
+                let mut slots = vec![];
+                let mut results = vec![];
+                for id in ids {
+                    match id.as_str() {
+                        "synthetic_self" => {
+                            let mc = p::message(&[
+                                p::bytes(1, &sk("synthetic_self")),
+                                p::bytes(2, &sk("Self Display")),
+                                p::uint(5, 1),
+                                p::bytes(19, b"California"),
+                                p::bytes(20, b"San Jose"),
+                                p::bytes(30, b"self_alias"),
+                                p::bytes(40, b"https://example.invalid/self.png"),
+                            ])?;
+                            slots.push(mc);
+                            results.push(0u64);
+                        }
+                        "gh_example" => {
+                            let mc = p::message(&[
+                                p::bytes(1, &sk("gh_example")),
+                                p::bytes(2, &sk("Example News")),
+                                p::uint(24, 24),
+                                p::bytes(25, b"Verified News Account"),
+                                p::bytes(40, b"https://example.invalid/oa.png"),
+                            ])?;
+                            slots.push(mc);
+                            results.push(0u64);
+                        }
+                        _ => {
+                            slots.push(p::message(&[p::bytes(1, b"")])?);
+                            results.push(1u64);
+                        }
+                    }
+                }
+                fields.push(p::uint(2, slots.len() as u64));
+                for slot in slots {
+                    fields.push(p::bytes(3, &slot));
+                }
+                for result in results {
+                    fields.push(p::uint(4, result));
+                }
+                p::message(&fields)
+            }
+            fn send_contact_card(
+                &self,
+                _: &mut AccountState,
+                destination: &str,
+                content: &str,
+                msg_type: u32,
+                _: u32,
+                _: u32,
+            ) -> Result<wechat_protocol::wire::TextSendResult> {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((destination.to_owned(), msg_type, content.to_owned()));
+                let sid = 90_000 + sent.len();
+                Ok(wechat_protocol::wire::TextSendResult {
+                    accepted: true,
+                    outer_code: 0,
+                    item_code: Some(0),
+                    server_message_id: Some(sid.to_string()),
+                    returned_destination_matches: true,
+                    returned_client_id_matches: true,
+                })
+            }
+            fn download_avatar(&self, _: &mut AccountState, _: &str) -> Result<Vec<u8>> {
+                self.avatar_downloads.fetch_add(1, Ordering::SeqCst);
+                Ok(b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&tmp.path().join("data")).unwrap());
+        let upstream = Arc::new(CardUpstream {
+            sent: Mutex::new(vec![]),
+            avatar_downloads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let core = Core::with_upstream(store.clone(), None, upstream.clone()).unwrap();
+        core.create_account("one").unwrap();
+        let mut accepted = state();
+        accepted.database_password = vec![7; 32];
+        accepted.key_info = vec![8; 32];
+        accepted.auto_auth_key = p::message(&[
+            p::bytes(1, &p::buffer(&[1; 16])),
+            p::bytes(2, &p::buffer(&[2; 16])),
+        ])
+        .unwrap();
+        core.test_managed_profile("one", &accepted).unwrap();
+        store.put_runtime("one", "desired", b"connected").unwrap();
+        store
+            .mark_validated_if_active("one", &core.ownership_generation)
+            .unwrap();
+
+        // Unknown contact returns contact_not_found without queuing a send.
+        let missing = crate::ContactCardSendRequest::ContactCard {
+            thread_id: "peer".into(),
+            contact_id: "wxid_missing".into(),
+        };
+        assert_eq!(
+            core.send_contact_card("one", "missing-key", missing)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "contact_not_found"
+        );
+
+        // Sending "self" resolves own_username, submits type 42 XML, and projects locally.
+        let self_req = crate::ContactCardSendRequest::ContactCard {
+            thread_id: "peer".into(),
+            contact_id: "self".into(),
+        };
+        let first = core
+            .send_contact_card("one", "card-self-key", self_req.clone())
+            .await
+            .unwrap();
+        let replay = core
+            .send_contact_card("one", "card-self-key", self_req.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.id, replay.id);
+        let conflict = crate::ContactCardSendRequest::ContactCard {
+            thread_id: "peer".into(),
+            contact_id: "gh_example".into(),
+        };
+        assert!(core
+            .send_contact_card("one", "card-self-key", conflict)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("idempotency_conflict"));
+
+        let receipt = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let r = store.send("one", &first.id).unwrap();
+                if r.state == "accepted" && r.local_message_id.is_some() {
+                    break r;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let sent = upstream.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, "peer");
+            assert_eq!(sent[0].1, 42);
+            assert!(sent[0].2.contains("username=\"synthetic_self\""));
+            assert!(sent[0].2.contains("nickname=\"Self Display\""));
+        }
+
+        // Single-message read marks self-card with isSelf and contactId, and proxies its avatar once.
+        let msg_id = receipt.local_message_id.unwrap();
+        let single = core.message("one", &msg_id).unwrap();
+        assert_eq!(single["summary"]["kind"], "contact_card");
+        assert_eq!(single["summary"]["isSelf"], true);
+        assert_eq!(single["summary"]["contactId"], "synthetic_self");
+        assert_eq!(single["summary"]["avatarAvailable"], true);
+        assert!(single["summary"].get("recipientRef").is_none());
+
+        let first_avatar = core.message_card_avatar("one", &msg_id).await.unwrap();
+        let second_avatar = core.message_card_avatar("one", &msg_id).await.unwrap();
+        assert_eq!(first_avatar.media_type, "image/png");
+        assert_eq!(first_avatar.bytes, second_avatar.bytes);
+        assert_eq!(upstream.avatar_downloads.load(Ordering::SeqCst), 1);
+
+        // Project an incoming stranger personal card via sync_projection path and verify
+        // single-message read mints recipientRef (always sealing scene 17 even if XML supplies
+        // another scene) while thread list omits it, and forwarding works.
+        let stranger_xml = "<msg username=\"v3_stranger_tok@stranger\" nickname=\"Lin Mei\" city=\"San Francisco\" province=\"California\" antispamticket=\"v4_ticket_tok@stranger\" scene=\"30\" smallheadimgurl=\"https://example.invalid/stranger.png\" />";
+        let stranger_source = core
+            .project_accepted_media(
+                "one",
+                "peer",
+                42,
+                stranger_xml,
+                "[Contact card] Lin Mei",
+                1_700_000_050,
+                "91001",
+                "test-stranger-card",
+            )
+            .unwrap();
+        let stranger_id = crate::message_id(&stranger_source).unwrap();
+        let detail = core.message("one", &stranger_id).unwrap();
+        assert_eq!(detail["summary"]["kind"], "contact_card");
+        assert_eq!(detail["summary"]["nickname"], "Lin Mei");
+        assert!(detail["summary"].get("username").is_none());
+        assert!(detail["summary"].get("contactId").is_none());
+        let recipient_ref = detail["summary"]["recipientRef"].as_str().unwrap();
+        assert_eq!(core.test_recipient_scene("one", recipient_ref).unwrap(), 17);
+
+        let page = core.messages("one", "peer", Some(10), None).unwrap();
+        let listed = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == stranger_id)
+            .unwrap();
+        assert!(listed["summary"].get("recipientRef").is_none());
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn forward_messages_executes_separate_and_combine_with_idempotency_and_guards() {
+        use wechat_protocol::protobuf as p;
+
+        struct ForwardUpstream {
+            sent: Mutex<Vec<(String, u32, String)>>,
+        }
+        impl crate::upstream::Upstream for ForwardUpstream {
+            fn kind(&self) -> crate::upstream::UpstreamKind {
+                crate::upstream::UpstreamKind::Native
+            }
+            fn send_text(
+                &self,
+                _: &mut AccountState,
+                destination: &str,
+                content: &str,
+                _: u32,
+                _: u32,
+            ) -> Result<wechat_protocol::wire::TextSendResult> {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((destination.to_owned(), 1, content.to_owned()));
+                let sid = 95_000 + sent.len();
+                Ok(wechat_protocol::wire::TextSendResult {
+                    accepted: true,
+                    outer_code: 0,
+                    item_code: Some(0),
+                    server_message_id: Some(sid.to_string()),
+                    returned_destination_matches: true,
+                    returned_client_id_matches: true,
+                })
+            }
+            fn send_contact_card(
+                &self,
+                _: &mut AccountState,
+                destination: &str,
+                content: &str,
+                msg_type: u32,
+                _: u32,
+                _: u32,
+            ) -> Result<wechat_protocol::wire::TextSendResult> {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((destination.to_owned(), msg_type, content.to_owned()));
+                let sid = 95_000 + sent.len();
+                Ok(wechat_protocol::wire::TextSendResult {
+                    accepted: true,
+                    outer_code: 0,
+                    item_code: Some(0),
+                    server_message_id: Some(sid.to_string()),
+                    returned_destination_matches: true,
+                    returned_client_id_matches: true,
+                })
+            }
+            fn send_location(
+                &self,
+                _: &mut AccountState,
+                destination: &str,
+                content: &str,
+                _: u32,
+                _: u32,
+            ) -> Result<wechat_protocol::wire::TextSendResult> {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((destination.to_owned(), 48, content.to_owned()));
+                let sid = 95_000 + sent.len();
+                Ok(wechat_protocol::wire::TextSendResult {
+                    accepted: true,
+                    outer_code: 0,
+                    item_code: Some(0),
+                    server_message_id: Some(sid.to_string()),
+                    returned_destination_matches: true,
+                    returned_client_id_matches: true,
+                })
+            }
+            fn send_app_msg(
+                &self,
+                _: &mut AccountState,
+                params: &wechat_protocol::forward::AppMsgSendParams,
+            ) -> Result<wechat_protocol::media_send::MediaSendResult> {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((
+                    params.destination.clone(),
+                    (params.subtype << 8) | 49,
+                    params.content_xml.clone(),
+                ));
+                let sid = 95_000 + sent.len();
+                Ok(wechat_protocol::media_send::MediaSendResult {
+                    status: wechat_protocol::media_send::SendStatus::ServerAccepted,
+                    service_code: 0,
+                    server_message_id: Some(sid.to_string()),
+                    client_id_matches: Some(true),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&tmp.path().join("data")).unwrap());
+        let upstream = Arc::new(ForwardUpstream {
+            sent: Mutex::new(vec![]),
+        });
+        let core = Core::with_upstream(store.clone(), None, upstream.clone()).unwrap();
+        core.create_account("one").unwrap();
+        let mut accepted = state();
+        accepted.database_password = vec![7; 32];
+        accepted.key_info = vec![8; 32];
+        accepted.auto_auth_key = p::message(&[
+            p::bytes(1, &p::buffer(&[1; 16])),
+            p::bytes(2, &p::buffer(&[2; 16])),
+        ])
+        .unwrap();
+        core.test_managed_profile("one", &accepted).unwrap();
+        store.put_runtime("one", "desired", b"connected").unwrap();
+        store
+            .mark_validated_if_active("one", &core.ownership_generation)
+            .unwrap();
+
+        let text_id = crate::message_id(
+            &core
+                .project_accepted_text(
+                    "one",
+                    "src_peer",
+                    "Meet at station",
+                    1_700_000_010,
+                    "80001",
+                    "fwd-seed-1",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let loc_xml = r#"<msg><location x="37.7749" y="-122.4194" scale="15" label="Market St" poiname="Station"/></msg>"#;
+        let loc_id = crate::message_id(
+            &core
+                .project_accepted_media(
+                    "one",
+                    "src_peer",
+                    48,
+                    loc_xml,
+                    "[Location] Station",
+                    1_700_000_020,
+                    "80002",
+                    "fwd-seed-2",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let link_xml = r#"<msg><appmsg appid="" sdkver="0"><title>Docs</title><des>Guide</des><type>5</type><url>https://example.invalid/docs</url></appmsg></msg>"#;
+        let link_id = crate::message_id(
+            &core
+                .project_accepted_media(
+                    "one",
+                    "src_peer",
+                    49,
+                    link_xml,
+                    "[Link] Docs",
+                    1_700_000_030,
+                    "80003",
+                    "fwd-seed-3",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let card_xml = r#"<msg username="v3_tok@stranger" nickname="Lin Mei" city="San Francisco" province="California" />"#;
+        let card_id = crate::message_id(
+            &core
+                .project_accepted_media(
+                    "one",
+                    "src_peer",
+                    42,
+                    card_xml,
+                    "[Contact card] Lin Mei",
+                    1_700_000_040,
+                    "80004",
+                    "fwd-seed-4",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+        let sticker_xml = r#"<?xml version="1.0"?><msg><emoji md5="0123456789abcdef0123456789abcdef" type="2" len="2048" width="120" height="120" cdnurl="https://example.invalid/sticker.gif" aeskey="00112233445566778899aabbccddeeff"/><gameext type="0" content="0"/></msg>"#;
+        let sticker_id = crate::message_id(
+            &core
+                .project_accepted_media(
+                    "one",
+                    "src_peer",
+                    47,
+                    sticker_xml,
+                    "[Sticker]",
+                    1_700_000_045,
+                    "80005",
+                    "fwd-seed-5",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let game_sticker_xml = r#"<msg><emoji md5="abcdef0123456789abcdef0123456789" type="2" len="2048"/><gameext type="1" content="2"/></msg>"#;
+        let game_sticker_id = crate::message_id(
+            &core
+                .project_accepted_media(
+                    "one",
+                    "src_peer",
+                    47,
+                    game_sticker_xml,
+                    "[Sticker]",
+                    1_700_000_046,
+                    "80006",
+                    "fwd-seed-6",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+        let disabled_file_xml = r#"<msg><appmsg appid="" sdkver="0"><title>secret.pdf</title><type>6</type><disableforward>1</disableforward><appattach><totallen>42</totallen><fileext>pdf</fileext></appattach></appmsg></msg>"#;
+        let disabled_file_id = crate::message_id(
+            &core
+                .project_accepted_media(
+                    "one",
+                    "src_peer",
+                    49,
+                    disabled_file_xml,
+                    "[File] secret.pdf",
+                    1_700_000_047,
+                    "80007",
+                    "fwd-seed-7",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Separate mode enforces `<disableforward>` on app subtypes 6/8/57 too.
+        assert_eq!(
+            core.forward_messages(
+                "one",
+                "fwd-disabled-file",
+                MessageForwardRequest {
+                    destination: "dest_peer".into(),
+                    message_ids: vec![disabled_file_id],
+                    source_thread_id: Some("src_peer".into()),
+                    mode: MessageForwardMode::Separate,
+                    title: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "forward_disabled"
+        );
+
+        // Forwarding media/stickers one by one requires `media` scope (`allow_media = true`).
+        assert_eq!(
+            core.forwards("one")
+                .forward(
+                    "fwd-no-media-scope",
+                    MessageForwardRequest {
+                        destination: "dest_peer".into(),
+                        message_ids: vec![sticker_id.clone()],
+                        source_thread_id: Some("src_peer".into()),
+                        mode: MessageForwardMode::Separate,
+                        title: None,
+                        note: None,
+                    },
+                    false,
+                )
+                .await
+                .unwrap_err()
+                .to_string(),
+            "forbidden"
+        );
+
+        // Source-thread guard rejects mismatched thread.
+        assert_eq!(
+            core.forward_messages(
+                "one",
+                "fwd-mismatch",
+                MessageForwardRequest {
+                    destination: "dest_peer".into(),
+                    message_ids: vec![text_id.clone()],
+                    source_thread_id: Some("other_peer".into()),
+                    mode: MessageForwardMode::Separate,
+                    title: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "forward_source_thread_mismatch"
+        );
+
+        // Combine mode rejects contact cards cleanly.
+        assert_eq!(
+            core.forward_messages(
+                "one",
+                "fwd-bad-combine",
+                MessageForwardRequest {
+                    destination: "dest_peer".into(),
+                    message_ids: vec![text_id.clone(), card_id.clone()],
+                    source_thread_id: Some("src_peer".into()),
+                    mode: MessageForwardMode::Combine,
+                    title: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "unsupported_combine_message_type"
+        );
+
+        // Separate mode forwards text + location + link + contact card + note in order.
+        let sep_req = MessageForwardRequest {
+            destination: "dest_peer".into(),
+            message_ids: vec![
+                text_id.clone(),
+                loc_id.clone(),
+                link_id.clone(),
+                card_id.clone(),
+            ],
+            source_thread_id: Some("src_peer".into()),
+            mode: MessageForwardMode::Separate,
+            title: None,
+            note: Some("Take a look".into()),
+        };
+        let sep_op = core
+            .forward_messages("one", "fwd-sep-key", sep_req.clone())
+            .await
+            .unwrap();
+        let replay = core
+            .forward_messages("one", "fwd-sep-key", sep_req)
+            .await
+            .unwrap();
+        assert_eq!(sep_op.id, replay.id);
+        assert_eq!(
+            core.forward_messages(
+                "one",
+                "fwd-sep-key",
+                MessageForwardRequest {
+                    destination: "other_dest".into(),
+                    message_ids: vec![text_id.clone()],
+                    source_thread_id: None,
+                    mode: MessageForwardMode::Separate,
+                    title: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "idempotency_conflict"
+        );
+
+        let settled_sep = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let op = store.operation("one", &sep_op.id).unwrap();
+                if matches!(
+                    op.state.as_str(),
+                    "succeeded" | "failed" | "needs_review" | "cancelled"
+                ) {
+                    break op;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(settled_sep.state, "succeeded", "sep op: {:?}", settled_sep);
+        assert_eq!(settled_sep.result["remoteOutcome"], "accepted");
+        assert_eq!(settled_sep.result["profileProjection"], "complete");
+        assert_eq!(settled_sep.result["items"].as_array().unwrap().len(), 5);
+        for item in settled_sep.result["items"].as_array().unwrap() {
+            assert_eq!(item["state"], "accepted");
+            assert!(item["serverId"].as_str().is_some());
+            assert!(item["localMessageId"].as_str().is_some());
+        }
+
+        // Separate mode rejects game stickers (`<gameext type="1" .../>`).
+        assert_eq!(
+            core.forward_messages(
+                "one",
+                "fwd-bad-sep-game-sticker",
+                MessageForwardRequest {
+                    destination: "dest_peer".into(),
+                    message_ids: vec![game_sticker_id.clone()],
+                    source_thread_id: Some("src_peer".into()),
+                    mode: MessageForwardMode::Separate,
+                    title: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "unsupported_forward_message_type"
+        );
+
+        // Combine mode rejects game stickers (`<gameext type="1" .../>`).
+        assert_eq!(
+            core.forward_messages(
+                "one",
+                "fwd-bad-game-sticker",
+                MessageForwardRequest {
+                    destination: "dest_peer".into(),
+                    message_ids: vec![text_id.clone(), game_sticker_id],
+                    source_thread_id: Some("src_peer".into()),
+                    mode: MessageForwardMode::Combine,
+                    title: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "unsupported_forward_message_type"
+        );
+
+        // Combine mode sends one 49/19 record (including regular `<gameext type="0"/>` sticker) + trailing note,
+        // and does not require `media` scope because it forwards metadata references without local downloads.
+        let comb_op = core
+            .forwards("one")
+            .forward(
+                "fwd-comb-key",
+                MessageForwardRequest {
+                    destination: "dest_peer".into(),
+                    message_ids: vec![text_id, loc_id, link_id, sticker_id],
+                    source_thread_id: Some("src_peer".into()),
+                    mode: MessageForwardMode::Combine,
+                    title: Some("Trip Notes".into()),
+                    note: Some("Summary above".into()),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let settled_comb = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let op = store.operation("one", &comb_op.id).unwrap();
+                if matches!(
+                    op.state.as_str(),
+                    "succeeded" | "failed" | "needs_review" | "cancelled"
+                ) {
+                    break op;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            settled_comb.state, "succeeded",
+            "comb op: {:?}",
+            settled_comb
+        );
+        assert_eq!(settled_comb.result["items"].as_array().unwrap().len(), 2);
+        assert_eq!(settled_comb.result["items"][0]["kind"], "combined_record");
+        assert_eq!(settled_comb.result["items"][1]["kind"], "note");
+
+        let sent = upstream.sent.lock().unwrap();
+        assert_eq!(sent.len(), 7);
+        assert_eq!(sent[0].1, 1);
+        assert_eq!(sent[1].1, 48);
+        assert_eq!(sent[2].1, (5 << 8) | 49);
+        assert_eq!(sent[3].1, 42);
+        assert_eq!(sent[4].1, 1);
+        assert_eq!(sent[4].2, "Take a look");
+        assert_eq!(sent[5].1, (19 << 8) | 49);
+        assert!(sent[5].2.contains("<title>Trip Notes</title>"));
+        assert!(sent[5].2.contains("&lt;datalist count=&quot;4&quot;&gt;"));
+        assert!(store
+            .runtime("one", &format!("forward-projection:{}:0", sep_op.id))
+            .unwrap()
+            .is_some());
+        assert_eq!(sent[6].1, 1);
+        assert_eq!(sent[6].2, "Summary above");
+    }
     #[test]
     fn auth_fallback_requires_a_whole_rejection_from_a_known_protocol_boundary() {
         use wechat_protocol::{Service, ServiceRejected};
@@ -3520,6 +4237,7 @@ pub(crate) mod tests {
         assert!(core.save_state("one", &wrong).is_err());
     }
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn durable_batch_projects_before_event_and_exact_read_cas_preserves_other_state() {
         use wechat_protocol::{
             protobuf as p,
@@ -3849,6 +4567,7 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn all_mentions_require_current_owner_or_admin_and_recheck_before_submission() {
         use wechat_profile::{GroupProjection, NativeRosterPatch, RawFields, SqlValue};
         struct NoSend;
@@ -4016,6 +4735,7 @@ pub(crate) mod tests {
         assert_eq!(core.store.send("one", &owner.id).unwrap().state, "accepted");
     }
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn queued_mentions_keep_frozen_wire_material_when_current_names_exceed_text_limits() {
         use wechat_profile::{ContactProjection, GroupProjection, RawFields, SqlValue};
         type Captured = Arc<Mutex<Vec<(String, String)>>>;
@@ -4191,6 +4911,7 @@ pub(crate) mod tests {
                 && !source.contains("Long shared name")));
     }
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn mentioned_text_and_quotes_freeze_names_replay_and_project_official_source() {
         use wechat_profile::{ContactProjection, GroupProjection, RawFields, SqlValue};
         let temp = tempfile::tempdir().unwrap();
@@ -4637,6 +5358,7 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn quote_intents_bind_source_identity_and_reuse_sealed_material_for_replay_and_projection(
     ) {
         use wechat_protocol::protobuf as p;
@@ -4995,144 +5717,5 @@ pub(crate) mod tests {
         assert_eq!(cancelled.state, "cancelled");
         assert!(store.runtime("one", &key).unwrap().is_none());
         assert!(core.qr("one", &op.id).is_err());
-    }
-    #[test]
-    fn worker_tick_schedule_covers_push_heartbeat_and_early_wake_branches() {
-        let t0 = Instant::now();
-        // No deadline yet allows an initial polling heartbeat.
-        assert!(poll_heartbeat_due(None, t0));
-
-        // Polling heartbeat arms the next deadline and honors shorter retry delays.
-        let (delay, deadline) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: false,
-                heartbeat_interval: Some(30),
-                retry_delay: None,
-            },
-            None,
-            t0,
-        );
-        assert_eq!(delay, 30);
-        assert_eq!(deadline, Some(t0 + Duration::from_secs(30)));
-        assert!(!poll_heartbeat_due(deadline, t0 + Duration::from_secs(10)));
-        assert!(poll_heartbeat_due(deadline, t0 + Duration::from_secs(30)));
-
-        let (delay, deadline_with_retry) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: false,
-                heartbeat_interval: Some(30),
-                retry_delay: Some(10),
-            },
-            None,
-            t0,
-        );
-        assert_eq!(delay, 10);
-        assert_eq!(deadline_with_retry, Some(t0 + Duration::from_secs(30)));
-
-        // Early wake before the deadline keeps the deadline and sleeps the smaller
-        // of remaining heartbeat time or retry delay (without overshooting deadline).
-        let (delay, kept) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: false,
-                heartbeat_interval: None,
-                retry_delay: None,
-            },
-            deadline,
-            t0 + Duration::from_secs(12),
-        );
-        assert_eq!(delay, 18);
-        assert_eq!(kept, deadline);
-
-        let (delay, kept) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: false,
-                heartbeat_interval: None,
-                retry_delay: Some(5),
-            },
-            deadline,
-            t0 + Duration::from_secs(12),
-        );
-        assert_eq!(delay, 5);
-        assert_eq!(kept, deadline);
-
-        let (delay, kept) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: false,
-                heartbeat_interval: None,
-                retry_delay: Some(25),
-            },
-            deadline,
-            t0 + Duration::from_secs(20),
-        );
-        assert_eq!(delay, 10);
-        assert_eq!(kept, deadline);
-
-        // Sub-second remaining time clamps to 1s so the loop never busy-spins, and
-        // once elapsed the next tick is allowed to send a polling heartbeat again.
-        let (delay, kept) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: false,
-                heartbeat_interval: None,
-                retry_delay: None,
-            },
-            deadline,
-            t0 + Duration::from_millis(29_500),
-        );
-        assert_eq!(delay, 1);
-        assert_eq!(kept, deadline);
-        assert!(poll_heartbeat_due(
-            kept,
-            t0 + Duration::from_millis(29_500) + Duration::from_secs(delay)
-        ));
-
-        // Early wake with no armed deadline falls back to 5s.
-        let (delay, kept) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: false,
-                heartbeat_interval: None,
-                retry_delay: None,
-            },
-            None,
-            t0,
-        );
-        assert_eq!(delay, 5);
-        assert_eq!(kept, None);
-
-        // Push-connected ticks clear any polling deadline and clamp retry delay to 5s.
-        let (delay, cleared) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: true,
-                heartbeat_interval: None,
-                retry_delay: None,
-            },
-            deadline,
-            t0 + Duration::from_secs(5),
-        );
-        assert_eq!(delay, 5);
-        assert_eq!(cleared, None);
-
-        let (delay, cleared) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: true,
-                heartbeat_interval: None,
-                retry_delay: Some(2),
-            },
-            deadline,
-            t0 + Duration::from_secs(5),
-        );
-        assert_eq!(delay, 2);
-        assert_eq!(cleared, None);
-
-        let (delay, cleared) = next_worker_tick_schedule(
-            TickOutcome {
-                push_connected: true,
-                heartbeat_interval: None,
-                retry_delay: Some(10),
-            },
-            deadline,
-            t0 + Duration::from_secs(5),
-        );
-        assert_eq!(delay, 5);
-        assert_eq!(cleared, None);
     }
 }

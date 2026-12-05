@@ -10,9 +10,12 @@ This repository provides a standalone native WeChat daemon, Rust CLI and OpenCla
 | `packages/shared/` | Private native TypeScript HTTP/SSE SDK and generated Rust contracts |
 | `packages/cli/` | npm `wx` launcher and verified executable installer |
 | `packages/openclaw-extension/` | OpenClaw native hosting, event custody, model handoff and media |
+| `packages/client-ui/` | React client UI, its scenes, journeys and locales. Runs inside the desktop app, or in a browser against the simulator or a daemon. See `packages/client-ui/README.md` |
+| `packages/desktop/` | Tauri desktop app: bundles the client UI, `wx`, FFmpeg and FFprobe, and runs calls and notifications natively. See `packages/desktop/README.md` |
+| `packages/rust-crates/` | Changesets package that versions the published Rust crates; not published to npm. See `packages/rust-crates/README.md` |
 | `deploy/native/` | Native-only image, Compose and optional user-service examples |
 | `scripts/` | Repository tooling: CI helpers, release scripts, cross-package smoke tests, translation and interface tooling. See `scripts/AGENTS.md` |
-| `docs/` | Public documentation site |
+| `docs/` | Public documentation site. See `docs/AGENTS.md` |
 
 Native routes/contracts live in `packages/native-client-rust/crates/wechat-api/`; run `pnpm generate-types` after exported Rust contract changes. The README is a concise user guide, not an exhaustive API specification. The former UI server, image, container CLI and Wechaty integrations are retired; Git history retains their implementation.
 
@@ -25,10 +28,30 @@ Native routes/contracts live in `packages/native-client-rust/crates/wechat-api/`
 - Preserve existing container data, official profiles and backups unless removal is explicitly requested. Retiring runtime source does not authorize deleting deployed containers, registry tags or volumes.
 - Use one writer per official profile. Stop the official app before takeover; a caller assertion is not proof that an unmanaged app stopped. Do not infer arbitrary official-build or live ARM64 compatibility from synthetic tests.
 - Add a changeset for user-facing behavior or package changes. Documentation-only edits do not need one.
-- UI text lives in `packages/client-ui/locales/en.json` and is shown with `t()`; docs are written in English under `docs/src/content/docs/`. Change only the English: translations, `<lang>.meta.json` and `sourceHash` are maintained by translators and the translation bot (see `docs/src/content/docs/reference/translate.mdx`). Run `pnpm i18n check` after changing UI text or docs.
+- UI text lives in `packages/client-ui/locales/en.json` and is shown with `t()`; docs are written in English under `docs/src/content/docs/`. Change only the English: translations, `<lang>.meta.json` and `sourceHash` are maintained by translators and the translation bot (see `docs/src/content/docs/contribute/translate.mdx`). Run `pnpm i18n check` after changing UI text or docs.
 - Every PR must run `pnpm interfaces` and commit the result; see [Public interfaces](#public-interfaces).
-- For new Rust code in `wechat-protocol` and workspace callers, prefer the pure-Rust crypto backend (`pure-rust-crypto`, `crypto::Curve`, `Ecdh::generate_for`, `Ecdh::from_private_for`, `cbc_encrypt`, `cbc_decrypt`) and async `ProtocolTransport` / `HttpTransport` APIs (`NativeClient::*_async`, `open_push_connection`, `CdnClient::*_async`, `AsyncUploadSource`, `AsyncDownloadSink`, `fetch_*_async`). Do not add new callers or features on the legacy OpenSSL-typed crypto helpers or blocking `std::net` / `reqwest::blocking` backends tracked for retirement in `#701` (SQLCipher in `wechat-profile`/`wechat-store` remains OpenSSL-backed separately). See `packages/native-client-rust/AGENTS.md`.
+- `wechat-protocol` is async and pure Rust: it has no blocking I/O API and no OpenSSL dependency (both were removed in 4.0, `#701`). Keep it that way: use the `crypto` module and the `ProtocolTransport` / `HttpTransport` APIs, and do not add blocking `std::net` or `reqwest::blocking` paths or an OpenSSL dependency to it (SQLCipher in `wechat-profile`/`wechat-store` remains OpenSSL-backed separately). See `packages/native-client-rust/AGENTS.md`.
 - Follow the official client's verified implementation and storage for existing WeChat features. Settled message/contact/group state belongs in the supported official profile; read or derive it there instead of creating a parallel settled-state model in a sidecar. Sidecars may track pending work, raw receipts, deduplication, idempotency and recovery. Keep those operational records separate from canonical state and document why each is needed. An API may derive additional information from existing evidence without persisting a second copy. Treat behavior or retention beyond the official client as a separate proposed feature, state that difference, and obtain user agreement before implementing it. Missing or incomplete analysis is not evidence that extra storage is necessary.
+
+## Code health
+
+These rules apply to new and changed code. Existing code that breaks them is being reduced; don't add more.
+
+- **Size.** Don't add new behavior to a function that is already over about 150 lines, a UI component over about 400, or a file over about 800 lines of non-test code. Extract a handler, hook or module first, then add to that. A narrow bug fix may change such code in place. Clippy enforces the function limit in the native workspace and the desktop crate (`too_many_lines`, thresholds in `packages/native-client-rust/clippy.toml` and `packages/desktop/src-tauri/clippy.toml`): a new function over 150 lines fails in code a Clippy job compiles, and the functions already over it carry `#[expect(clippy::too_many_lines)]`. Don't add that attribute to new code; when you shorten a marked function below the limit, Clippy tells you to remove it. `pnpm code-size` enforces part of this in CI: a file may not pass 1,500 lines, and a file already over that may not grow. After splitting a file, run `pnpm code-size --update` and commit `scripts/ci/code-size.baseline.json`. Put a test module over about 500 lines in its own file (`foo/tests.rs` or `foo_tests.rs`, whichever the crate already uses).
+- **Errors.** Don't branch on an error's text (`to_string() ==`, `.contains(...)`), and don't add substring rules to the HTTP error mapping in `wechat-api`. An error the API reports by a code is raised from a constant in `wechat_error::codes` (`bail!(codes::MEDIA_QUEUE_FULL)`, `.context(codes::INVALID_CURSOR)`), declared there first and given a row in `wechat-api/src/error_map_recorded.rs`, and compared with `codes::X.is(&error)` or `ErrorCode::of(&error)` when the code must be the outermost error, or `codes::X.is_in(&error)` when a message may have been added on top with `.context("...")`. Don't raise a code as a string literal. The published crates can't use `wechat-error`: give their errors an enum such as `ProfileError`, or raise a declared code as a plain message, which `of` and `is` also recognise.
+- **States and kinds.** A state, status, job kind or command name that code compares is an enum with a serde name, not a string literal. Don't compare bare WeChat message type or app subtype numbers such as `type === 49`: import a named constant or predicate, and if none exists yet, add it to `packages/shared` (TypeScript) or beside the type's Rust definition.
+- **Payloads.** Read daemon and host payloads through the contract types (`wechat-api` structs, `packages/shared/src/native.generated.ts`, the OpenClaw SDK types), not by indexing `serde_json::Value` or casting to `any`. Type test fakes against the same types, so a contract change fails the test build.
+- **One entry point per operation.** Before adding a public function, look for an existing one that reaches the same operation, and call it. Remove a public item when its last caller goes; a `pub` function used only by tests is not kept for the tests. In a published crate, the next rule applies first.
+- **Published crates.** `wechat-platform`, `wechat-media`, `wechat-protocol`, `wechat-profile` and `wechat-calls` are published to crates.io and have users outside this repository. Before you remove or rename a public item in one of them, tell the owner which items and why, and wait for their agreement. The one outside user to check yourself is `wechaty/puppet-neo`, which builds `wechat-protocol` for `wasm32-unknown-unknown` with `pure-rust-crypto`: say in the same message whether its `wasm/src` uses the item. An agreed removal takes a `major` changeset for `@agent-wechat/rust-crates` and is listed under "Interface changes" in the PR.
+
+  Don't add `#[doc(hidden)] pub mod` to a published crate, and don't add a file-wide `#![allow(deprecated)]` outside the `wechat-protocol` modules that `packages/native-client-rust/AGENTS.md` covers.
+- **Lint.** `pnpm lint` runs Biome over the TypeScript, JavaScript and Astro files in `packages/`, `scripts/` and `docs/` with the rules in `biome.json`. Its `noFloatingPromises` rule catches an unhandled call to an async function it can resolve, not every promise, so still check that each promise is awaited or handled. Findings that existed when a rule was adopted are counted per package and rule in `scripts/ci/lint.baseline.json`; a count may not rise, and a rule with no entry allows none. Fix what you add instead of suppressing it. After fixing older findings, run `pnpm lint --update` and commit the baseline. Biome also formats the same files with the settings in `biome.json`: run `pnpm format:write` before committing. CI runs `pnpm format`, which fails on any file that is not formatted.
+- **Parser tests.** A test for code that parses network or profile bytes needs at least one expected byte string that our own encoder did not produce. Say where it comes from without including private evidence.
+- **Moving tests.** `native-portable.yml` skips some tests by module path (`--skip retention::tests::` and others). When you move or rename a test module, update those filters in the same change.
+- **Data tables.** Generate large lookup tables or store them as binary data, with a test for any invariant the lookup relies on, such as sort order. A file that Rust reads with `include_bytes!` or `include_str!` must also be re-included in `deploy/native/Dockerfile.dockerignore`, which admits only `.rs` sources by default; otherwise the image build fails while Cargo and the tests pass.
+- **Formatting.** Keep Rust lines within what `rustfmt` can format: don't write a statement, SQL string or closure chain as one line of several hundred characters. `pnpm code-size` fails on a new line over 200 columns, not counting single-line string literals and trailing `//` comments. Lines inside a multi-line literal or a block comment count as code. The check cannot see a long single-line SQL string, so wrap those yourself. Name the columns in every `INSERT`.
+- **Blocking work.** In new or changed `wechat-api` handlers, run blocking store calls through the `work()` wrapper in `lib.rs`. Read an environment variable once at start-up, not inside a per-packet or per-message loop.
+- **Scratch files.** Keep local captures, exports and experiments under `work/` at the repository root, which Git ignores. Don't leave them elsewhere in the checkout.
 
 ## Public interfaces
 
@@ -82,14 +105,7 @@ echo "https://raw.githubusercontent.com/thisnick/agent-wechat/$commit/"
 
 ## Documentation site
 
-`docs/` is for people setting it up, people using it from the CLI, OpenClaw or their own code, and people who want to know how it works. When a change affects users, update the one page that owns the topic; don't append a paragraph to whichever page is nearest.
-
-- Start each page with the task or answer. Use numbered steps and show the command's output. Caveats and edge cases go in a "Good to know" aside at the end.
-- Write plain sentences for a reader who hasn't seen the code. Avoid "explicit", "bounded", "durable", "custody", "projection" and similar internal terms unless the page defines them.
-- Prefer a table, diagram (a `mermaid` code block, rendered at build time) or example over a paragraph.
-- Keep task pages short, roughly 600 words; split a page that grows past that.
-- Internal test evidence, CI scripts and release mechanics belong in `RELEASING.md` or `deploy/native/README.md`, not in the `docs/` site.
-- Moving or renaming a page needs an entry in `moved` in `docs/astro.config.mjs` so old links keep working.
+`docs/` is for people setting it up, people using it from the CLI, OpenClaw or their own code, and people who want to know how it works. Before adding or changing a docs page, read `docs/AGENTS.md`. It lists what each section is for, which page owns each topic, and how much detail goes in. Update the one page that owns the topic; don't add a page for a single feature, and don't hand-write flag, route or config lists that the code generates.
 
 ## Runtime boundaries
 
@@ -130,7 +146,7 @@ Keep private repository URLs, local reference paths, extracted schema catalogs, 
 
 ### OpenClaw integration
 
-The extension consumes committed inbound events in `packages/openclaw-extension/src/native-monitor.ts`, stores attachments through `src/attachment-store.ts`, and applies media/catch-up rules in `src/media-delivery.ts`. Group mention policy is separate from direct-message policy. Voice transcription, when configured, uses OpenClaw's media-understanding runtime after message gating. Outbound media is handled in `src/outbound-media.ts`; `audioAsVoice` requests a voice job, while ordinary audio remains a file attachment. Preserve pending/unavailable status and file paths rather than claiming media reached the model when it did not.
+The extension consumes committed inbound events in `packages/openclaw-extension/src/native-monitor.ts`, prepares inbound media and sends attachments in `src/native-media.ts`, stores attachments through `src/attachment-store.ts`, and applies media/catch-up rules in `src/media-delivery.ts`. Group mention policy is separate from direct-message policy. Voice transcription, when configured, uses OpenClaw's media-understanding runtime after message gating. Outbound media is handled in `src/outbound-media.ts`; `audioAsVoice` requests a voice job, while ordinary audio remains a file attachment. Preserve pending/unavailable status and file paths rather than claiming media reached the model when it did not.
 
 ## Development and verification
 
@@ -171,6 +187,9 @@ cargo +1.93.1 clippy --workspace --all-targets --locked --manifest-path packages
 cargo +1.93.1 test --workspace --locked --manifest-path packages/native-client-rust/Cargo.toml
 bash scripts/generate-types.sh --check
 pnpm interfaces --check
+pnpm code-size
+pnpm lint
+pnpm format
 ```
 
 Use `pnpm generate-types` after changing exported Rust types. CI runs tests and builds independently on native x64/ARM64 Linux workers. Prefer CI or an already configured remote builder for release/image builds; do not require local cross-compilers. Build images with `pnpm build:image:amd64` or `pnpm build:image:arm64` on a suitable worker. Builds never authorize deployment. For end-to-end changes, test the built image and CLI against an isolated container in addition to unit tests. The public CLI entry point is `wx`; `pnpm cli` runs the local build. To offload builds or tests to a Boat sandbox, see `scripts/boat/boat.md`. To check something on a real macOS desktop without a Mac, see `scripts/revyl/revyl.md`.

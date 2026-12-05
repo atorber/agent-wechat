@@ -1,6 +1,7 @@
 //! Sticker sends retain one client identity, every acknowledgement and owned media.
 use super::*;
 use crate::{StickerSendRequest, StickerSendSource};
+use wechat_error::codes;
 use wechat_protocol::sticker_send as wire;
 #[derive(Serialize, Deserialize)]
 struct StickerSendPlan {
@@ -26,7 +27,7 @@ struct StickerSendPlan {
 impl Core {
     /// Send verified GIF, PNG, JPEG or WXGF sticker bytes in their original format.
     /// Acquire the canonical Saved original when no supported cached bytes exist.
-    pub fn send_sticker(
+    pub(crate) fn send_sticker(
         self: &Arc<Self>,
         account: &str,
         key: &str,
@@ -34,18 +35,20 @@ impl Core {
     ) -> Result<MediaJob> {
         ensure!(
             !key.is_empty() && key.len() <= 200 && !key.chars().any(char::is_control),
-            "invalid_idempotency_key"
+            codes::INVALID_IDEMPOTENCY_KEY
         );
         validate_destination(&request.thread_id)?;
         let hash = digest(&serde_json::to_vec(&request)?);
         ensure!(
             self.store.send_by_key(account, key).is_err(),
-            "idempotency_conflict"
+            codes::IDEMPOTENCY_CONFLICT
         );
         let key = format!("send:{key}");
         if let Some(row) = self.store.find_media_job(account, &key, &hash)? {
             return Ok(public_job(account, &row));
         }
+        // The sign-in check other sends run, before any work and the fence.
+        self.account_state(account)?;
         self.validate_sticker_send_membership(account, &request.source)?;
         let (source, original_url, product) = match &request.source {
             StickerSendSource::Saved { sticker_id } => {
@@ -89,7 +92,7 @@ impl Core {
             } => {
                 let asset = self
                     .indexed_pack_asset(account, pack_id, sticker_id, "original")
-                    .context("sticker_source_unavailable")?;
+                    .context(codes::STICKER_SOURCE_UNAVAILABLE)?;
                 let bytes = self.media_content(account, &asset.id)?.bytes;
                 let sticker = validate_send_bytes(&bytes, Some(sticker_id))?;
                 (
@@ -114,7 +117,7 @@ impl Core {
                 (content_id, source_md5, Some(source_id), xml)
             } else {
                 let StickerSendSource::Saved { sticker_id } = &request.source else {
-                    bail!("sticker_source_unavailable");
+                    bail!(codes::STICKER_SOURCE_UNAVAILABLE);
                 };
                 (sticker_id.to_ascii_lowercase(), None, None, String::new())
             };
@@ -177,14 +180,14 @@ impl Core {
                     .items
                     .iter()
                     .any(|item| &item.id == sticker_id),
-                "custom_sticker_not_found"
+                codes::CUSTOM_STICKER_NOT_FOUND
             ),
             StickerSendSource::Pack { pack_id, .. } => ensure!(
                 self.profile_reader_owned(account)?
                     .installed_sticker_packs()?
                     .iter()
                     .any(|pack| &pack.id == pack_id),
-                "sticker_pack_not_added"
+                codes::STICKER_PACK_NOT_ADDED
             ),
             StickerSendSource::Prepared { .. } => {}
         }
@@ -234,14 +237,14 @@ impl Core {
         if plan.server_id.is_some() {
             return self.finish_sticker_send(account, id, &plan);
         }
-        ensure!(!plan.submitted, "sticker_submission_needs_review");
+        ensure!(!plan.submitted, codes::STICKER_SUBMISSION_NEEDS_REVIEW);
         self.validate_sticker_send_membership(account, &plan.request.source)?;
         if plan.source_id.is_none() {
             self.phase_media(account, id, "downloading")?;
             let url = plan
                 .original_url
                 .as_deref()
-                .context("sticker_source_unavailable")?;
+                .context(codes::STICKER_SOURCE_UNAVAILABLE)?;
             crate::upstream::require_native(self.upstream.kind())?;
             let http = crate::upstream::public_media_http(&*self.upstream)?;
             let (bytes, _) = permit.transfer(self, account, || {
@@ -286,7 +289,7 @@ impl Core {
             })?;
             ensure!(
                 raw.len() <= 65536 && plan.replies.len() < 2050,
-                "sticker_receipt_limit"
+                codes::STICKER_RECEIPT_LIMIT
             );
             plan.replies.push(raw.clone());
             self.save_sticker_send_plan(account, id, &plan)?;
@@ -305,7 +308,7 @@ impl Core {
                     stage: "sticker_send",
                     code,
                 })
-                .context("sticker_send_rejected"));
+                .context(codes::STICKER_SEND_REJECTED));
             }
             let ack = wire::decode_sticker_send_acknowledgement(&raw, &chunk)?;
             self.resume_media_state(account, id, &plan.fence)?;
@@ -360,7 +363,7 @@ impl Core {
         let server = plan
             .server_id
             .as_deref()
-            .context("sticker_submission_needs_review")?;
+            .context(codes::STICKER_SUBMISSION_NEEDS_REVIEW)?;
         let source = self.project_accepted_media(
             account,
             &plan.request.thread_id,
@@ -381,6 +384,7 @@ impl Core {
             id: asset_id.clone(),
             account_id: account.into(),
             message_id: Some(message_id.clone()),
+            item_id: None,
             kind: MediaKind::Sticker,
             variant: MediaVariant::Original,
             actual_variant: Some(MediaVariant::Original),
@@ -466,7 +470,7 @@ impl Core {
             account,
             plan.source_id
                 .as_deref()
-                .context("sticker_source_unavailable")?,
+                .context(codes::STICKER_SOURCE_UNAVAILABLE)?,
         )?;
         let expected_md5 = plan.source_md5.as_deref().unwrap_or(&plan.content_id);
         let sticker = validate_send_bytes(&bytes, Some(expected_md5))?;
@@ -480,7 +484,7 @@ impl Core {
         Ok(chrono::Local
             .timestamp_opt(i64::from(plan.created_at), 0)
             .single()
-            .context("invalid_sticker_cache_month")?
+            .context(codes::INVALID_STICKER_CACHE_MONTH)?
             .format("%Y-%m")
             .to_string())
     }
@@ -556,15 +560,6 @@ impl Core {
         }
     }
 }
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 struct VerifiedSticker {
     id: String,
     image: wechat_media::ImageInspection,
@@ -574,16 +569,16 @@ struct VerifiedSticker {
 fn validate_send_bytes(bytes: &[u8], expected: Option<&str>) -> Result<VerifiedSticker> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= wechat_media::MAX_IMAGE_BYTES,
-        "unsupported_sticker_send_format"
+        codes::UNSUPPORTED_STICKER_SEND_FORMAT
     );
     let image = wechat_media::inspect_image(bytes)?;
     let extension = super::sticker_media::sticker_extension(&image.content_type)
-        .context("unsupported_sticker_send_format")?;
+        .context(codes::UNSUPPORTED_STICKER_SEND_FORMAT)?;
     use md5::Md5;
     let id = format!("{:x}", Md5::digest(bytes));
     ensure!(
         expected.is_none_or(|expected| expected.eq_ignore_ascii_case(&id)),
-        "media_integrity_failed"
+        codes::MEDIA_INTEGRITY_FAILED
     );
     Ok(VerifiedSticker {
         id,
@@ -597,16 +592,27 @@ fn sticker_xml(
     image: &wechat_media::ImageInspection,
     product: Option<&str>,
 ) -> String {
-    let wire_type = wire::sticker_wire_type(bytes);
-    let product = product
-        .map(|id| format!(" productid=\"{}\"", escape(id)))
-        .unwrap_or_default();
-    format!(
-        "<?xml version=\"1.0\"?><msg><emoji md5=\"{id}\" type=\"{wire_type}\" len=\"{}\" width=\"{}\" height=\"{}\"{product}/><gameext type=\"0\" content=\"0\"/></msg>",
-        bytes.len(),
-        image.width,
-        image.height
-    )
+    let wire_type = wire::sticker_wire_type(bytes).to_string();
+    let len = bytes.len().to_string();
+    let width = image.width.to_string();
+    let height = image.height.to_string();
+    let mut emoji_attrs = vec![
+        ("md5", id),
+        ("type", wire_type.as_str()),
+        ("len", len.as_str()),
+        ("width", width.as_str()),
+        ("height", height.as_str()),
+    ];
+    if let Some(product_id) = product {
+        emoji_attrs.push(("productid", product_id));
+    }
+    let mut w = crate::xml_writer::XmlWriter::new();
+    w.decl_1_0();
+    w.element("msg", &[], |w| {
+        w.empty_element("emoji", &emoji_attrs);
+        w.empty_element("gameext", &[("type", "0"), ("content", "0")]);
+    });
+    w.into_string()
 }
 
 #[cfg(test)]

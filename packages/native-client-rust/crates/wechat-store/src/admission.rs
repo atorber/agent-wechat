@@ -14,6 +14,7 @@
 //! whose admission went on to open the original is marked: its copy may be the
 //! only pre-open state, so only a successful admission removes it. One kept on
 //! purpose after a failed open is marked as retained and never removed.
+use crate::store_counts::Counted;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -40,6 +41,33 @@ struct Member {
     modified: SystemTime,
     #[cfg(unix)]
     changed: (i64, i64),
+    /// Content digest captured for `-shm` when remembering an admitted family so
+    /// delayed OS `mtime`/`ctime` flushes on memory-mapped `-shm` pages do not
+    /// trigger false tamper evictions when the bytes are unchanged.
+    shm_digest: Option<[u8; 32]>,
+}
+const MAX_SHM_DIGEST_BYTES: u64 = 4 * 1024 * 1024;
+fn hash_file(file: &File, expected_length: u64) -> Result<Option<[u8; 32]>> {
+    let mut input = file.try_clone()?;
+    input.seek(SeekFrom::Start(0))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut remaining = expected_length;
+    while remaining > 0 {
+        let wanted = remaining.min(buffer.len() as u64) as usize;
+        match input.read(&mut buffer[..wanted])? {
+            0 => return Ok(None),
+            n => {
+                hash.update(&buffer[..n]);
+                remaining -= n as u64;
+            }
+        }
+    }
+    let mut extra = [0u8; 1];
+    if input.read(&mut extra)? != 0 {
+        return Ok(None);
+    }
+    Ok(Some(hash.finalize().into()))
 }
 pub(crate) struct Family(BTreeMap<&'static str, Member>);
 fn member_path(path: &Path, suffix: &str) -> Result<PathBuf> {
@@ -83,12 +111,22 @@ impl Family {
                         use std::os::unix::fs::MetadataExt;
                         (metadata.ctime(), metadata.ctime_nsec())
                     },
+                    shm_digest: None,
                 },
             );
         }
         Ok(Self(members))
     }
-    fn unchanged(&self, path: &Path) -> Result<bool> {
+    fn read_remembered(path: &Path) -> Result<Self> {
+        let mut family = Self::read(path)?;
+        if let Some(shm) = family.0.get_mut("-shm") {
+            if shm.length <= MAX_SHM_DIGEST_BYTES {
+                shm.shm_digest = hash_file(&shm.file, shm.length)?;
+            }
+        }
+        Ok(family)
+    }
+    pub(crate) fn unchanged(&self, path: &Path) -> Result<bool> {
         let current = Self::read(path)?;
         if self.0.keys().ne(current.0.keys()) {
             return Ok(false);
@@ -97,12 +135,22 @@ impl Family {
             let after = &current.0[suffix];
             if !wechat_platform::same_path_file(&member_path(path, suffix)?, &before.file)?
                 || before.length != after.length
-                || before.modified != after.modified
             {
                 return Ok(false);
             }
+            let mut timestamp_changed = before.modified != after.modified;
             #[cfg(unix)]
             if before.changed != after.changed {
+                timestamp_changed = true;
+            }
+            if timestamp_changed {
+                if *suffix == "-shm" {
+                    if let Some(expected) = before.shm_digest {
+                        if hash_file(&after.file, after.length)? == Some(expected) {
+                            continue;
+                        }
+                    }
+                }
                 return Ok(false);
             }
         }
@@ -159,6 +207,9 @@ fn retain_recovery(original: &Path, parent: &Path) -> Result<PathBuf> {
     let path = original.join("database.sqlite");
     let family = Family::read(&path)?;
     let digest = family.digest(&path)?;
+    // Release open file handles inside `original` before renaming it: Windows
+    // `MoveFileExW` fails with ERROR_ACCESS_DENIED if any child file is open.
+    drop(family);
     let destination = parent.join(format!(".sqlite-recovery-{digest}"));
     if destination.try_exists()? {
         ensure!(
@@ -224,15 +275,17 @@ fn sweep_scratch(parent: &Path, before_copy: bool) {
         }
     }
 }
-fn connect(path: &Path) -> Result<Connection> {
+fn connect(path: &Path, counted: &Counted) -> Result<Connection> {
     // Never create a missing original after admission, and never follow a final
     // link that appeared between validation and SQLite's own open.
-    Ok(Connection::open_with_flags(
+    let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?)
+    )?;
+    counted.attach(&db);
+    Ok(db)
 }
 fn check(db: &Connection) -> Result<()> {
     let mut query = db.prepare("PRAGMA quick_check")?;
@@ -248,12 +301,51 @@ fn check(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Restore ownership on Windows SQLite companion files (`-wal`, `-shm`, `-journal`)
+/// that an earlier elevated process created with `BUILTIN\Administrators` as owner
+/// while inheriting this user's private ACL. Never touches the main database file,
+/// non-regular files, links, or files with broader ACLs.
+pub(crate) fn reclaim_companions(path: &Path) -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    if !wechat_platform::private_path(path).unwrap_or(false) {
+        return Ok(());
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let name = member_path(path, suffix)?;
+        match fs::symlink_metadata(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_file() || wechat_platform::is_link(&meta) => continue,
+            Ok(_) => {}
+        }
+        match wechat_platform::reclaim_admin_owned_private_file(&name) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "cannot restore owner of database companion {}; existing files preserved",
+                        name.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn open_prepared<T>(
     path: &Path,
+    counted: &Counted,
     cache: Option<&AdmissionCache>,
     current: i64,
     prepare: impl Fn(&mut Connection) -> Result<T>,
 ) -> Result<(Connection, T)> {
+    // Prevent elevated Windows runs from stamping newly created SQLite companions
+    // (`-wal`, `-shm`, `-journal`) with BUILTIN\Administrators as owner.
+    let default_owner_ok = wechat_platform::use_current_user_default_owner().is_ok();
     // Permission failures should be rejected before SQLite can recover or clean
     // companions. This check opens a handle without writing any source bytes.
     let permission_probe = wechat_platform::OpenOptions::new()
@@ -273,14 +365,18 @@ pub(crate) fn open_prepared<T>(
         .transpose()?
         .unwrap_or(false)
     {
-        let mut db = connect(path)?;
+        let mut db = connect(path, counted)?;
         let value = prepare(&mut db)?;
+        if !default_owner_ok {
+            let _ = reclaim_companions(path);
+        }
         return Ok((db, value));
     }
+    reclaim_companions(path)?;
     let family = Family::read(path)?;
     let parent = path.parent().context("database needs a parent")?;
     if family.settled(current)? {
-        let mut db = connect(path)?;
+        let mut db = connect(path, counted)?;
         check(&db).map_err(|error| {
             anyhow::anyhow!(
                 "cannot validate {}: {error}; existing database and companions preserved",
@@ -288,6 +384,9 @@ pub(crate) fn open_prepared<T>(
             )
         })?;
         let value = prepare(&mut db)?;
+        if !default_owner_ok {
+            let _ = reclaim_companions(path);
+        }
         sweep_scratch(parent, false);
         return Ok((db, value));
     }
@@ -322,7 +421,7 @@ pub(crate) fn open_prepared<T>(
     })()
     .map_err(space_hint(path, needed))?;
     let validate = || -> Result<()> {
-        let mut db = connect(&probe)?;
+        let mut db = connect(&probe, counted)?;
         check(&db)?;
         prepare(&mut db)?;
         check(&db)?;
@@ -353,11 +452,19 @@ pub(crate) fn open_prepared<T>(
     );
     // From here the original can change. If this process stops, the copy above
     // is kept until an admission of this database succeeds.
-    File::create(scratch.path().join(OPENING))?;
+    wechat_platform::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(scratch.path().join(OPENING))?;
     wechat_platform::sync_dir(scratch.path())?;
     let opened = (|| -> Result<(Connection, T)> {
-        let mut db = connect(path)?;
+        let mut db = connect(path, counted)?;
         let value = prepare(&mut db)?;
+        if !default_owner_ok {
+            let _ = reclaim_companions(path);
+        }
         Ok((db, value))
     })();
     match opened {
@@ -376,7 +483,12 @@ pub(crate) fn open_prepared<T>(
                     Err(_) => {
                         // Best effort: without this marker, the opening marker
                         // still keeps the directory until an admission succeeds.
-                        let _ = File::create(scratch.path().join(RETAINED));
+                        let _ = wechat_platform::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(scratch.path().join(RETAINED));
                         let recovery = scratch.keep();
                         return Err(error.context(format!("database admission failed; unpublished pre-open recovery family retained at {}",recovery.join("original").display())));
                     }
@@ -420,7 +532,10 @@ pub(crate) fn remember(cache: &mut AdmissionCache, path: &Path) -> Result<()> {
     if cache.len() >= 64 && !cache.contains_key(path) {
         cache.pop_first();
     }
-    cache.insert(path.to_owned(), Family::read(path)?);
+    if wechat_platform::use_current_user_default_owner().is_err() {
+        reclaim_companions(path)?;
+    }
+    cache.insert(path.to_owned(), Family::read_remembered(path)?);
     Ok(())
 }
 
@@ -438,6 +553,10 @@ pub struct DatabaseMemberInspection {
     pub is_regular_file: bool,
     /// True when the file passes the platform owner-only privacy check.
     pub private: bool,
+    /// True on Windows when this regular file has a private user-only ACL
+    /// while owned by `BUILTIN\Administrators` (from an elevated run).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admin_owned_private: bool,
     /// Leading header bytes formatted as lowercase hex (at most 100 bytes, no table rows).
     pub header_hex: String,
     /// Read error if the file metadata or leading bytes could not be read.
@@ -511,6 +630,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 ///
 /// Never opens any file for writing, never takes `owner.lock`, never invokes SQLite
 /// (so no `-shm` is created or modified), and never creates or removes scratch directories.
+#[expect(clippy::too_many_lines)]
 pub fn inspect_readonly(path: &Path, supported_schema_version: i64) -> DatabaseInspection {
     let mut members = Vec::new();
     let mut family_map = BTreeMap::new();
@@ -535,6 +655,7 @@ pub fn inspect_readonly(path: &Path, supported_schema_version: i64) -> DatabaseI
                     is_link: false,
                     is_regular_file: false,
                     private: false,
+                    admin_owned_private: false,
                     header_hex: String::new(),
                     read_error: Some(e.to_string()),
                 });
@@ -550,6 +671,9 @@ pub fn inspect_readonly(path: &Path, supported_schema_version: i64) -> DatabaseI
         let is_link = wechat_platform::is_link(&meta);
         let is_regular_file = meta.is_file() && !is_link;
         let private = !is_link && wechat_platform::private_path(&name).unwrap_or(false);
+        let admin_owned_private = is_regular_file
+            && !private
+            && wechat_platform::is_admin_owned_private_path(&name).unwrap_or(false);
         let length = meta.len();
         if !is_regular_file {
             members.push(DatabaseMemberInspection {
@@ -558,6 +682,7 @@ pub fn inspect_readonly(path: &Path, supported_schema_version: i64) -> DatabaseI
                 is_link,
                 is_regular_file: false,
                 private,
+                admin_owned_private: false,
                 header_hex: String::new(),
                 read_error: Some(if is_link {
                     "path is a symlink or reparse point".into()
@@ -613,6 +738,7 @@ pub fn inspect_readonly(path: &Path, supported_schema_version: i64) -> DatabaseI
                     is_link,
                     is_regular_file: true,
                     private,
+                    admin_owned_private,
                     header_hex: hex_encode(&buf[..preview_len]),
                     read_error: read_error.clone(),
                 });
@@ -628,6 +754,7 @@ pub fn inspect_readonly(path: &Path, supported_schema_version: i64) -> DatabaseI
                             modified,
                             #[cfg(unix)]
                             changed,
+                            shm_digest: None,
                         },
                     );
                 }
@@ -639,6 +766,7 @@ pub fn inspect_readonly(path: &Path, supported_schema_version: i64) -> DatabaseI
                     is_link,
                     is_regular_file: true,
                     private,
+                    admin_owned_private,
                     header_hex: String::new(),
                     read_error: Some(e.to_string()),
                 });
@@ -778,7 +906,16 @@ pub fn read_accounts_immutable(registry_path: &Path) -> Result<Vec<crate::Accoun
         meta.is_file() && !wechat_platform::is_link(&meta),
         "registry must be a regular file"
     );
-    let uri = sqlite_immutable_uri(registry_path)?;
+    // Resolve ancestor symlinks (such as `/var -> /private/var` on macOS) so
+    // `SQLITE_OPEN_NOFOLLOW` checks only the final database path component.
+    let parent = match registry_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => fs::canonicalize(parent)?,
+        _ => fs::canonicalize(".")?,
+    };
+    let file_name = registry_path
+        .file_name()
+        .context("database path needs a filename")?;
+    let uri = sqlite_immutable_uri(&parent.join(file_name))?;
     let db = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -821,7 +958,13 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    fn counted() -> Counted {
+        Counted::new(Default::default(), crate::Database::Control)
+    }
+
     fn database(directory: &Path, version: i64) -> PathBuf {
+        let _ = wechat_platform::use_current_user_default_owner();
+        let directory = fs::canonicalize(directory).unwrap();
         let path = directory.join("store.sqlite");
         private(&path, b"");
         let db = Connection::open(&path).unwrap();
@@ -857,7 +1000,7 @@ mod tests {
     /// opened in place, twice when a copy was validated first.
     fn open(path: &Path, current: i64) -> Result<usize> {
         let runs = Cell::new(0);
-        let (db, ()) = open_prepared(path, None, current, |db| {
+        let (db, ()) = open_prepared(path, &counted(), None, current, |db| {
             runs.set(runs.get() + 1);
             db.pragma_update(None, "user_version", current)?;
             Ok(())
@@ -869,7 +1012,7 @@ mod tests {
 
     #[test]
     fn current_database_without_companions_opens_in_place_and_others_are_copied_first() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = wechat_platform::private_tempdir("store-admission-").unwrap();
         let path = database(temp.path(), 3);
         // An earlier schema version is migrated on a copy before the original.
         assert_eq!(open(&path, 4).unwrap(), 2);
@@ -901,7 +1044,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_current_database_is_refused_in_place_without_being_changed() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = wechat_platform::private_tempdir("store-corrupt-").unwrap();
         let path = database(temp.path(), 4);
         let mut bytes = fs::read(&path).unwrap();
         assert!(Family::read(&path).unwrap().settled(4).unwrap());
@@ -910,7 +1053,7 @@ mod tests {
         bytes[page..page + 64].fill(0xff);
         private(&path, &bytes);
         assert!(Family::read(&path).unwrap().settled(4).unwrap());
-        let error = open_prepared(&path, None, 4, |_| Ok(()))
+        let error = open_prepared(&path, &counted(), None, 4, |_| Ok(()))
             .err()
             .unwrap()
             .to_string();
@@ -924,7 +1067,7 @@ mod tests {
 
     #[test]
     fn copying_again_first_removes_leftovers_even_when_admission_then_fails() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = wechat_platform::private_tempdir("store-leftovers-").unwrap();
         let path = database(temp.path(), 4);
         // Stopped before opening the original: only copies of an unchanged family.
         let stale = temp.path().join(format!("{SCRATCH}interrupted"));
@@ -955,7 +1098,7 @@ mod tests {
         // The opening marker is written before the original is opened.
         fs::remove_file(&wal).unwrap();
         let runs = Cell::new(0);
-        open_prepared(&path, None, 5, |db| {
+        open_prepared(&path, &counted(), None, 5, |db| {
             runs.set(runs.get() + 1);
             let marked = scratch(temp.path())
                 .iter()
@@ -998,7 +1141,7 @@ mod tests {
 
     #[test]
     fn leftovers_of_an_interrupted_admission_are_removed_and_a_kept_copy_stays() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = wechat_platform::private_tempdir("store-interrupted-").unwrap();
         let path = database(temp.path(), 4);
         let stale = temp.path().join(format!("{SCRATCH}interrupted"));
         fs::create_dir_all(stale.join("original")).unwrap();
@@ -1014,10 +1157,12 @@ mod tests {
         fs::write(temp.path().join(format!("{SCRATCH}file")), b"").unwrap();
 
         // A refused open in place removes nothing.
-        assert!(open_prepared(&path, None, 4, |_| -> Result<()> {
-            anyhow::bail!("refused")
-        })
-        .is_err());
+        assert!(
+            open_prepared(&path, &counted(), None, 4, |_| -> Result<()> {
+                anyhow::bail!("refused")
+            })
+            .is_err()
+        );
         assert_eq!(scratch(temp.path()).len(), 3);
 
         for current in [4, 5] {
@@ -1145,6 +1290,151 @@ mod tests {
         assert_eq!(
             normalize_uri_path(r"\\?\UNC\server\share\registry.sqlite", true),
             "file://server/share/registry.sqlite?immutable=1"
+        );
+    }
+
+    #[test]
+    fn remembered_shm_tolerates_timestamp_flush_but_rejects_byte_tamper() {
+        use std::io::Write;
+        let temp = wechat_platform::private_tempdir("store-shm-digest-").unwrap();
+        let path = database(temp.path(), 4);
+        let shm = member_path(&path, "-shm").unwrap();
+        private(&shm, &[0x11; 32768]);
+
+        let mut cache = AdmissionCache::new();
+        remember(&mut cache, &path).unwrap();
+        let known = cache.get(&path).unwrap();
+        assert!(known.unchanged(&path).unwrap());
+
+        // Simulating a delayed OS flush that advances mtime/ctime with identical bytes.
+        let future = filetime::FileTime::from_unix_time(2_000_000_000, 0);
+        filetime::set_file_mtime(&shm, future).unwrap();
+        assert!(known.unchanged(&path).unwrap());
+
+        // Changing a single byte of -shm must still be detected immediately.
+        let mut f = fs::OpenOptions::new().write(true).open(&shm).unwrap();
+        f.write_all(&[0x22]).unwrap();
+        drop(f);
+        filetime::set_file_mtime(&shm, filetime::FileTime::from_unix_time(2_000_000_001, 0))
+            .unwrap();
+        assert!(!known.unchanged(&path).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_elevated_wal_companions_are_owned_by_user_and_existing_admin_companions_reclaim() {
+        let root = wechat_platform::private_tempdir("store-wal-owner-").unwrap();
+        let store = std::sync::Arc::new(crate::Store::open(&root.path().join("data")).unwrap());
+        store.create_account("one").unwrap();
+        store.put_runtime("one", "k", b"v").unwrap();
+        let snap = store.read_snapshot("one").unwrap();
+        let registry = root.path().join("data/registry.sqlite");
+        let control = root.path().join("data/accounts/one/agent/control.sqlite");
+        for db in [&registry, &control] {
+            for suffix in ["", "-wal", "-shm"] {
+                let member = member_path(db, suffix).unwrap();
+                assert!(
+                    member.exists(),
+                    "expected {} to exist while WAL snapshot is active",
+                    member.display()
+                );
+                assert!(
+                    wechat_platform::private_path(&member).unwrap(),
+                    "expected {} to be owned by current user",
+                    member.display()
+                );
+            }
+        }
+        drop(snap);
+        drop(store);
+
+        if !wechat_platform::is_elevated().unwrap() {
+            return;
+        }
+
+        // Create a WAL database with uncheckpointed committed frames preserved on disk.
+        let dir = wechat_platform::private_tempdir("store-reclaim-").unwrap();
+        let db_path = database(dir.path(), 4);
+        let live = Connection::open(&db_path).unwrap();
+        live.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES('from-wal');",
+        )
+        .unwrap();
+        let live_wal = member_path(&db_path, "-wal").unwrap();
+        let live_shm = member_path(&db_path, "-shm").unwrap();
+        let wal_bytes = fs::read(&live_wal).unwrap();
+        let shm_bytes = fs::read(&live_shm).unwrap();
+        let main_bytes = fs::read(&db_path).unwrap();
+        drop(live);
+
+        // Recreate a pre-fix crashed WAL family whose -wal/-shm are owned by BUILTIN\Administrators
+        // while keeping the inherited private {SYSTEM, CurrentUser} DACL.
+        let frozen_dir = wechat_platform::private_tempdir("store-frozen-").unwrap();
+        let frozen = frozen_dir.path().join("store.sqlite");
+        private(&frozen, &main_bytes);
+        let frozen_wal = member_path(&frozen, "-wal").unwrap();
+        let frozen_shm = member_path(&frozen, "-shm").unwrap();
+        private(&frozen_wal, &wal_bytes);
+        private(&frozen_shm, &shm_bytes);
+
+        for companion in [&frozen_wal, &frozen_shm] {
+            let status = std::process::Command::new("icacls.exe")
+                .arg(companion)
+                .args(["/setowner", "*S-1-5-32-544"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "icacls /setowner failed");
+            assert!(!wechat_platform::private_path(companion).unwrap());
+            assert!(wechat_platform::is_admin_owned_private_path(companion).unwrap());
+        }
+
+        // Read-only inspection detects admin_owned_private without mutating owners.
+        let inspection = inspect_readonly(&frozen, 4);
+        for suffix in ["-wal", "-shm"] {
+            let m = inspection
+                .members
+                .iter()
+                .find(|m| m.suffix == suffix)
+                .unwrap();
+            assert!(!m.private);
+            assert!(m.admin_owned_private);
+        }
+        assert!(!wechat_platform::private_path(&frozen_wal).unwrap());
+
+        // Startup admission reclaims ownership back to the current user and replays the WAL.
+        let (db, ()) = open_prepared(&frozen, &counted(), None, 4, |_| Ok(())).unwrap();
+        let values: Vec<String> = db
+            .prepare("SELECT value FROM t ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(values, vec!["kept", "from-wal"]);
+        drop(db);
+
+        // Broad-ACL companion owned by BUILTIN\Administrators must STILL be refused.
+        let bad_wal = member_path(&frozen, "-wal").unwrap();
+        private(&bad_wal, &[]);
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&bad_wal)
+            .args(["/setowner", "*S-1-5-32-544"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&bad_wal)
+            .args(["/grant", "*S-1-1-0:R"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = open_prepared(&frozen, &counted(), None, 4, |_| Ok(()))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("database family must be private and stable"),
+            "{err}"
         );
     }
 }

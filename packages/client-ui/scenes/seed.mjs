@@ -37,11 +37,7 @@ export function seeder(stack) {
     },
     /** Signs an account in the way a person does: scan the QR code, then approve on the phone. */
     async signIn(account = ACCOUNT) {
-      const operation = await client.login(
-        account.id,
-        { strategy: "auto", timeoutSeconds: 900, qrRefresh: { mode: "auto", maxRefreshes: 3 } },
-        key("login"),
-      );
+      const operation = await client.login(account.id, { strategy: "auto", timeoutSeconds: 900, qrRefresh: { mode: "auto", maxRefreshes: 3 } }, key("login"));
       await until(
         "the sign-in QR code",
         () => client.operation(account.id, operation.id),
@@ -99,6 +95,26 @@ export function seeder(stack) {
         }
       }
     },
+    /**
+     * Has the hub download the thumbnails of a forwarded chat history's images and videos, as
+     * the viewer would on opening it, so the viewer finds them cached.
+     */
+    async warmChatHistory(messageId) {
+      const message = await client.message(ACCOUNT.id, messageId);
+      for (const item of message.chatHistory?.items ?? []) {
+        if (!["image", "video"].includes(item.kind)) continue;
+        const { items } = await client.chatHistoryItemMedia(ACCOUNT.id, messageId, item.id);
+        for (const asset of items.filter((each) => each.variant === "thumbnail" && each.state === "pending")) {
+          const job = await client.transferChatHistoryItemMedia(ACCOUNT.id, item.id, { messageId, assetId: asset.id, quality: asset.variant });
+          const done = await until(
+            "the thumbnail to download",
+            () => client.job(ACCOUNT.id, job.id),
+            (current) => ["available", "accepted", "failed", "cancelled", "needs_review", "partial", "expired", "unsupported"].includes(current.state),
+          );
+          if (done.state !== "available") throw new Error(`Thumbnail download ${done.state}`);
+        }
+      }
+    },
     /** Moves the simulator clock, which stamps every message created afterwards. */
     advance: (seconds) => stack.control({ op: "advance", seconds }),
     /**
@@ -110,17 +126,18 @@ export function seeder(stack) {
      * Makes the simulator refuse the account's saved sign-ins with a synthetic
      * service `code`; `null` clears it. QR sign-ins still work.
      */
-    refuseSavedLogin: (account, code) =>
-      stack.control({ op: "saved_login_fault", account: account.id, code }),
+    refuseSavedLogin: (account, code) => stack.control({ op: "saved_login_fault", account: account.id, code }),
     /**
      * A message from a contact; `self` makes it a message from the account itself. In a
      * group, `sender` names the contact who speaks.
      */
     inbound: (peer, body, { self = false, notify = true, sender } = {}) =>
       stack.control({ op: "inbound", account: ACCOUNT.id, peer, body, self_sent: self, notify, sender }),
-    /** An image, file, video, voice note or sticker from a contact, or from `sender` in a group. */
-    media: (peer, kind, { sender } = {}) =>
-      stack.control({ op: "receive_media", account: ACCOUNT.id, peer, kind, sender }),
+    /**
+     * An image, file, video, voice note, sticker or forwarded chat history (`chat_history`) from
+     * a contact, or from `sender` in a group.
+     */
+    media: (peer, kind, { sender } = {}) => stack.control({ op: "receive_media", account: ACCOUNT.id, peer, kind, sender }),
     /** Creates a group and returns its conversation ID. */
     async createGroup(name, members) {
       const operation = await client.createGroup(ACCOUNT.id, { name, members }, key("group"));

@@ -135,7 +135,7 @@ fn encrypted_catalog_and_library_reads_expose_the_same_classification_without_wr
     );
     assert_eq!(
         groups,
-        classifications(&core.groups("one", &list_query).unwrap())
+        classifications(&core.profile_groups("one", &list_query).unwrap())
     );
     assert_eq!(
         members,
@@ -249,9 +249,9 @@ fn current_metadata_changes_are_visible_and_continuation_tombstones_omit_classif
             },
         )
         .unwrap();
-    assert_eq!(first["items"][0]["id"], "filehelper");
+    assert_eq!(first["items"][0]["id"], "gh_synthetic");
     let cursor = first["nextCursor"].as_str().unwrap().to_owned();
-    contact.execute_batch("DELETE FROM contact WHERE username='gh_synthetic'; DELETE FROM biz_info WHERE username='gh_synthetic'").unwrap();
+    contact.execute_batch("DELETE FROM contact WHERE username IN ('filehelper','gh_synthetic'); DELETE FROM biz_info WHERE username IN ('filehelper','gh_synthetic')").unwrap();
     let second = core
         .catalog_page(
             "one",
@@ -264,7 +264,7 @@ fn current_metadata_changes_are_visible_and_continuation_tombstones_omit_classif
             },
         )
         .unwrap();
-    assert_eq!(second["items"][0]["id"], "gh_synthetic");
+    assert_eq!(second["items"][0]["id"], "filehelper");
     assert_eq!(second["items"][0]["deleted"], true);
     assert!(second["items"][0].get("classification").is_none());
     assert_eq!(

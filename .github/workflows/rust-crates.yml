@@ -7,10 +7,29 @@ on:
       - 'packages/rust-crates/**'
       - '.changeset/**'
       - 'rust-toolchain.toml'
+      - 'scripts/ci/cache-key*.py'
       - 'scripts/release/crates*'
       - 'scripts/release/sync-version.mjs'
+      - '.github/actions/rust-cache/**'
       - '.github/workflows/rust-crates.yml'
       - '.github/workflows/native-release.yml'
+  # PR runs only read the Rust cache, so main fills it when the dependency set,
+  # compiler or this workflow changes. The weekly run renews entries GitHub
+  # deletes after seven days unread.
+  push:
+    branches: [main]
+    paths:
+      - 'packages/native-client-rust/Cargo.lock'
+      - 'packages/native-client-rust/Cargo.toml'
+      - 'packages/native-client-rust/crates/*/Cargo.toml'
+      - 'packages/native-client-rust/**/.cargo/config*'
+      - 'rust-toolchain.toml'
+      - '.cargo/config*'
+      - 'scripts/ci/cache-key*.py'
+      - '.github/actions/rust-cache/**'
+      - '.github/workflows/rust-crates.yml'
+  schedule:
+    - cron: '53 10 * * 0'
   workflow_call:
     inputs:
       version:
@@ -25,22 +44,43 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: rust-crates-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Debug assertions remain enabled; omitting debug symbols cuts cache size and
+  # speeds up linking across the multiple feature combinations checked below.
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
 jobs:
   package:
+    # Version Packages commits only bump versions (ignored by cache-key.py); skip
+    # standalone cache-warming pushes on main while still running when called by
+    # native-release.yml with an explicit version input.
+    if: inputs.version != '' || github.event_name != 'push' || (!startsWith(github.event.head_commit.message, 'Version Packages') && !contains(github.event.head_commit.message, 'changeset-release/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Identify native build dependencies
+        id: cache-key
+        run: python scripts/ci/cache-key.py rust --github-output
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
       - uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-cache
         with:
-          workspaces: packages/native-client-rust -> target
-          key: rust-library-packages
+          key-prefix: rust-library-packages-v2-${{ steps.rust.outputs.cachekey }}-debug${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_PROFILE_TEST_DEBUG }}
+          lockfile-hash: ${{ steps.cache-key.outputs.rust }}
+          shared-key: true
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Check publication boundaries and package recovery
         run: node --test scripts/release/crates.test.mjs
       - name: Build all five distributable source packages
@@ -49,8 +89,8 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
       - name: Build public examples from the libraries
         run: |
-          if cargo tree --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --no-default-features --features pure-rust-crypto | grep -i openssl; then
-            echo "Unexpected OpenSSL dependency under pure-rust-crypto" >&2
+          if cargo tree --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol | grep -i openssl; then
+            echo "Unexpected OpenSSL dependency in wechat-protocol" >&2
             exit 1
           fi
           if cargo tree --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-calls | grep -i openssl; then
@@ -58,13 +98,10 @@ jobs:
             exit 1
           fi
           cargo check --examples --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol -p wechat-profile -p wechat-calls
-          cargo check --examples --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --no-default-features --features openssl-crypto
           cargo check --examples --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --no-default-features --features pure-rust-crypto
           cargo test --doc --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol -p wechat-profile -p wechat-calls
           cargo test --doc --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --no-default-features --features pure-rust-crypto
-          cargo test --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --no-default-features --features openssl-crypto
           cargo test --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --no-default-features --features pure-rust-crypto
-          cargo test --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-protocol --features pure-rust-crypto -- parity_tests
           cargo test --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-calls
           cargo run --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-calls --no-default-features --example portable_mix
           cargo run --locked --manifest-path packages/native-client-rust/Cargo.toml -p wechat-calls --no-default-features --features native-opus --example tone_roundtrip
@@ -77,7 +114,9 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name != 'pull_request'
+    # Inside a reusable workflow, github.event_name is the caller's event (push
+    # or workflow_dispatch), so gate publishing on the required version input.
+    if: inputs.version != ''
     needs: package
     environment: native-release
     runs-on: ubuntu-24.04
@@ -87,16 +126,22 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
+      - name: Identify native build dependencies
+        id: cache-key
+        run: python scripts/ci/cache-key.py rust --github-output
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
       - uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-cache
         with:
-          workspaces: packages/native-client-rust -> target
-          key: rust-library-packages
+          key-prefix: rust-library-packages-v2-${{ steps.rust.outputs.cachekey }}-debug${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_PROFILE_TEST_DEBUG }}
+          lockfile-hash: ${{ steps.cache-key.outputs.rust }}
+          shared-key: true
+          save-if: false
       - uses: actions/download-artifact@v8
         with:
           name: rust-library-packages

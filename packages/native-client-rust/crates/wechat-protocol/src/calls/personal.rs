@@ -611,6 +611,20 @@ pub fn exit_remote(
     ensure!(sdk_task != 0, "Missing call task");
     exit_with_wire(inputs, room, reason.wire(), talk_success, sdk_task)
 }
+/// Prepare the callee's ring-timeout Cloud Exit3380: wire reason 4 with
+/// `talk_fail` set, as the official client sends when an ACKed, unanswered
+/// direct offer reaches its ring limit (AcceptTimeout). It is not Reject and
+/// carries no ACK update. The owner ends locally without waiting for its reply.
+pub fn exit_accept_timeout(
+    inputs: &VoiceInputs<'_>,
+    room: VoiceRoom,
+    sdk_task: u32,
+) -> Result<CloudRequest> {
+    inputs.checked()?;
+    room.validate()?;
+    ensure!(sdk_task != 0, "Missing call task");
+    exit_with_wire(inputs, room, 4, false, sdk_task)
+}
 fn exit_with_wire(
     inputs: &VoiceInputs<'_>,
     room: VoiceRoom,
@@ -633,33 +647,6 @@ fn exit_with_wire(
         CallOperation::Exit,
         body,
     ))
-}
-
-/// Wrap an inner Cloud request using its separate app BaseRequest. This returns
-/// IlinkRequestInfo bytes, not host CommonRequest or a packed app-task frame.
-pub fn cloud_request_info(request: &CloudRequest, cloud_base: &[u8]) -> Result<Vec<u8>> {
-    let operation = request.operation()?;
-    let base = fields(cloud_base)?;
-    required_u64(&base, 1)?;
-    ensure!(
-        required_bytes(&base, 2)?.len() <= 128,
-        "Cloud device identity too large"
-    );
-    let signed = required_u64(&base, 3)? as i64;
-    i32::try_from(signed)?;
-    let body = request
-        .body
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Missing Cloud call body"))?;
-    let cloud = message(&[p::bytes(1, cloud_base), p::bytes(2, body)])?;
-    message(&[
-        p::uint(1, u64::from(operation.command_id())),
-        p::bytes(2, operation.path().as_bytes()),
-        p::bytes(3, &cloud),
-        p::uint(5, 1),
-        p::uint(6, 1),
-        p::uint(7, 1),
-    ])
 }
 
 /// Raw caller response, distinct from the callee Join response. Decode after
@@ -994,5 +981,48 @@ mod tests {
         let voice_outer = fields(voice_req.body()).unwrap();
         let voice_inner = fields(required_bytes(&voice_outer, 1).unwrap()).unwrap();
         assert_eq!(required_u64(&voice_inner, 13).unwrap(), 1);
+    }
+
+    #[test]
+    fn accept_timeout_exit_matches_hand_encoded_exit_req() {
+        let sdk = [0x08, 0x05, 0x12, 0x01, b'v'];
+        let group = [
+            0x0a, 0x06, b'w', b'e', b'c', b'h', b'a', b't', 0x10, 0x00, 0x1a, 0x07, b'v', b'o',
+            b'i', b'p', b'-', b'2', b'p', 0x22, 0x00, 0x28, 0x01, 0x32, 0x00, 0x38, 0x00,
+        ];
+        let inputs = VoiceInputs {
+            sdk: &sdk,
+            group: &group,
+            device: &[],
+            engine_capability: &[8, 1],
+            channel_capability: &[8, 2],
+            network_type: 4,
+            video_length: 0,
+            video_ratio: 0,
+            sim_type: 0,
+            nics: &[],
+        };
+        let room = VoiceRoom {
+            room: 0x1234,
+            room_key: 300,
+            own_member: 1,
+        };
+        // Written by hand from the official ExitReq field order (1 sdkinfo,
+        // 2 group_info, 3 roomid, 4 roomkey, 5 memberid, 6 reason, 7 net_type,
+        // 8 talk_fail) with the callee AcceptTimeout values: reason 4 and
+        // talk_fail 1. Room 0x1234 and key 300 are two-byte varints.
+        let expected = [
+            &[0x0a, 0x05][..],
+            &sdk,
+            &[0x12, 0x1b],
+            &group,
+            &[0x18, 0xb4, 0x24, 0x20, 0xac, 0x02, 0x28, 0x01],
+            &[0x30, 0x04, 0x38, 0x04, 0x40, 0x01],
+        ]
+        .concat();
+        let request = exit_accept_timeout(&inputs, room, 9).unwrap();
+        assert_eq!(request.command_id, Some(3380));
+        assert_eq!(request.body.as_deref(), Some(expected.as_slice()));
+        assert!(exit_accept_timeout(&inputs, room, 0).is_err());
     }
 }

@@ -1308,6 +1308,94 @@ poiId: string | null,
  * as sent.
  */
 coordinateSystem: LocationCoordinateSystem, };
+export type ChatHistoryItemKind = "text" | "image" | "voice" | "video" | "link" | "location" | "music" | "file" | "contact_card" | "chat_history" | "mini_program" | "note" | "channels" | "channels_live" | "sticker" | "other";
+export type ChatHistoryUnavailable = "depth_limit" | "unreadable";
+export type ChatHistoryItem = {
+/**
+ * Item ID within this message: the item's position at each level, counted from 0 and joined
+ * with underscores, so `3_0` is the first item of the history nested as item `3`. The official
+ * client numbers items the same way. It stays the same for the message. Pass it back
+ * unchanged to routes that take an item ID.
+ */
+id: string,
+/**
+ * What the item is, read from `dataType`.
+ */
+kind: ChatHistoryItemKind,
+/**
+ * WeChat's numeric item type, such as 1 text, 2 image, 4 video, 8 file and 17 chat history.
+ * Omitted when the item has none.
+ */
+dataType?: number,
+/**
+ * Display name of the original sender, as saved in the history. Omitted when there is none.
+ */
+senderName?: string,
+/**
+ * ID of the original sender, when the history saved one. Omitted otherwise.
+ */
+senderId?: string,
+/**
+ * When the original message was sent, as an RFC 3339 time. Omitted when the history did not
+ * save it.
+ */
+sentAt?: string,
+/**
+ * The send time as the sender's client wrote it, such as `2026-01-01 12:00`, in that
+ * client's time zone. Omitted when there is none.
+ */
+sentAtText?: string,
+/**
+ * Item title, such as a file's name or a link's or nested history's title. Omitted when there
+ * is none. Text over 64 KiB is cut.
+ */
+title?: string,
+/**
+ * Item text: a text message's content, or a description for other items. Omitted when there
+ * is none. Text over 64 KiB is cut.
+ */
+text?: string,
+/**
+ * File extension the sender gave, such as `pdf` or `mp4`. Omitted when there is none.
+ */
+fileExtension?: string,
+/**
+ * Size in bytes the sender advertised for the item's file. Omitted when there is none, which
+ * does not mean the file is empty.
+ */
+advertisedByteLength?: bigint,
+/**
+ * Length of a video item in seconds. Omitted for other items and when there is none.
+ */
+durationSeconds?: number,
+/**
+ * Address a link item opens, when it is an http or https address. Omitted otherwise.
+ */
+url?: string,
+/**
+ * Items of a nested chat history, in order. Omitted for other items and when the nested
+ * history could not be read; `unavailable` then says why.
+ */
+items?: Array<ChatHistoryItem>,
+/**
+ * Why a nested history has no `items`. Omitted otherwise.
+ */
+unavailable?: ChatHistoryUnavailable, };
+export type ChatHistory = {
+/**
+ * Title the sender's client gave the history, such as `Chat history of Alice and Bob`. Null
+ * when it has none.
+ */
+title: string | null,
+/**
+ * The forwarded messages in order. A nested history's messages are inside its item.
+ */
+items: Array<ChatHistoryItem>,
+/**
+ * True when limits left items out: at most 500 items are read across all levels, at most
+ * 256 KiB of item text, and at most 1 MiB of XML per level and 2 MiB in all.
+ */
+truncated: boolean, };
 export type ContactCardKind = "personal" | "official_account" | "wecom" | "customer_support" | "photo_account";
 export type CallMedia = "video" | "voice" | "unknown";
 export type CallOutcome = "connected" | "not_connected" | "canceled" | "canceled_by_peer" | "declined" | "declined_by_peer" | "busy" | "busy_peer" | "not_answered" | "not_answered_by_peer" | "answered_elsewhere" | "declined_elsewhere" | "ended" | "unsupported_by_peer" | "unknown";
@@ -1326,7 +1414,7 @@ cardKind: ContactCardKind,
  */
 nickname?: string,
 /**
- * Contact username carried on the card. Omitted when absent.
+ * Contact username carried on the card. Opaque `@stranger` tokens are omitted.
  */
 username?: string,
 /**
@@ -1344,7 +1432,27 @@ verified?: boolean,
 /**
  * Certification description carried on an Official Account card. Omitted when absent.
  */
-certInfo?: string, } | { "kind": "call",
+certInfo?: string,
+/**
+ * Region text formatted from city and province when carried on the card. Omitted when absent.
+ */
+region?: string,
+/**
+ * Resolved canonical local contact ID when the card matches a saved contact or the signed-in account.
+ */
+contactId?: string,
+/**
+ * True when the card represents the signed-in account itself. Omitted otherwise.
+ */
+isSelf?: boolean,
+/**
+ * True when an avatar image is available through the message card-avatar or contact avatar route.
+ */
+avatarAvailable?: boolean,
+/**
+ * Account-bound opaque handle accepted by `POST /contacts/requests` for adding an unsaved personal card. Populated on single-message reads when eligible.
+ */
+recipientRef?: string, } | { "kind": "call",
 /**
  * Whether the call record represents a video or voice call.
  */
@@ -1526,6 +1634,12 @@ location?: LocationCard,
  * in `MessageSummary` are reserved for follow-up parsers. Omitted for other messages.
  */
 summary?: MessageSummary,
+/**
+ * The forwarded messages, when this is a Combine and Forward chat history (`49/19`, or a
+ * `49/40` stub that carries one). Omitted for other messages and when the history cannot be
+ * read; `body` then shows its title or an unavailable marker.
+ */
+chatHistory?: ChatHistory,
 /**
  * Recall details. Present only when the message was recalled, in which case `body` is
  * `[Message recalled]`.
@@ -2409,6 +2523,343 @@ description?: string,
  * port or fragment.
  */
 thumbnailUrl?: string, };
+export type ContactCardSendRequest = { "kind": "contact_card",
+/**
+ * ID of the chat to send to.
+ */
+threadId: string,
+/**
+ * Contact username to share (`"self"` for the signed-in account, a `wxid_*` contact,
+ * or a `gh_*` Official Account).
+ */
+contactId: string, };
+export type MessageForwardMode = "separate" | "combine";
+export type MessageForwardRequest = {
+/**
+ * Target chat ID (`wxid_*`, `@chatroom`, `filehelper`, etc.).
+ */
+destination: string,
+/**
+ * Ordered, non-empty list of local opaque message IDs to forward (1..=100, unique).
+ */
+messageIds: Array<string>,
+/**
+ * Optional source chat ID guard. When provided, every referenced message must belong to this thread.
+ */
+sourceThreadId?: string,
+/**
+ * Forwarding mode (`separate` or `combine`).
+ */
+mode: MessageForwardMode,
+/**
+ * Optional chat-history title override for `combine` mode. Rejected when `mode` is `separate`.
+ */
+title?: string,
+/**
+ * Optional trailing comment message sent after the forwarded message(s).
+ */
+note?: string, };
+export type MessageForwardItemOutcome = {
+/**
+ * Zero-based sequential step index within this forward operation.
+ */
+index: number,
+/**
+ * Step kind: `message`, `combined_record`, or `note`.
+ */
+kind: string,
+/**
+ * Source message IDs represented by this outgoing step (empty for a trailing `note`).
+ */
+sourceMessageIds: Array<string>,
+/**
+ * Current item state: `queued`, `submitting`, `accepted`, `failed`, `cancelled`, or `needs_review`.
+ */
+state: string,
+/**
+ * Persisted client message identifier used for submission and correlation.
+ */
+clientId: string,
+/**
+ * Server-assigned message ID once WeChat accepts the step, or null until accepted.
+ */
+serverId: string | null,
+/**
+ * Projected local message ID in the official profile once written, or null until projected.
+ */
+localMessageId: string | null,
+/**
+ * Machine-readable error code when this item failed or needs review, or null otherwise.
+ */
+errorCode: string | null, };
+export type MessageForwardResult = {
+/**
+ * Target chat ID that received or will receive the forwarded message(s).
+ */
+destination: string,
+/**
+ * Source chat ID guard or resolved source thread when all messages share one thread.
+ */
+sourceThreadId: string | null,
+/**
+ * Forwarding mode (`separate` or `combine`).
+ */
+mode: MessageForwardMode,
+/**
+ * Ordered source message IDs requested for forwarding.
+ */
+messageIds: Array<string>,
+/**
+ * True when some steps were accepted while a later step failed, was cancelled, or needs review.
+ */
+partial: boolean,
+/**
+ * Aggregate remote submission state: `not_attempted`, `unknown`, `accepted`, `partial`, or `rejected`.
+ */
+remoteOutcome: string,
+/**
+ * Official-profile writeback status: `pending`, `complete`, `partial`, or `not_applicable`.
+ */
+profileProjection: string,
+/**
+ * Optional machine-readable error or status code for the overall operation.
+ */
+code?: string,
+/**
+ * True when a `needs_review` operation was expired by retention without further network I/O.
+ */
+reviewExpired?: boolean,
+/**
+ * Ordered per-step outcomes matching each outgoing message and optional trailing note.
+ */
+items: Array<MessageForwardItemOutcome>, };
+export type DownloadQuality = "original" | "standard";
+export type DownloadPackaging = "single_file" | "zip";
+export type DownloadBundleState = "preparing" | "ready" | "failed" | "cancelled";
+export type DownloadBundleReason = "no_downloadable_items" | "download_finalize_failed";
+export type DownloadItemKind = "text" | "image" | "video" | "file" | "voice" | "sticker";
+export type DownloadVariant = "text" | "original" | "standard" | "normal" | "thumbnail" | "encoded";
+export type DownloadItemState = "ready" | "needs_fetch" | "queued" | "downloading" | "fallback_ready" | "skipped" | "failed" | "cancelled";
+export type DownloadItemReason = "media_expired" | "media_not_cached" | "media_disconnected" | "unsupported_media" | "media_unavailable" | "media_transfer_failed" | "media_integrity_failed" | "media_cancelled";
+export type DownloadFallbackReason = "original_not_offered" | "original_expired" | "original_failed" | "original_not_cached" | "standard_unavailable";
+export type MessageDownloadRequest = {
+/**
+ * Ordered, unique opaque local message IDs to download (1..=100).
+ */
+messageIds: Array<string>,
+/**
+ * Optional source chat ID guard. When provided, every referenced message must belong to this chat.
+ */
+sourceThreadId?: string,
+/**
+ * Preferred quality (`original` by default, with automatic fallback; or `standard`).
+ */
+quality?: DownloadQuality,
+/**
+ * When true, never start WeChat media transfers; use only rendered text and already-cached bytes.
+ */
+cachedOnly?: boolean, };
+export type MessageDownloadItem = {
+/**
+ * Opaque local message ID.
+ */
+messageId: string,
+/**
+ * Logical message kind.
+ */
+kind: DownloadItemKind,
+/**
+ * Entry path inside the ZIP archive (or raw filename for single-file downloads), or null when skipped/failed.
+ */
+archivePath: string | null,
+/**
+ * Variant requested under the chosen quality policy.
+ */
+requestedVariant: DownloadVariant,
+/**
+ * Variant actually selected or used, or null when no downloadable copy exists.
+ */
+resolvedVariant: DownloadVariant | null,
+/**
+ * Why a fallback variant was chosen, or null when the requested variant was used.
+ */
+fallbackReason: DownloadFallbackReason | null,
+/**
+ * Current state of this item.
+ */
+state: DownloadItemState,
+/**
+ * Known or advertised size in bytes, or null when the sender omitted size metadata.
+ */
+estimatedBytes: number | null,
+/**
+ * True when `estimatedBytes` is known; false when the size is unknown until retrieved.
+ */
+sizeKnown: boolean,
+/**
+ * Exact verified size in bytes once ready, or null until ready.
+ */
+actualBytes: number | null,
+/**
+ * Bytes transferred so far for this item.
+ */
+completedBytes: number,
+/**
+ * Media asset ID backing this item when it is a media attachment.
+ */
+assetId: string | null,
+/**
+ * Active or finished media transfer job ID when a transfer was started.
+ */
+jobId: string | null,
+/**
+ * Machine-readable reason when skipped or failed, or null otherwise.
+ */
+reason: DownloadItemReason | null, };
+export type MessageDownloadSummary = {
+/**
+ * Total selected messages inspected.
+ */
+totalItems: number,
+/**
+ * Number of items that will be or were included in the download.
+ */
+includedItems: number,
+/**
+ * Number of items skipped because they are expired, unsupported, or uncached under `cachedOnly`.
+ */
+skippedItems: number,
+/**
+ * Number of items that failed retrieval with no usable fallback.
+ */
+failedItems: number,
+/**
+ * Number of items using a fallback variant instead of the requested variant.
+ */
+fallbackItems: number,
+/**
+ * Sum of bytes already cached locally (plus rendered text).
+ */
+cachedBytes: number,
+/**
+ * Sum of known advertised bytes that must be retrieved from WeChat.
+ */
+fetchBytes: number,
+/**
+ * Number of included items whose size is unknown until retrieved.
+ */
+unknownSizeCount: number,
+/**
+ * Number of items that require a WeChat media transfer.
+ */
+fetchCount: number, };
+export type DownloadOriginalUpgrade = {
+/**
+ * Number of selected items that offer a higher-quality original copy.
+ */
+upgradableCount: number,
+/**
+ * Additional known bytes required by choosing `original` over `standard`.
+ */
+additionalBytes: number,
+/**
+ * Number of upgradable originals whose advertised size is unknown.
+ */
+unknownSizeCount: number, };
+export type MessageDownloadPreview = {
+/**
+ * Suggested filename for the downloaded file or ZIP archive.
+ */
+suggestedFilename: string,
+/**
+ * Whether this download will stream one raw file or a ZIP archive.
+ */
+packaging: DownloadPackaging,
+/**
+ * Effective quality policy used to build this preview.
+ */
+quality: DownloadQuality,
+/**
+ * Whether `messages.txt` will be included when `packaging` is `zip`.
+ */
+includesTextFile: boolean,
+/**
+ * Aggregate counts and estimated byte totals.
+ */
+summary: MessageDownloadSummary,
+/**
+ * Precomputed upgrade delta for toggling original files on or off.
+ */
+originalUpgrade: DownloadOriginalUpgrade,
+/**
+ * Ordered per-message preview items in chronological order.
+ */
+items: Array<MessageDownloadItem>, };
+export type MessageDownload = {
+/**
+ * Opaque ephemeral download bundle ID.
+ */
+id: string,
+/**
+ * ID of the account this download belongs to.
+ */
+accountId: string,
+/**
+ * Current bundle lifecycle state.
+ */
+state: DownloadBundleState,
+/**
+ * Output packaging (`single_file` or `zip`).
+ */
+packaging: DownloadPackaging,
+/**
+ * Requested quality policy.
+ */
+quality: DownloadQuality,
+/**
+ * Suggested filename for saving the downloaded response.
+ */
+suggestedFilename: string,
+/**
+ * Exact byte length of `/content` once `state` is `ready`, or null beforehand.
+ */
+contentBytes: number | null,
+/**
+ * MIME type of `/content` once `state` is `ready`, or null beforehand.
+ */
+contentType: string | null,
+/**
+ * Aggregate bytes ready or transferred so far across all included items.
+ */
+completedBytes: number,
+/**
+ * Aggregate known total bytes across included items, or null if any included item size is unknown.
+ */
+totalBytes: number | null,
+/**
+ * Aggregate item and byte summary.
+ */
+summary: MessageDownloadSummary,
+/**
+ * Ordered per-message progress and resolution records.
+ */
+items: Array<MessageDownloadItem>,
+/**
+ * Machine-readable error code when `state` is `failed`, or null otherwise.
+ */
+reason: DownloadBundleReason | null,
+/**
+ * When the download bundle was created, as an RFC 3339 timestamp.
+ */
+createdAt: string,
+/**
+ * When the download bundle last changed, as an RFC 3339 timestamp.
+ */
+updatedAt: string,
+/**
+ * When this ephemeral bundle expires if unused, as an RFC 3339 timestamp.
+ */
+expiresAt: string, };
 export type NativeRecallRequest = {
 /**
  * The message's `serverId`, copied as a string. The recall is refused if it does not match the
@@ -2605,6 +3056,11 @@ accountId: string,
  */
 messageId: string | null,
 /**
+ * ID of the chat-history item the attachment belongs to, when the message is a forwarded chat
+ * history (see `chatHistory` on the message). Omitted for other attachments.
+ */
+itemId?: string,
+/**
  * What kind of attachment this is.
  */
 kind: MediaKind,
@@ -2697,6 +3153,11 @@ assets: Array<MediaAsset>,
  * Error code when this message's attachments could not be listed, otherwise null.
  */
 error: string | null, };
+export type NativeMediaAssets = {
+/**
+ * Each copy, with whether its bytes are available. Empty when there is no attachment.
+ */
+items: Array<MediaAsset>, };
 export type NativeMediaBatch = {
 /**
  * One entry for each requested message.

@@ -32,36 +32,10 @@ const MIME_BY_FORMAT: Record<string, string> = {
   txt: "text/plain",
 };
 
-export function attachmentKindForMessageType(baseType: number): AttachmentKind | undefined {
-  if (baseType === 3) return "image";
-  if (baseType === 34) return "audio";
-  if (baseType === 43) return "video";
-  if (baseType === 49) return "file";
-  return undefined;
-}
-
-export function mediaRequestQuality(baseType: number): "best" | "full" {
-  return baseType === 3 ? "best" : "full";
-}
-
-export function attachmentKindForResult(
-  result: { type: string },
-  fallback: AttachmentKind,
-): AttachmentKind {
-  if (result.type === "image" || result.type === "emoji") return "image";
-  if (result.type === "voice") return "audio";
-  if (result.type === "video") return "video";
-  if (result.type === "file") return "file";
-  return fallback;
-}
-
 export function mediaMime(format: string, kind: AttachmentKind): string {
   const normalized = format.toLowerCase().replace(/^\./, "");
-  return MIME_BY_FORMAT[normalized] ?? (
-    kind === "image" ? "image/*" :
-      kind === "audio" ? "audio/*" :
-        kind === "video" ? "video/*" :
-          "application/octet-stream"
+  return (
+    MIME_BY_FORMAT[normalized] ?? (kind === "image" ? "image/*" : kind === "audio" ? "audio/*" : kind === "video" ? "video/*" : "application/octet-stream")
   );
 }
 
@@ -73,38 +47,16 @@ function safeDisplayName(name: string): string {
   return name.replace(/[\r\n\0]/g, " ").trim() || "attachment";
 }
 
-export function attachmentFallbackFilename(
-  kind: AttachmentKind,
-  localId: number,
-  originalBody = "",
-): string {
-  if (kind === "file" && originalBody && !originalBody.trimStart().startsWith("<")) {
-    return safeDisplayName(originalBody);
-  }
-  const extension = kind === "image" ? "jpg" : kind === "audio" ? "mp3" : kind === "video" ? "mp4" : "bin";
-  return `message-${localId}.${extension}`;
-}
-
-export function attachmentSourceBody(originalBody: string, kind: AttachmentKind | undefined): string {
-  if (!kind || kind === "file") return originalBody;
-  return originalBody.trimStart().startsWith("<") ? "" : originalBody;
-}
-
 /**
  * Text that stands in for an attachment in the agent's message. Ready files are
  * passed to OpenClaw separately as media facts, so this text names them but never
  * includes a local path: a gateway path is meaningless inside a sandboxed agent.
  */
-export function renderAttachmentBody(
-  originalBody: string,
-  attachment: WeChatAttachment | undefined,
-): string {
+export function renderAttachmentBody(originalBody: string, attachment: WeChatAttachment | undefined): string {
   if (!attachment) return originalBody;
   const name = safeDisplayName(attachment.filename);
   if (attachment.status !== "ready" || !attachment.path) {
-    const label = attachment.kind === "file" ? "File" :
-      attachment.kind === "image" ? "Image" :
-        attachment.kind === "audio" ? "Voice message" : "Video";
+    const label = attachment.kind === "file" ? "File" : attachment.kind === "image" ? "Image" : attachment.kind === "audio" ? "Voice message" : "Video";
     if (attachment.status === "pending") {
       return appendReference(originalBody, `[${label} pending: ${name}]`);
     }

@@ -1,5 +1,6 @@
 //! Verified Saved media indexes point to canonical official cache files.
 use super::*;
+use wechat_error::codes;
 
 pub(super) fn sticker_extension(content_type: &str) -> Option<&'static str> {
     match content_type {
@@ -14,7 +15,7 @@ pub(super) fn sticker_extension(content_type: &str) -> Option<&'static str> {
 impl Core {
     /// Acquire an advertised pack preview through the ordinary download worker.
     /// This accepts only daemon-issued preview assets and never adds membership.
-    pub fn download_sticker_preview(
+    pub(crate) fn download_sticker_preview(
         self: &Arc<Self>,
         account: &str,
         key: &str,
@@ -22,11 +23,11 @@ impl Core {
     ) -> Result<MediaJob> {
         ensure!(
             !key.is_empty() && key.len() <= 200 && !key.chars().any(char::is_control),
-            "invalid_idempotency_key"
+            codes::INVALID_IDEMPOTENCY_KEY
         );
         ensure!(
             id.starts_with("sticker_preview_"),
-            "invalid_sticker_download"
+            codes::INVALID_STICKER_DOWNLOAD
         );
         let key = format!("sticker-preview:{key}");
         let hash = digest(id.as_bytes());
@@ -38,7 +39,7 @@ impl Core {
             asset.kind == MediaKind::Image
                 && asset.variant == MediaVariant::Thumbnail
                 && asset.state != "expired",
-            "invalid_sticker_download"
+            codes::INVALID_STICKER_DOWNLOAD
         );
         let row = self.store.media_asset(account, id)?;
         ensure!(
@@ -46,8 +47,12 @@ impl Core {
                 self.asset_plan(account, &row)?.plan,
                 DownloadPlan::LinkThumbnail { .. }
             ),
-            "invalid_sticker_download"
+            codes::INVALID_STICKER_DOWNLOAD
         );
+        // A transfer needs a signed-in account; cached bytes complete without one.
+        if asset.state != "available" {
+            self.account_state(account)?;
+        }
         let job = format!("job_{}", uuid::Uuid::new_v4());
         let (mut row, created) = self.store.create_media_job(
             account,
@@ -84,13 +89,13 @@ impl Core {
     }
     /// Read one Saved item and available original/preview references. This may
     /// index owned cache bytes; it never downloads or changes Saved membership.
-    pub fn custom_sticker(&self, account: &str, id: &str) -> Result<crate::CustomSticker> {
+    pub(crate) fn custom_sticker(&self, account: &str, id: &str) -> Result<crate::CustomSticker> {
         let mut item = self
             .saved_stickers(account)?
             .items
             .into_iter()
             .find(|item| item.id == id)
-            .context("custom_sticker_not_found")?;
+            .context(codes::CUSTOM_STICKER_NOT_FOUND)?;
         let record = match self.profile_reader_owned(account)?.saved_sticker_record(id) {
             Ok(record) => record,
             Err(wechat_profile::ProfileError::NotCached) => return Ok(item),
@@ -102,6 +107,7 @@ impl Core {
             id: asset_id.clone(),
             account_id: account.into(),
             message_id: None,
+            item_id: None,
             kind: MediaKind::Sticker,
             variant: MediaVariant::Original,
             actual_variant: None,
@@ -219,7 +225,7 @@ impl Core {
     }
     /// Explicitly acquire one Saved original with an idempotent download job.
     /// Cached originals complete locally without initiating a remote request.
-    pub fn download_custom_sticker(
+    pub(crate) fn download_custom_sticker(
         self: &Arc<Self>,
         account: &str,
         key: &str,
@@ -227,7 +233,7 @@ impl Core {
     ) -> Result<MediaJob> {
         ensure!(
             !key.is_empty() && key.len() <= 200,
-            "invalid_idempotency_key"
+            codes::INVALID_IDEMPOTENCY_KEY
         );
         let key = format!("sticker-download:{key}");
         let hash = digest(sticker.as_bytes());
@@ -235,11 +241,15 @@ impl Core {
             return Ok(public_job(account, &row));
         }
         let item = self.custom_sticker(account, sticker)?;
-        let asset = item.original.context("sticker_source_unavailable")?;
+        let asset = item.original.context(codes::STICKER_SOURCE_UNAVAILABLE)?;
         ensure!(
             asset.state != "unavailable" || asset.retryable,
-            "sticker_source_unavailable"
+            codes::STICKER_SOURCE_UNAVAILABLE
         );
+        // A transfer needs a signed-in account; cached bytes complete without one.
+        if asset.state != "available" {
+            self.account_state(account)?;
+        }
         let id = format!("job_{}", uuid::Uuid::new_v4());
         let (mut row, created) = self.store.create_media_job(
             account,

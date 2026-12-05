@@ -1,20 +1,26 @@
 //! Authenticated, account-scoped native daemon API.
 mod actions;
-
 mod calls;
 #[cfg(test)]
 mod calls_interface_tests;
 mod contact_requests;
+mod contacts;
 pub mod contracts;
+mod downloads;
+mod error_map;
+mod forwards;
 mod groups;
 #[cfg(test)]
 mod http_interface_tests;
 #[cfg(test)]
 mod http_route_table;
 mod media;
+mod read_state;
 #[cfg(test)]
 mod schema_listing;
 mod stickers;
+#[cfg(test)]
+mod test_accounts;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
@@ -135,355 +141,8 @@ impl IntoResponse for ApiError {
 }
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        let message = error.to_string();
-        for (code, status) in [
-            ("stale_contact_request", StatusCode::PRECONDITION_FAILED),
-            ("stale_contact_privacy", StatusCode::PRECONDITION_FAILED),
-            ("contact_privacy_unresolved", StatusCode::CONFLICT),
-            ("contact_privacy_pending", StatusCode::CONFLICT),
-            ("contact_flags_unresolved", StatusCode::CONFLICT),
-            ("stale_recipient_reference", StatusCode::CONFLICT),
-            ("contact_request_not_actionable", StatusCode::CONFLICT),
-            ("invalid_contact_input", StatusCode::BAD_REQUEST),
-            ("one_contact_change_per_request", StatusCode::BAD_REQUEST),
-            ("no_contact_change", StatusCode::BAD_REQUEST),
-            ("contact_snapshot_incomplete", StatusCode::CONFLICT),
-            ("contact_identity_mismatch", StatusCode::CONFLICT),
-            ("invalid_contact_snapshot", StatusCode::CONFLICT),
-            ("contact_discovery_rejected", StatusCode::BAD_GATEWAY),
-            ("invalid_recipient_reference", StatusCode::BAD_REQUEST),
-            ("invalid_contact_request_id", StatusCode::BAD_REQUEST),
-            ("invalid_contact_idempotency_key", StatusCode::BAD_REQUEST),
-            ("sticker_preparation_not_found", StatusCode::NOT_FOUND),
-            ("custom_sticker_not_found", StatusCode::NOT_FOUND),
-            ("sticker_revision_mismatch", StatusCode::PRECONDITION_FAILED),
-            ("invalid_sticker_id", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_pack_id", StatusCode::BAD_REQUEST),
-            ("invalid_language", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_placement", StatusCode::BAD_REQUEST),
-            ("sticker_preparation_not_available", StatusCode::CONFLICT),
-            ("sticker_source_message_mismatch", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_source", StatusCode::BAD_REQUEST),
-            ("sticker_preparation_expired", StatusCode::GONE),
-            ("sticker_source_size_limit", StatusCode::PAYLOAD_TOO_LARGE),
-            ("source_size_limit", StatusCode::PAYLOAD_TOO_LARGE),
-            ("upload_in_use", StatusCode::CONFLICT),
-            ("sticker_trim_invalid", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_download", StatusCode::BAD_REQUEST),
-            ("sticker_pack_not_added", StatusCode::CONFLICT),
-            ("sticker_source_unavailable", StatusCode::CONFLICT),
-            (
-                "unsupported_sticker_send_format",
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ),
-            ("sticker_pack_detail_rejected", StatusCode::BAD_GATEWAY),
-        ] {
-            if message == code {
-                return Self(status, code);
-            }
-        }
-        if message == "mention_all_forbidden" {
-            return Self(StatusCode::FORBIDDEN, "mention_all_forbidden");
-        }
-        if message == "unsupported_simulator_operation" {
-            return Self(
-                StatusCode::NOT_IMPLEMENTED,
-                "unsupported_simulator_operation",
-            );
-        }
-        for code in [
-            "invalid_auto_download_limit",
-            "invalid_group_identity",
-            "invalid_group_text",
-            "invalid_group_members",
-            "invalid_group_idempotency_key",
-            "invalid_quote_reference",
-            "invalid_quote_request",
-            "invalid_mentions",
-            "invalid_mention_text",
-            "mentions_require_group",
-            "unsupported_quote_type",
-        ] {
-            if message == code {
-                return Self(StatusCode::BAD_REQUEST, code);
-            }
-        }
-        for code in [
-            "ordinary_group_required",
-            "ordinary_contact_required",
-            "ordinary_thread_required",
-            "thread_session_unavailable",
-            "thread_pinning_unavailable",
-            "contact_snapshot_unavailable",
-            "group_contact_unavailable",
-            "group_state_incomplete",
-            "quote_target_mismatch",
-            "quote_target_ambiguous",
-            "quote_content_unavailable",
-            "quote_sender_unavailable",
-            "mention_member_unavailable",
-            "mention_group_membership_unavailable",
-            "mention_all_permission_unavailable",
-        ] {
-            if message == code {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        if message == "quote_target_unavailable" {
-            return Self(StatusCode::NOT_FOUND, "quote_target_unavailable");
-        }
-        // Remote message metadata failures are media errors. Never diagnose
-        // these as a local profile/schema mismatch through the broad fallback.
-        for code in [
-            "unsupported_application_media",
-            "unsupported_attachment_encryption",
-            "unsupported_attachment_transport",
-            "media_metadata_invalid",
-            "media_metadata_limit",
-            "media_metadata_unavailable",
-            "media_key_missing",
-            "sticker_metadata_invalid",
-            "sticker_source_not_allowed",
-            "tp_media_source_not_allowed",
-        ] {
-            if error.chain().any(|cause| cause.to_string() == code) {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        // Admission attaches a stable public code while retaining its typed
-        // profile cause. Prefer that code over the general profile fallback.
-        for code in [
-            "account_database_password_mismatch",
-            "profile_database_unavailable",
-            "profile_changed_during_login",
-            "profile_resource_limit",
-            "profile_keys_unavailable",
-        ] {
-            if message == code {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        for code in ["profile_cipher_unavailable", "profile_io_failed"] {
-            if message == code {
-                return Self(StatusCode::SERVICE_UNAVAILABLE, code);
-            }
-        }
-        if let Some(profile) = error.downcast_ref::<wechat_profile::ProfileError>() {
-            use wechat_profile::ProfileError::*;
-            return match profile {
-                NotCached => Self(StatusCode::NOT_FOUND, "media_not_cached"),
-                CursorExpired => Self(StatusCode::CONFLICT, "cursor_expired"),
-                ImageQualityUnavailable => Self(StatusCode::CONFLICT, "image_quality_unavailable"),
-                InvalidQuery | InvalidCursor => Self(StatusCode::BAD_REQUEST, "invalid_request"),
-                _ => Self(StatusCode::CONFLICT, "profile_unavailable"),
-            };
-        }
-        for code in [
-            "official_profile_not_found",
-            "official_profile_ambiguous",
-            "official_profile_in_use",
-            "official_profile_overlaps_store",
-            "official_profile_inventory_limit",
-            "account_profile_mismatch",
-            "profile_database_password_required",
-        ] {
-            if message == code {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        if message == "official_profile_path_must_be_absolute" {
-            return Self(
-                StatusCode::BAD_REQUEST,
-                "official_profile_path_must_be_absolute",
-            );
-        }
-        for (needle, status, code) in [
-            (
-                "media_identity_unavailable",
-                StatusCode::CONFLICT,
-                "media_identity_unavailable",
-            ),
-            (
-                "media_source_changed",
-                StatusCode::CONFLICT,
-                "media_source_changed",
-            ),
-            ("message_recalled", StatusCode::GONE, "message_recalled"),
-            (
-                "recall_identity_mismatch",
-                StatusCode::CONFLICT,
-                "recall_identity_mismatch",
-            ),
-            (
-                "invalid_recall_server_id",
-                StatusCode::BAD_REQUEST,
-                "invalid_recall_server_id",
-            ),
-            (
-                "operation_cannot_cancel",
-                StatusCode::CONFLICT,
-                "operation_cannot_cancel",
-            ),
-            (
-                "recall_target_changed",
-                StatusCode::CONFLICT,
-                "recall_target_changed",
-            ),
-            (
-                "recall_target_unavailable",
-                StatusCode::CONFLICT,
-                "recall_target_unavailable",
-            ),
-            (
-                "invalid_recall_request",
-                StatusCode::BAD_REQUEST,
-                "invalid_recall_request",
-            ),
-            (
-                "unsupported_media_variant",
-                StatusCode::CONFLICT,
-                "media_variant_unavailable",
-            ),
-            (
-                "media_asset_not_found",
-                StatusCode::NOT_FOUND,
-                "media_asset_not_found",
-            ),
-            (
-                "media_not_cached",
-                StatusCode::NOT_FOUND,
-                "media_not_cached",
-            ),
-            (
-                "media_preview_unavailable",
-                StatusCode::NOT_FOUND,
-                "media_preview_unavailable",
-            ),
-            (
-                "media_not_available",
-                StatusCode::CONFLICT,
-                "media_not_available",
-            ),
-            (
-                "media_encoder_unavailable",
-                StatusCode::SERVICE_UNAVAILABLE,
-                "media_encoder_unavailable",
-            ),
-            (
-                "media_metadata_unavailable",
-                StatusCode::CONFLICT,
-                "media_metadata_unavailable",
-            ),
-            (
-                "unsupported_media",
-                StatusCode::CONFLICT,
-                "unsupported_media",
-            ),
-            (
-                "account_alias_conflict",
-                StatusCode::CONFLICT,
-                "account_alias_conflict",
-            ),
-            (
-                "account_identity_mismatch",
-                StatusCode::CONFLICT,
-                "account_identity_mismatch",
-            ),
-            (
-                "account_database_password_mismatch",
-                StatusCode::CONFLICT,
-                "account_database_password_mismatch",
-            ),
-            (
-                "account_device_mismatch",
-                StatusCode::CONFLICT,
-                "account_device_mismatch",
-            ),
-            (
-                "profile_identity_unavailable",
-                StatusCode::CONFLICT,
-                "profile_identity_unavailable",
-            ),
-            (
-                "pagination_cursor_expired",
-                StatusCode::CONFLICT,
-                "pagination_cursor_expired",
-            ),
-            ("invalid_cursor", StatusCode::BAD_REQUEST, "invalid_cursor"),
-            (
-                "pagination_capacity_exceeded",
-                StatusCode::SERVICE_UNAVAILABLE,
-                "pagination_capacity_exceeded",
-            ),
-            (
-                "account not found",
-                StatusCode::NOT_FOUND,
-                "account_not_found",
-            ),
-            ("no rows", StatusCode::NOT_FOUND, "not_found"),
-            (
-                "account_sign_out_required",
-                StatusCode::CONFLICT,
-                "account_sign_out_required",
-            ),
-            ("auth_required", StatusCode::CONFLICT, "auth_required"),
-            (
-                "profile_keys_missing",
-                StatusCode::CONFLICT,
-                "profile_keys_missing",
-            ),
-            (
-                "idempotency_conflict",
-                StatusCode::CONFLICT,
-                "idempotency_conflict",
-            ),
-            (
-                "idempotency_key_expired",
-                StatusCode::CONFLICT,
-                "idempotency_key_expired",
-            ),
-            ("operation_expired", StatusCode::GONE, "operation_expired"),
-            (
-                "read_state_conflict",
-                StatusCode::CONFLICT,
-                "read_state_conflict",
-            ),
-            (
-                "event_cursor_expired",
-                StatusCode::GONE,
-                "event_cursor_expired",
-            ),
-            (
-                "operation_in_progress",
-                StatusCode::CONFLICT,
-                "operation_in_progress",
-            ),
-            (
-                "login_challenge_unavailable",
-                StatusCode::NOT_FOUND,
-                "login_challenge_unavailable",
-            ),
-            (
-                "media_job_not_retryable",
-                StatusCode::CONFLICT,
-                "media_job_not_retryable",
-            ),
-            (
-                "media_queue_full",
-                StatusCode::SERVICE_UNAVAILABLE,
-                "media_queue_full",
-            ),
-            ("voice_cancelled", StatusCode::GONE, "voice_cancelled"),
-            ("media_cancelled", StatusCode::GONE, "media_cancelled"),
-            ("unsupported", StatusCode::CONFLICT, "unsupported_profile"),
-            ("not supported", StatusCode::CONFLICT, "unsupported_profile"),
-            ("invalid", StatusCode::BAD_REQUEST, "invalid_request"),
-        ] {
-            if message.to_lowercase().contains(needle) {
-                return Self(status, code);
-            }
-        }
-        Self(StatusCode::INTERNAL_SERVER_ERROR, "operation_failed")
+        let (status, code) = error_map::classify(&error);
+        Self(status, code)
     }
 }
 fn parse_call_socket_ticket_route(
@@ -775,6 +434,11 @@ async fn login(
     ))
 }
 fn require_operation_scope(claims: &Claims, account: &str, kind: &str) -> ApiResult<()> {
+    if kind == "message_forward" {
+        claims.require(Some(account), "read")?;
+        claims.require(Some(account), "send")?;
+        return Ok(());
+    }
     claims.require(
         Some(account),
         match kind {
@@ -924,39 +588,24 @@ impl PageQuery {
         })
     }
 }
-macro_rules! listing {
-    ($name:ident,$method:ident) => {
-        async fn $name(
-            State(app): State<App>,
-            Extension(c): Extension<Claims>,
-            Path(a): Path<String>,
-            Query(q): Query<PageQuery>,
-        ) -> ApiResult<Response> {
-            c.require(Some(&a), "read")?;
-            let q = q.catalog()?;
-            let (value, timing) = app
-                .core
-                .read_timed(&a.clone(), move |core| {
-                    core.catalog_page(&a, stringify!($method), None, &q)
-                })
-                .await
-                .map_err(ApiError::from)?;
-            let value = match stringify!($method) {
-                "threads" => checked::<contracts::NativePage<contracts::NativeThread>>(value),
-                "contacts" => checked::<contracts::NativePage<contracts::NativeContact>>(value),
-                "groups" => checked::<contracts::NativePage<contracts::NativeGroup>>(value),
-                _ => Err(ApiError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "invalid_server_response",
-                )),
-            }?;
-            Ok(timed_response(value, timing))
-        }
-    };
+async fn threads(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path(a): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Response> {
+    c.require(Some(&a), "read")?;
+    let q = q.catalog()?;
+    let (value, timing) = app
+        .core
+        .read_timed(&a.clone(), move |core| {
+            core.catalog_page(&a, "threads", None, &q)
+        })
+        .await
+        .map_err(ApiError::from)?;
+    let value = checked::<contracts::NativePage<contracts::NativeThread>>(value)?;
+    Ok(timed_response(value, timing))
 }
-listing!(threads, threads);
-listing!(contacts, contacts);
-listing!(groups, groups);
 async fn schema(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -969,25 +618,6 @@ async fn schema(
             .await
             .map_err(ApiError::from)?,
     ))
-}
-async fn members(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, room)): Path<(String, String)>,
-    Query(q): Query<PageQuery>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    let q = q.catalog()?;
-    Ok(Json(contracts::checked::<
-        contracts::NativePage<contracts::NativeGroupMember>,
-    >(
-        app.core
-            .read(&a.clone(), move |core| {
-                core.catalog_page(&a, "members", Some(&room), &q)
-            })
-            .await
-            .map_err(ApiError::from)?,
-    )?))
 }
 async fn messages(
     State(app): State<App>,
@@ -1039,102 +669,6 @@ async fn message(
             .map_err(ApiError::from)?,
     )
 }
-async fn avatar(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-) -> ApiResult<Response> {
-    c.require(Some(&a), "media")?;
-    let media = app
-        .core
-        .read(&a.clone(), move |core| core.avatar(&a, &id))
-        .await
-        .map_err(ApiError::from)?;
-    Ok((
-        [
-            ("content-type", media.media_type),
-            ("cache-control", "private, no-store".into()),
-        ],
-        media.bytes,
-    )
-        .into_response())
-}
-/// Options for fetching a saved image.
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct MediaQuery {
-    /// `best` (the default), `original`, `standard` or `thumbnail`.
-    quality: Option<String>,
-}
-async fn image(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-    Query(q): Query<MediaQuery>,
-) -> ApiResult<Response> {
-    c.require(Some(&a), "media")?;
-    let quality = match q.quality.as_deref().unwrap_or("best") {
-        "best" => wechat_profile::ImageQuality::Best,
-        "original" => wechat_profile::ImageQuality::Original,
-        "standard" => wechat_profile::ImageQuality::Standard,
-        "thumbnail" => wechat_profile::ImageQuality::Thumbnail,
-        _ => return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_quality")),
-    };
-    let media = app
-        .core
-        .read(&a.clone(), move |core| core.image(&a, &id, quality))
-        .await
-        .map_err(ApiError::from)?;
-    Ok((
-        [
-            ("content-type", media.media.media_type),
-            ("cache-control", "private, no-store".into()),
-            (
-                "x-wechat-image-quality",
-                serde_json::to_value(media.quality)
-                    .map_err(anyhow::Error::from)?
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string(),
-            ),
-        ],
-        media.media.bytes,
-    )
-        .into_response())
-}
-/// Request to look up one or two contacts live on WeChat.
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ContactLookupRequest {
-    /// One or two distinct contact IDs to look up.
-    ids: Vec<String>,
-}
-async fn lookup_contacts(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path(a): Path<String>,
-    Json(input): Json<ContactLookupRequest>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    Ok(Json(app.core.lookup_contacts(&a, input.ids).await?))
-}
-/// Options for looking up one group.
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RoomQuery {
-    /// The member-list version you already know. Defaults to 0.
-    #[serde(default)]
-    version: u32,
-}
-async fn lookup_room(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, room)): Path<(String, String)>,
-    Query(q): Query<RoomQuery>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    Ok(Json(app.core.lookup_room(&a, &room, q.version).await?))
-}
 async fn recover_projection(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -1176,24 +710,11 @@ async fn send_status(
     c.require(Some(&a), "send")?;
     let value = match app.core.store.send(&a, &id) {
         Ok(send) => serde_json::to_value(send),
-        Err(_) => serde_json::to_value(app.core.media_job(&a, &id)?),
+        Err(_) => serde_json::to_value(app.core.media(&a).job(&id)?),
     };
     Ok(Json(value.map_err(anyhow::Error::from)?))
 }
 
-async fn read_state(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, thread)): Path<(String, String)>,
-    Json(input): Json<contracts::NativeReadRequest>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read-state")?;
-    let result = app
-        .core
-        .mark_thread_read(&a, &thread, &input.expected_version)
-        .await?;
-    Ok(Json(result))
-}
 /// Options for reading the event log or stream.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1280,9 +801,12 @@ async fn stream(
     app.core.store.events(&a, after, 1)?;
     let events = async_stream::stream! {
         yield Ok::<_,std::convert::Infallible>(Event::default().comment("connected"));
+        let _running = app.core.loop_running(wechat_core::LoopKind::EventStream);
         loop {
+        let pass = app.core.loop_pass(wechat_core::LoopKind::EventStream);
         if app.core.stopping.load(std::sync::atomic::Ordering::SeqCst)||!c.valid(&app.core.store){break;}
         match app.core.store.events(&a,after,100){Ok(items)=>for item in items {after=item.cursor.parse().unwrap_or(after);yield Ok::<_,std::convert::Infallible>(Event::default().id(&item.cursor).json_data(&item).expect("serializable event"));},Err(_)=>{yield Ok(Event::default().event("error").data("{\"error\":{\"code\":\"event_cursor_expired\"}}"));break;}}
+        drop(pass);
         tokio::time::sleep(Duration::from_millis(500)).await;
     }};
     Ok(Sse::new(events)
@@ -1406,12 +930,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .api_route("/v1/status", get(status))
         .api_route("/v1/daemon/shutdown", post(shutdown_daemon))
         .api_route("/v1/tokens", get(tokens).post(issue_token))
-        .api_route("/v1/access-tokens", get(tokens).post(issue_token))
         .api_route("/v1/tokens/{id}", axum::routing::delete(revoke_token))
-        .api_route(
-            "/v1/access-tokens/{id}",
-            axum::routing::delete(revoke_token),
-        )
         .api_route("/v1/accounts", get(accounts).post(create_account))
         .api_route("/v1/profiles/official", post(prepare_official_profile))
         .api_route(
@@ -1425,8 +944,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
             "/v1/accounts/{a}/projection/recover",
             post(recover_projection),
         )
-        .api_route("/v1/accounts/{a}/contacts/lookup", post(lookup_contacts))
-        .api_route("/v1/accounts/{a}/groups/{room}/lookup", get(lookup_room))
+        .api_route("/v1/accounts/{a}/contacts/lookup", post(contacts::lookup))
         .api_route("/v1/accounts/{a}/auth/login", post(login))
         .api_route("/v1/accounts/{a}/auth/disconnect", post(disconnect))
         .api_route("/v1/accounts/{a}/auth/logout-local", post(local_logout))
@@ -1437,28 +955,29 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .api_route("/v1/accounts/{a}/operations/{id}/qr", get(qr))
         .api_route("/v1/accounts/{a}/sync", post(sync))
         .api_route("/v1/accounts/{a}/threads", get(threads))
-        .api_route("/v1/accounts/{a}/contacts", get(contacts))
-        .api_route("/v1/accounts/{a}/groups", get(groups))
-        .api_route("/v1/accounts/{a}/groups/{room}/members", get(members))
+        .api_route("/v1/accounts/{a}/contacts", get(contacts::list))
         .api_route("/v1/accounts/{a}/threads/{thread}/messages", get(messages))
         .api_route("/v1/accounts/{a}/messages", get(archive_messages))
         .api_route("/v1/accounts/{a}/messages/{id}", get(message))
-        .api_route("/v1/accounts/{a}/avatars/{id}", get(avatar))
-        .api_route("/v1/accounts/{a}/messages/{id}/image", get(image))
+        .api_route("/v1/accounts/{a}/avatars/{id}", get(contacts::avatar))
+        .api_route(
+            "/v1/accounts/{a}/messages/{id}/card-avatar",
+            get(contacts::card_avatar),
+        )
         .api_route("/v1/accounts/{a}/sends", post(media::send))
         .api_route("/v1/accounts/{a}/sends/{id}", get(send_status))
         .api_route(
             "/v1/accounts/{a}/threads/{thread}/read-state",
-            post(read_state),
+            post(read_state::mark_read),
         )
         .api_route("/v1/accounts/{a}/events", get(events))
-        .api_route("/v1/accounts/{a}/event-log", get(events))
         .api_route("/v1/accounts/{a}/events/stream", get(stream))
         .api_route("/v1/accounts/{a}/consumers/{consumer}/ack", post(ack))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .merge(media::routes())
         .merge(stickers::routes())
         .merge(actions::routes())
+        .merge(forwards::routes())
         .merge(groups::routes())
         .merge(contact_requests::routes())
         .merge(call_routes())
@@ -2104,6 +1623,267 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn contact_card_send_and_avatar_validate_scopes_and_inputs() {
+        let (_temp, core, app) = setup();
+        let send_only = "cccccccccccccccccccccccccccccccc";
+        let read_only = "dddddddddddddddddddddddddddddddd";
+        for (token, scope) in [(send_only, "send"), (read_only, "read")] {
+            core.store
+                .issue_token(
+                    scope,
+                    &format!("{:x}", Sha256::digest(token.as_bytes())),
+                    &["one".into()],
+                    &[scope.into()],
+                    None,
+                )
+                .unwrap();
+        }
+        // Read-only token cannot send a contact card.
+        let card = json!({"kind":"contact_card","threadId":"peer","contactId":"self"});
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/accounts/one/sends")
+                    .header("authorization", format!("Bearer {read_only}"))
+                    .header("idempotency-key", "card-scope-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(card.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Invalid contact_card payloads (missing contactId, unknown field, chatroom target) return 400.
+        for bad in [
+            json!({"kind":"contact_card","threadId":"peer"}),
+            json!({"kind":"contact_card","threadId":"peer","sourceMessageId":"msg-1"}),
+            json!({"kind":"contact_card","threadId":"peer","contactId":"room@chatroom"}),
+            json!({"kind":"contact_card","threadId":"peer","contactId":"self","extra":true}),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/accounts/one/sends")
+                        .header("authorization", format!("Bearer {OWNER}"))
+                        .header("idempotency-key", "bad-card-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Card avatar route requires media scope.
+        assert_eq!(
+            call(
+                app.clone(),
+                "GET",
+                "/v1/accounts/one/messages/opaque-msg-id/card-avatar",
+                None,
+                None
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                "GET",
+                "/v1/accounts/one/messages/opaque-msg-id/card-avatar",
+                Some(read_only),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn forward_routes_validate_scopes_inputs_and_capabilities() {
+        let (_temp, core, app) = setup();
+        let read_only = "dddddddddddddddddddddddddddddddd";
+        let send_only = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let read_and_send = "ffffffffffffffffffffffffffffffff";
+        for (token, name, scopes) in [
+            (read_only, "read", vec!["read".into()]),
+            (send_only, "send", vec!["send".into()]),
+            (
+                read_and_send,
+                "read-send",
+                vec!["read".into(), "send".into()],
+            ),
+        ] {
+            core.store
+                .issue_token(
+                    name,
+                    &format!("{:x}", Sha256::digest(token.as_bytes())),
+                    &["one".into()],
+                    &scopes,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Capabilities advertises messageForward: true.
+        let (status, caps) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/capabilities",
+            Some(read_only),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(caps["messageForward"], true);
+
+        let valid = json!({
+            "destination": "wxid_dest",
+            "messageIds": ["msg_one"],
+            "mode": "separate"
+        });
+        // Both read and send scopes are required for POST /forwards and GET /forwards/by-idempotency-key.
+        for token in [read_only, send_only] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/accounts/one/forwards")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("idempotency-key", "fwd-scope-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(valid.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let (status, _) = call(
+                app.clone(),
+                "GET",
+                "/v1/accounts/one/forwards/by-idempotency-key?key=fwd-scope-key",
+                Some(token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Token with both read and send passes scope check and gets 404 for unknown key.
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/forwards/by-idempotency-key?key=missing-key",
+            Some(read_and_send),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "forward_not_found");
+
+        // Invalid forward payloads (empty messageIds, title on separate, unknown field, duplicates) fail with 400/422.
+        for bad in [
+            json!({"destination":"wxid_dest","messageIds":[],"mode":"separate"}),
+            json!({"destination":"wxid_dest","messageIds":["msg_1"],"mode":"separate","title":"Bad"}),
+            json!({"destination":"wxid_dest","messageIds":["msg_1","msg_1"],"mode":"combine"}),
+            json!({"destination":"wxid_dest","messageIds":["msg_1"],"mode":"separate","extra":true}),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/accounts/one/forwards")
+                        .header("authorization", format!("Bearer {read_and_send}"))
+                        .header("idempotency-key", "fwd-bad-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    res.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                ),
+                "unexpected status {} for {bad}",
+                res.status()
+            );
+        }
+
+        // Verify GET /operations/{id} and DELETE /operations/{id} enforce BOTH read + send for message_forward.
+        let op = wechat_store::Operation {
+            id: "fwd-scope-op".into(),
+            account_id: "one".into(),
+            kind: "message_forward".into(),
+            state: "queued".into(),
+            result: json!({"destination":"wxid_dest","sourceThreadId":null,"mode":"separate","messageIds":["msg_1"],"partial":false,"remoteOutcome":"not_attempted","profileProjection":"pending","items":[{"index":0,"kind":"message","sourceMessageIds":["msg_1"],"state":"queued","clientId":"1","serverId":null,"localMessageId":null,"errorCode":null}]}),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        core.store
+            .create_message_forward(&op, "fwd-op-scope-key", &"a".repeat(64), b"req", b"rec")
+            .unwrap();
+        for token in [read_only, send_only] {
+            assert_eq!(
+                call(
+                    app.clone(),
+                    "GET",
+                    "/v1/accounts/one/operations/fwd-scope-op",
+                    Some(token),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                call(
+                    app.clone(),
+                    "DELETE",
+                    "/v1/accounts/one/operations/fwd-scope-op",
+                    Some(token),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let (status, got) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/operations/fwd-scope-op",
+            Some(read_and_send),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(got["kind"], "message_forward");
+        let (status, cancelled) = call(
+            app.clone(),
+            "DELETE",
+            "/v1/accounts/one/operations/fwd-scope-op",
+            Some(read_and_send),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancelled["state"], "cancelled");
+    }
+
+    #[tokio::test]
     async fn share_send_validates_scope_and_metadata_before_account_or_network_access() {
         let (_temp, core, app) = setup();
         let read = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2557,7 +2337,7 @@ mod tests {
         let request = |body: &Value| {
             Request::builder()
                 .method("POST")
-                .uri("/v1/accounts/one/login-attempts")
+                .uri("/v1/accounts/one/auth/login")
                 .header("authorization", format!("Bearer {OWNER}"))
                 .header("idempotency-key", "login-retry-test")
                 .header("content-type", "application/json")
@@ -2716,7 +2496,9 @@ mod tests {
         let (_temp, core, app) = setup();
         let gif = include_bytes!("../../wechat-simulator/fixtures/sticker.gif");
         let source = core
-            .upload_source("one", "test.gif", "image/gif", gif)
+            .media("one")
+            .upload("test.gif", "image/gif", &gif[..])
+            .await
             .unwrap();
         let body = json!({"sourceId":source.id,"fit":false});
         assert_eq!(

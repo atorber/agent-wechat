@@ -2,6 +2,7 @@ use super::*;
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
+use wechat_error::codes;
 #[path = "logout.rs"]
 mod logout;
 
@@ -14,7 +15,16 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 /// The account `control.sqlite` schema version after every migration.
-pub const ACCOUNT_SCHEMA_VERSION: i64 = 15;
+pub const ACCOUNT_SCHEMA_VERSION: i64 = 16;
+/// One sync batch to stage, and where it came from.
+struct SyncStage<'a> {
+    id: &'a str,
+    payload: &'a [u8],
+    received_cursor: &'a [u8],
+    stream: &'a str,
+    /// Live or catchup, for a message batch fresh in this call.
+    origin: Option<&'a str>,
+}
 pub fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -117,10 +127,7 @@ impl Store {
             expires_at,
             revoked: false,
         };
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         db.execute(
             "INSERT INTO access_tokens VALUES(?1,?2,?3,?4,?5,?6,0)",
             params![
@@ -135,10 +142,7 @@ impl Store {
         Ok(token)
     }
     pub fn access_tokens(&self) -> Result<Vec<AccessToken>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         let mut q=db.prepare("SELECT id,name,digest,accounts_json,scopes_json,expires_at,revoked FROM access_tokens ORDER BY id")?;
         let rows = q.query_map([], |r| {
             let a: String = r.get(3)?;
@@ -156,17 +160,8 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn revoke_token(&self, id: &str) -> Result<bool> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         Ok(db.execute("UPDATE access_tokens SET revoked=1 WHERE id=?1", [id])? > 0)
-    }
-    pub fn account(&self, id: &str) -> Result<Account> {
-        self.accounts()?
-            .into_iter()
-            .find(|a| a.id == id)
-            .context("account not found")
     }
     pub fn create_account(&self, id: &str) -> Result<Account> {
         self.create_account_with_alias(id, None)
@@ -192,11 +187,8 @@ impl Store {
         )
     }
     pub fn keys_file(&self, id: &str) -> Result<Option<PathBuf>> {
-        self.account(id)?;
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let mut db = self.registry()?;
+        db.require_registered(id)?;
         let mut stmt = db.prepare("SELECT keys_file FROM account_settings WHERE account_id=?1")?;
         let mut rows = stmt.query([id])?;
         Ok(rows
@@ -211,34 +203,50 @@ impl Store {
         if !m.is_file() || !wechat_platform::private_path(&path)? {
             bail!("keys file must be an owner-only regular file");
         }
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        Self::require_registered(&db, id)?;
+        let mut db = self.registry()?;
+        db.require_registered(id)?;
         db.execute("INSERT INTO account_settings(account_id,keys_file) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET keys_file=excluded.keys_file",params![id,path.to_str().context("keys path must be UTF-8")?])?;
         Ok(())
     }
+    pub(crate) fn is_fatal_control_error(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.is::<std::io::Error>()
+                || matches!(
+                    cause.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::SqliteFailure(err, _))
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::DatabaseCorrupt
+                                | rusqlite::ErrorCode::NotADatabase
+                                | rusqlite::ErrorCode::SystemIoFailure
+                                | rusqlite::ErrorCode::DiskFull
+                                | rusqlite::ErrorCode::CannotOpen
+                                | rusqlite::ErrorCode::ReadOnly
+                        )
+                )
+        })
+    }
+    #[track_caller]
     pub(crate) fn control<T>(
         &self,
         id: &str,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
+        let _scope = crate::store_counts::scope(std::panic::Location::caller());
         if let Some((account, db)) = &self.snapshot {
             anyhow::ensure!(account == id, "read snapshot account mismatch");
-            let mut db = db
+            let mut guard = db
                 .lock()
                 .map_err(|_| anyhow::anyhow!("read snapshot unavailable"))?;
-            return f(&mut db);
+            let db = guard.as_mut().context("store is closed")?;
+            return f(db);
         }
-        self.account(id)?;
         // Serialize sidecar operations through the store lock as well as SQLite.
-        let guard = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        // Recheck after taking the registry lock: a removal may have raced admission.
-        Self::require_registered(&guard, id)?;
+        let mut guard = self.registry()?;
+        // Check under the registry lock, which `remove_account` holds from its
+        // pending-work check to its commit, so a removal can't race this call.
+        // It reads the copy of the active accounts kept in `registry`.
+        guard.require_registered(id)?;
         let path = self.account_dir(id)?.join("agent/control.sqlite");
         let m = fs::symlink_metadata(&path)?;
         if !m.is_file() || !wechat_platform::private_path(&path)? {
@@ -248,16 +256,73 @@ impl Store {
             .admitted
             .lock()
             .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
-        let (mut db, ()) = crate::admission::open_prepared(
-            &path,
-            Some(&admitted),
-            ACCOUNT_SCHEMA_VERSION,
-            Self::prepare_account,
-        )?;
+        let mut controls = self
+            .controls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("control connection cache lock poisoned"))?;
+        let unchanged = admitted
+            .get(&path)
+            .and_then(|known| known.unchanged(&path).ok())
+            .unwrap_or(false);
+        let cached = if unchanged {
+            controls.remove(&path)
+        } else {
+            admitted.remove(&path);
+            if let Some(stale) = controls.remove(&path) {
+                Self::close_without_checkpoint(stale);
+            }
+            None
+        };
+        let mut db = match cached {
+            // The connection was prepared when it was opened. Only
+            // `prepare_account` changes the schema version, and any change to
+            // the file family since this connection's last call, from another
+            // process or connection, would have failed the admission check
+            // above and opened it again, so its schema is still current.
+            Some(db) => db,
+            None => {
+                crate::admission::open_prepared(
+                    &path,
+                    &self.counted(crate::Database::Control),
+                    Some(&admitted),
+                    ACCOUNT_SCHEMA_VERSION,
+                    Self::prepare_account,
+                )?
+                .0
+            }
+        };
         let result = f(&mut db);
-        db.close().map_err(|(_, error)| error)?;
-        if result.is_ok() {
-            crate::admission::remember(&mut admitted, &path)?;
+        let keep = match &result {
+            Ok(_) => true,
+            Err(error) => db.is_autocommit() && !Self::is_fatal_control_error(error),
+        };
+        if keep {
+            // Evict before `admission::remember` so the evicted account's admission
+            // snapshot is still present for `Family::unchanged` verification.
+            if controls.len() >= 64 && !controls.contains_key(&path) {
+                if let Some((evicted_path, evicted)) = controls.pop_first() {
+                    let _ = Self::close_cached_control(&evicted_path, evicted, &mut admitted);
+                }
+            }
+            if let Err(error) = crate::admission::remember(&mut admitted, &path) {
+                // On-disk family may have changed or vanished during the call; avoid
+                // checkpointing or unlinking companions before closing.
+                admitted.remove(&path);
+                Self::close_without_checkpoint(db);
+                if result.is_ok() {
+                    return Err(error);
+                }
+                return result;
+            }
+            controls.insert(path, db);
+        } else {
+            admitted.remove(&path);
+            // A SQLite/I/O error or open transaction may indicate corruption or
+            // mid-call tampering; avoid checkpointing or unlinking companions.
+            Self::close_without_checkpoint(db);
+            if wechat_platform::use_current_user_default_owner().is_err() {
+                let _ = crate::admission::reclaim_companions(&path);
+            }
         }
         result
     }
@@ -353,11 +418,18 @@ impl Store {
             tx.execute_batch(include_str!("../migrations/account/V015__retired_keys.sql"))?;
             tx.commit()?;
         }
+        if version < 16 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!(
+                "../migrations/account/V016__message_forwards.sql"
+            ))?;
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn protected_state_exists(&self) -> Result<bool> {
         for account in self.accounts()? {
-            if self.control(&account.id,|db|Ok(db.query_row("SELECT (SELECT count(*) FROM runtime WHERE key NOT GLOB 'retention-day:*')+(SELECT count(*) FROM outbox)+(SELECT count(*) FROM apply_intents)+(SELECT count(*) FROM media_sources)+(SELECT count(*) FROM media_jobs)+(SELECT count(*) FROM media_assets)+(SELECT count(*) FROM pagination_views)+(SELECT count(*) FROM message_recalls)+(SELECT count(*) FROM outgoing_recalls)+(SELECT count(*) FROM group_mutations)+(SELECT count(*) FROM contact_mutations)+(SELECT count(*) FROM call_sessions)+(SELECT count(*) FROM call_actions)",[],|r|r.get::<_,i64>(0))?>0))? {return Ok(true);}
+            if self.control(&account.id,|db|Ok(db.query_row("SELECT (SELECT count(*) FROM runtime WHERE key NOT GLOB 'retention-day:*')+(SELECT count(*) FROM outbox)+(SELECT count(*) FROM apply_intents)+(SELECT count(*) FROM media_sources)+(SELECT count(*) FROM media_jobs)+(SELECT count(*) FROM media_assets)+(SELECT count(*) FROM pagination_views)+(SELECT count(*) FROM message_recalls)+(SELECT count(*) FROM outgoing_recalls)+(SELECT count(*) FROM group_mutations)+(SELECT count(*) FROM contact_mutations)+(SELECT count(*) FROM message_forwards)+(SELECT count(*) FROM call_sessions)+(SELECT count(*) FROM call_actions)",[],|r|r.get::<_,i64>(0))?>0))? {return Ok(true);}
         }
         Ok(false)
     }
@@ -379,7 +451,7 @@ impl Store {
     ) -> Result<std::collections::BTreeSet<String>> {
         anyhow::ensure!(
             keys.len() <= 500 && keys.iter().all(|key| key.len() <= 1024),
-            "invalid_runtime_query"
+            codes::INVALID_RUNTIME_QUERY
         );
         if keys.is_empty() {
             return Ok(Default::default());
@@ -395,9 +467,14 @@ impl Store {
     }
     pub fn put_runtime(&self, id: &str, key: &str, value: &[u8]) -> Result<()> {
         // A key this long is a bug, such as a key that grows on each retry.
-        anyhow::ensure!(key.len() <= crate::MAX_RUNTIME_KEY, "runtime_key_too_long");
+        anyhow::ensure!(
+            key.len() <= crate::MAX_RUNTIME_KEY,
+            codes::RUNTIME_KEY_TOO_LONG
+        );
         self.control(id,|db|{db.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;Ok(())})
     }
+    /// Remove a runtime note. Counted under the caller's line (#960).
+    #[track_caller]
     pub fn clear_runtime(&self, id: &str, key: &str) -> Result<()> {
         self.control(id, |db| {
             db.execute("DELETE FROM runtime WHERE key=?1", [key])?;
@@ -412,7 +489,7 @@ impl Store {
     ) -> Result<Vec<(String, Vec<u8>)>> {
         anyhow::ensure!(
             !prefix.is_empty() && prefix.len() <= 100 && (1..=100).contains(&limit),
-            "invalid_runtime_query"
+            codes::INVALID_RUNTIME_QUERY
         );
         self.control(account, |db| {
             let mut query = db.prepare("SELECT key,value FROM runtime WHERE substr(key,1,length(?1))=?1 ORDER BY key LIMIT ?2")?;
@@ -456,7 +533,7 @@ impl Store {
         self.control(id,|db|{
         if after<0 || !(1..=200).contains(&limit) {bail!("invalid event cursor/limit");}
         let earliest:Option<i64>=db.query_row("SELECT MIN(sequence) FROM events",[],|r|r.get(0))?;
-        if earliest.is_some_and(|first|after<first-1) {bail!("event_cursor_expired");}
+        if earliest.is_some_and(|first|after<first-1) {bail!(codes::EVENT_CURSOR_EXPIRED);}
         let mut q=db.prepare("SELECT sequence,kind,data_json,created_at FROM events WHERE sequence>?1 ORDER BY sequence LIMIT ?2")?;
         let rows=q.query_map(params![after,limit as i64],event_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -549,7 +626,7 @@ impl Store {
                 |r| r.get(0),
             )?;
             if media_conflict {
-                bail!("idempotency_conflict");
+                bail!(codes::IDEMPOTENCY_CONFLICT);
             }
             let existing: Option<(String, String)> = {
                 let mut q =
@@ -562,7 +639,7 @@ impl Store {
             };
             if let Some((id, old_hash)) = existing {
                 if old_hash != hash {
-                    bail!("idempotency_conflict");
+                    bail!(codes::IDEMPOTENCY_CONFLICT);
                 }
                 let intent = read_send(&tx, account, &id)?;
                 return Ok((intent, false));
@@ -656,20 +733,37 @@ impl Store {
         payload: &[u8],
         received_cursor: &[u8],
     ) -> Result<()> {
-        self.stage_sync_if_new(account, id, payload, received_cursor)
-            .map(|_| ())
+        let staged = SyncStage {
+            id,
+            payload,
+            received_cursor,
+            stream: "message",
+            origin: None,
+        };
+        self.stage_sync_stream(account, staged).map(|_| ())
     }
     /// Whether this exact owned message batch was inserted for the first time.
     /// A duplicate is not fresh notification evidence, regardless of a caller's
     /// later origin label. This never marks any projection as complete.
+    /// `origin` (live or catchup) is recorded as `apply-origin:{id}` in the
+    /// same transaction when the batch is fresh, so a batch staged just
+    /// before a stop keeps it.
     pub fn stage_sync_if_new(
         &self,
         account: &str,
         id: &str,
         payload: &[u8],
         received_cursor: &[u8],
+        origin: &str,
     ) -> Result<bool> {
-        self.stage_sync_stream(account, id, payload, received_cursor, "message")
+        let staged = SyncStage {
+            id,
+            payload,
+            received_cursor,
+            stream: "message",
+            origin: Some(origin),
+        };
+        self.stage_sync_stream(account, staged)
     }
     pub fn stage_contact_sync(
         &self,
@@ -678,17 +772,23 @@ impl Store {
         payload: &[u8],
         received_cursor: &[u8],
     ) -> Result<()> {
-        self.stage_sync_stream(account, id, payload, received_cursor, "contact")
-            .map(|_| ())
+        let staged = SyncStage {
+            id,
+            payload,
+            received_cursor,
+            stream: "contact",
+            origin: None,
+        };
+        self.stage_sync_stream(account, staged).map(|_| ())
     }
-    fn stage_sync_stream(
-        &self,
-        account: &str,
-        id: &str,
-        payload: &[u8],
-        received_cursor: &[u8],
-        stream: &str,
-    ) -> Result<bool> {
+    fn stage_sync_stream(&self, account: &str, staged: SyncStage<'_>) -> Result<bool> {
+        let SyncStage {
+            id,
+            payload,
+            received_cursor,
+            stream,
+            origin,
+        } = staged;
         let cursor_key = if stream == "contact" {
             "contact-received-cursor"
         } else {
@@ -698,6 +798,12 @@ impl Store {
         let tx=db.transaction()?;let fresh=tx.execute("INSERT OR IGNORE INTO apply_intents(id,payload,state,created_at,stream) VALUES(?1,?2,'pending',?3,?4)",params![id,payload,chrono::Utc::now().to_rfc3339(),stream])? == 1;
         tx.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![cursor_key,received_cursor])?;
         if stream == "message" { tx.execute("INSERT INTO runtime VALUES('cursor-projection-needed',?1) ON CONFLICT(key)DO UPDATE SET value=excluded.value",[b"1".as_slice()])?; }
+        if let Some(origin) = origin.filter(|_| fresh) {
+            let key = format!("apply-origin:{id}");
+            let sql = "INSERT INTO runtime(key,value) VALUES(?1,?2) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+            tx.execute(sql, params![key, origin.as_bytes()])?;
+        }
         tx.commit()?;Ok(fresh)
     })
     }
@@ -735,6 +841,8 @@ impl Store {
             )? as usize)
         })
     }
+    /// Make blocked batches pending again. Counted under the caller's line.
+    #[track_caller]
     pub fn retry_blocked(&self, account: &str) -> Result<()> {
         self.control(account, |db| {
             db.execute(
@@ -781,47 +889,6 @@ impl Store {
         let rows=q.query_map([stream],|r|Ok((r.get(0)?,r.get(1)?)))?;Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
     }
-    pub fn append_event_once(
-        &self,
-        id: &str,
-        key: &str,
-        kind: &str,
-        data: &Value,
-    ) -> Result<Option<Event>> {
-        self.control(id, |db| {
-            let tx = db.transaction()?;
-            let receipt = format!("event:{key}");
-            let exists: i64 = tx.query_row(
-                "SELECT count(*) FROM runtime WHERE key=?1",
-                [&receipt],
-                |r| r.get(0),
-            )?;
-            if exists != 0 {
-                return Ok(None);
-            }
-            let seq: i64 =
-                tx.query_row("SELECT COALESCE(MAX(sequence),0)+1 FROM events", [], |r| {
-                    r.get(0)
-                })?;
-            let now = chrono::Utc::now().to_rfc3339();
-            tx.execute(
-                "INSERT INTO events VALUES(?1,?2,?3,?4)",
-                params![seq, kind, serde_json::to_string(data)?, now],
-            )?;
-            tx.execute(
-                "INSERT INTO runtime VALUES(?1,?2)",
-                params![receipt, seq.to_string().as_bytes()],
-            )?;
-            crate::trim_events(&tx)?;
-            tx.commit()?;
-            Ok(Some(Event {
-                cursor: seq.to_string(),
-                kind: kind.into(),
-                data: data.clone(),
-                created_at: now,
-            }))
-        })
-    }
     pub fn read_version(&self, id: &str, thread: &str) -> Result<String> {
         let key = format!("read-version:{thread}");
         Ok(self
@@ -834,7 +901,7 @@ impl Store {
         id: &str,
         threads: &[String],
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        anyhow::ensure!(threads.len() <= 200, "invalid_read_version_query");
+        anyhow::ensure!(threads.len() <= 200, codes::INVALID_READ_VERSION_QUERY);
         if threads.is_empty() {
             return Ok(Default::default());
         }
@@ -881,7 +948,7 @@ impl Store {
                 .and_then(|v| String::from_utf8(v).ok())
                 .unwrap_or_else(|| "0".into());
             if old != expected {
-                bail!("read_state_conflict");
+                bail!(codes::READ_STATE_CONFLICT);
             }
             let pending = format!("read-pending:{thread}");
             let existing = tx
@@ -891,7 +958,7 @@ impl Store {
                 .optional()?;
             let bytes = serde_json::to_vec(intent)?;
             if existing.as_ref().is_some_and(|v| v != &bytes) {
-                bail!("read_state_conflict");
+                bail!(codes::READ_STATE_CONFLICT);
             }
             let next = old
                 .parse::<u64>()?
@@ -1071,26 +1138,39 @@ mod tests {
     #[test]
     fn staging_and_received_cursor_commit_without_claiming_projection() {
         let (_t, store) = setup();
-        assert!(store
-            .stage_sync_if_new("test", "batch", b"encrypted original", b"encrypted cursor")
-            .unwrap());
+        let stage = |payload: &[u8], origin| {
+            store.stage_sync_if_new("test", "batch", payload, b"encrypted cursor", origin)
+        };
+        assert!(stage(b"encrypted original", "catchup").unwrap());
         assert_eq!(
             store.runtime("test", "received-cursor").unwrap().unwrap(),
             b"encrypted cursor"
         );
         assert_eq!(store.pending_sync("test").unwrap().len(), 1);
-        assert!(!store
-            .stage_sync_if_new("test", "batch", b"new nonce", b"encrypted cursor")
-            .unwrap());
+        // The batch's origin is staged with it, and a repeat leaves it.
+        assert!(!stage(b"new nonce", "live").unwrap());
+        let origin = store.runtime("test", "apply-origin:batch").unwrap();
+        assert_eq!(origin.as_deref(), Some(b"catchup".as_slice()));
         assert_eq!(
             store.pending_sync("test").unwrap()[0].1,
             b"encrypted original"
         );
         store.finish_sync("test", "batch").unwrap();
-        assert!(!store
-            .stage_sync_if_new("test", "batch", b"new nonce", b"encrypted cursor")
-            .unwrap());
+        assert!(!stage(b"new nonce", "live").unwrap());
         assert!(store.pending_sync("test").unwrap().is_empty());
+        // A batch staged just before a stop keeps its origin.
+        stage_then_reopen_keeps_the_origin();
+    }
+    fn stage_then_reopen_keeps_the_origin() {
+        let (t, store) = setup();
+        assert!(store
+            .stage_sync_if_new("test", "live", b"sealed", b"cursor", "live")
+            .unwrap());
+        drop(store);
+        let store = Store::open_existing(&t.path().join("data")).unwrap();
+        let origin = store.runtime("test", "apply-origin:live").unwrap();
+        assert_eq!(origin.as_deref(), Some(b"live".as_slice()));
+        assert_eq!(store.pending_sync("test").unwrap().len(), 1);
     }
     #[test]
     fn fresh_sync_admission_rolls_back_with_the_received_cursor() {
@@ -1100,9 +1180,11 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(store
-            .stage_sync_if_new("test", "batch", b"encrypted", b"cursor")
+            .stage_sync_if_new("test", "batch", b"encrypted", b"cursor", "live")
             .is_err());
         assert!(store.pending_sync("test").unwrap().is_empty());
+        let origin = store.runtime("test", "apply-origin:batch").unwrap();
+        assert!(origin.is_none());
         store
             .control("test", |db| {
                 db.execute_batch("DROP TRIGGER reject_cursor;")?;
@@ -1110,7 +1192,7 @@ mod tests {
             })
             .unwrap();
         assert!(store
-            .stage_sync_if_new("test", "batch", b"encrypted", b"cursor")
+            .stage_sync_if_new("test", "batch", b"encrypted", b"cursor", "live")
             .unwrap());
     }
     #[test]
@@ -1363,7 +1445,7 @@ mod runtime_prefix_tests {
             .stage_sync("test", "old", b"old sealed commands", b"message cursor")
             .unwrap();
         store.control("test", |db| {
-            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE contact_mutations;DROP TABLE retired_keys;PRAGMA user_version=7;")?;
+            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE contact_mutations;DROP TABLE retired_keys;DROP TABLE message_forwards;PRAGMA user_version=7;")?;
             Ok(())
         }).unwrap();
         drop(store);

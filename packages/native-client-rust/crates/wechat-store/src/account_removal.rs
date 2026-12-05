@@ -1,14 +1,12 @@
 //! Unregister profiles without deleting their official files or operational receipts.
 use super::*;
+use wechat_error::codes;
 
 impl Store {
     pub fn remove_account(&self, account: &str) -> Result<()> {
         // All account sidecar writes also hold this lock and recheck registration.
-        let mut registry = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        Self::require_registered(&registry, account)?;
+        let mut registry = self.registry()?;
+        registry.require_registered(account)?;
         let path = self.account_dir(account)?.join("agent/control.sqlite");
         if !fs::symlink_metadata(&path)?.is_file() || !wechat_platform::private_path(&path)? {
             bail!("invalid account sidecar permissions");
@@ -17,22 +15,54 @@ impl Store {
             .admitted
             .lock()
             .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
+        let mut controls = self
+            .controls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("control connection cache lock poisoned"))?;
+        if let Some(cached) = controls.remove(&path) {
+            Self::close_cached_control(&path, cached, &mut admitted)?;
+        }
         let (control, ()) = admission::open_prepared(
             &path,
+            &self.counted(Database::Control),
             Some(&admitted),
             operations::ACCOUNT_SCHEMA_VERSION,
             Self::prepare_account,
         )?;
-        let signed_in: bool = control.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key='account-state') AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')", [], |r| r.get(0))?;
-        if signed_in {
-            bail!("account_sign_out_required");
+        let check_result: Result<()> = (|| {
+            let signed_in: bool = control.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key='account-state') AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')", [], |r| r.get(0))?;
+            if signed_in {
+                bail!(codes::ACCOUNT_SIGN_OUT_REQUIRED);
+            }
+            let pending: bool = control.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE state NOT IN ('succeeded','failed','cancelled','rejected','expired','needs_login','needs_review')) OR EXISTS(SELECT 1 FROM runtime WHERE key='logout-pending') OR EXISTS(SELECT 1 FROM media_jobs WHERE state IN ('queued','running')) OR EXISTS(SELECT 1 FROM outbox WHERE state IN ('queued','submitting')) OR EXISTS(SELECT 1 FROM call_sessions WHERE state!='ended')", [], |r| r.get(0))?;
+            if pending {
+                bail!(codes::OPERATION_IN_PROGRESS);
+            }
+            Ok(())
+        })();
+        let close_result = match &check_result {
+            Err(error) if Self::is_fatal_control_error(error) => {
+                Self::close_without_checkpoint(control);
+                Ok(())
+            }
+            _ => control.close().map_err(|(_, error)| error),
+        };
+        if wechat_platform::use_current_user_default_owner().is_err() {
+            let _ = admission::reclaim_companions(&path);
         }
-        let pending: bool = control.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE state NOT IN ('succeeded','failed','cancelled','rejected','expired','needs_login','needs_review')) OR EXISTS(SELECT 1 FROM runtime WHERE key='logout-pending') OR EXISTS(SELECT 1 FROM media_jobs WHERE state IN ('queued','running')) OR EXISTS(SELECT 1 FROM outbox WHERE state IN ('queued','submitting')) OR EXISTS(SELECT 1 FROM call_sessions WHERE state!='ended')", [], |r| r.get(0))?;
-        if pending {
-            bail!("operation_in_progress");
-        }
-        control.close().map_err(|(_, error)| error)?;
-        admission::remember(&mut admitted, &path)?;
+        check_result?;
+        close_result?;
+        admitted.remove(&path);
+        Self::unregister(&mut registry, account)
+    }
+
+    /// Marks `account` removed in the registry, whose lock the caller holds,
+    /// and drops it from the registry's copy of the active accounts once the
+    /// change is committed.
+    pub(crate) fn unregister(
+        registry: &mut registry::RegistryGuard<'_>,
+        account: &str,
+    ) -> Result<()> {
         let tx = registry.transaction()?;
         // Retain profile paths, key references and IDs for recovery and prevent reuse
         // by an old account-scoped token. Only its display alias becomes available.
@@ -44,7 +74,10 @@ impl Store {
             "UPDATE account_settings SET alias=NULL WHERE account_id=?1",
             [account],
         )?;
-        tx.commit()?;
+        let committed = tx.commit();
+        registry.after_commit(committed, |active| {
+            active.remove(account);
+        })?;
         Ok(())
     }
 }
@@ -125,7 +158,7 @@ mod tests {
         assert!(keys.is_file());
         assert!(store.set_account_alias("direct", "renamed").is_err());
         assert!(store.set_keys_file("direct", &keys).is_err());
-        let registry = store.db.lock().unwrap();
+        let registry = store.registry().unwrap();
         let retained: String = registry
             .query_row(
                 "SELECT keys_file FROM account_settings WHERE account_id='direct'",
@@ -161,5 +194,75 @@ mod tests {
             })
             .unwrap();
         store.remove_account("one").unwrap();
+    }
+    #[test]
+    fn a_call_waiting_on_a_removal_finds_the_account_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
+        store.create_account("one").unwrap();
+        store.put_runtime("one", "value", b"before").unwrap();
+        // Hold the registry lock as `remove_account` does from its pending-work
+        // check to its commit, and start a sidecar call meanwhile. Whether the
+        // call waits for the lock or starts after it is released, it must see
+        // the removal: the commit and the copy of the active accounts change
+        // before the lock is released.
+        let mut registry = store.registry().unwrap();
+        let waiting = std::thread::spawn({
+            let store = store.clone();
+            move || store.runtime("one", "value")
+        });
+        Store::unregister(&mut registry, "one").unwrap();
+        drop(registry);
+        let error = waiting.join().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "account not found");
+        let error = store.put_runtime("one", "value", b"after").unwrap_err();
+        assert_eq!(error.to_string(), "account not found");
+        assert_eq!(
+            store.account("one").unwrap_err().to_string(),
+            "account not found"
+        );
+    }
+    #[test]
+    fn an_account_is_found_by_id_until_it_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        let missing = store.account("one").unwrap_err();
+        assert_eq!(missing.to_string(), "account not found");
+        let created = store.create_account("one").unwrap();
+        store.create_account("two").unwrap();
+        // A new account is usable on the very next call.
+        let found = store.account("one").unwrap();
+        assert_eq!(found.id, "one");
+        assert_eq!(found.profile_path, created.profile_path);
+        assert_eq!(found.storage_mode, "managed");
+        store.put_runtime("one", "value", b"new").unwrap();
+        store.remove_account("one").unwrap();
+        assert_eq!(
+            store.account("one").unwrap_err().to_string(),
+            "account not found"
+        );
+        assert_eq!(store.account("two").unwrap().id, "two");
+        // An ID no account may have is not found either, as before.
+        let invalid = store.account("../one").unwrap_err();
+        assert_eq!(invalid.to_string(), "account not found");
+    }
+    #[test]
+    fn a_closed_store_says_so_before_looking_up_the_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        store.create_account("one").unwrap();
+        store.put_runtime("one", "value", b"kept").unwrap();
+        store.close().unwrap();
+        for error in [
+            store.account("one").unwrap_err(),
+            store.account("missing").unwrap_err(),
+            store.runtime("one", "value").unwrap_err(),
+            store.runtime("missing", "value").unwrap_err(),
+            store.accounts().unwrap_err(),
+            store.keys_file("one").unwrap_err(),
+            store.account_settings("one").unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "store is closed");
+        }
     }
 }

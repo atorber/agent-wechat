@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
+use wechat_error::codes;
 use wechat_protocol::AccountState;
 
 fn call_authorization(state: &AccountState) -> Result<[u8; 32]> {
@@ -92,7 +93,7 @@ impl CallAuthorityLease {
 impl Core {
     /// Initial admission may read/profile-check credentials. Audio workers retain
     /// the returned lease and use current(), which performs no filesystem access.
-    pub fn call_authority(&self, account: &str) -> Result<CallAuthorityLease> {
+    pub(crate) fn call_authority(&self, account: &str) -> Result<CallAuthorityLease> {
         if self.stopping.load(Ordering::Acquire)
             || self.store.runtime(account, "logged-out")?.is_some()
             || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
@@ -102,7 +103,7 @@ impl Core {
                 .as_deref()
                 != Some(self.ownership_generation.as_bytes())
         {
-            bail!("auth_required");
+            bail!(codes::AUTH_REQUIRED);
         }
         let state = self.account_state(account)?;
         let mut lease = self.lease_for_call_state(account, &state)?;
@@ -118,13 +119,13 @@ impl Core {
         // rotate the accepted cache back to the older state it happened to read.
         let lease = self
             .cached_call_authority(account)
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         if lease.digest != call_authorization(state)? || !lease.current() {
-            bail!("auth_required");
+            bail!(codes::AUTH_REQUIRED);
         }
         Ok(lease)
     }
-    pub fn cached_call_authority(&self, account: &str) -> Option<CallAuthorityLease> {
+    pub(crate) fn cached_call_authority(&self, account: &str) -> Option<CallAuthorityLease> {
         let map = self.call_epochs.lock().ok()?;
         let e = map.get(account)?;
         if !e.generation.active.load(Ordering::Acquire) {

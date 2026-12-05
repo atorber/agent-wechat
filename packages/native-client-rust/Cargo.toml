@@ -1,15 +1,20 @@
 [workspace]
-members = ["crates/wechat-audio", "crates/wechat-calls", "crates/wechat-call-contracts", "crates/wechat-call-client", "crates/wechat-platform", "crates/wechat-store", "crates/wechat-media", "crates/wechat-profile", "crates/wechat-protocol", "crates/wechat-core", "crates/wechat-api", "crates/wx", "crates/wechat-simulator"]
+members = ["crates/wechat-error", "crates/wechat-audio", "crates/wechat-calls", "crates/wechat-call-contracts", "crates/wechat-call-client", "crates/wechat-platform", "crates/wechat-store", "crates/wechat-media", "crates/wechat-profile", "crates/wechat-protocol", "crates/wechat-core", "crates/wechat-api", "crates/wx", "crates/wechat-simulator"]
 resolver = "2"
 
 [workspace.package]
-version = "3.8.0"
+version = "4.0.0-beta.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.93.1"
 repository = "https://github.com/thisnick/agent-wechat"
 homepage = "https://thisnick.github.io/agent-wechat/reference/rust-libraries/"
 publish = false
+
+# Lints every workspace crate inherits through `[lints] workspace = true`.
+# Thresholds are in clippy.toml. See "Code health" in AGENTS.md.
+[workspace.lints.clippy]
+too_many_lines = "warn"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -29,6 +34,8 @@ filetime = "0.2"
 openssl = { version = "0.10", features = ["vendored"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+pinyin = "0.11"
+quick-xml = "0.38"
 zeroize = "1"
 
 # Encrypted-profile fixtures retain production KDF parameters. Optimize their

@@ -9,12 +9,12 @@ The `@agent-wechat/mcp-server` npm package turns the daemon's HTTP API into
 [Model Context Protocol](https://modelcontextprotocol.io) tools over stdio. Any
 MCP client can use it — Claude Code, Codex, Cursor, DeepSeek Harness and other
 agent frameworks. The package is standalone: it depends on nothing else in this
-repository at runtime and couples only to the daemon's [HTTP API](/use/api/) and
-to the same configuration conventions as the [`wx` CLI](/use/cli/).
+repository at runtime and couples only to the daemon's [HTTP API](/api/overview/) and
+to the same configuration conventions as the [`wx` CLI](/use/read/).
 
 Before you start you need a running daemon (see [connect your
-account](/setup/connect/)) and an API token (see [API
-tokens](/reference/tokens/)).
+account](/start/connect/)) and an API token (see [API
+tokens](/api/tokens/)).
 
 ## Tools
 
@@ -141,7 +141,7 @@ idempotency key. Look it up later with
 <Aside title="Good to know">
 - `needs_review` means unknown, not failed: WeChat may still have accepted the
   message. Look it up by key before doing anything else.
-- `wechat_push` sends text only. For attachments use the [HTTP API](/use/api/)
+- `wechat_push` sends text only. For attachments use the [HTTP API](/api/overview/)
   or the CLI.
 - Every client sharing the token shares the same WeChat account set: the
   daemon is one login per account, not one per client.

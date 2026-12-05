@@ -1,5 +1,6 @@
 //! Registry settings are separate from the official operating profile.
 use super::*;
+use wechat_error::codes;
 /// Hub policy; this is never written into an official WeChat profile.
 #[derive(Clone, Debug, Serialize, Deserialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -19,11 +20,8 @@ impl Default for AccountSettings {
 }
 impl Store {
     pub fn account_settings(&self, account: &str) -> Result<AccountSettings> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        Self::require_registered(&db, account)?;
+        let mut db = self.registry()?;
+        db.require_registered(account)?;
         use rusqlite::OptionalExtension;
         let limit = db
             .query_row(
@@ -39,13 +37,10 @@ impl Store {
     }
     pub fn set_account_settings(&self, account: &str, settings: &AccountSettings) -> Result<()> {
         if settings.auto_download_max_bytes > wechat_media::MAX_FILE_BYTES as u64 {
-            bail!("invalid_auto_download_limit");
+            bail!(codes::INVALID_AUTO_DOWNLOAD_LIMIT);
         }
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        Self::require_registered(&db, account)?;
+        let mut db = self.registry()?;
+        db.require_registered(account)?;
         db.execute("INSERT INTO account_settings(account_id,auto_download_max_bytes) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET auto_download_max_bytes=excluded.auto_download_max_bytes",params![account,settings.auto_download_max_bytes])?;
         Ok(())
     }
@@ -54,10 +49,7 @@ impl Store {
         if self.accounts()?.iter().any(|a| a.id == value) {
             return Ok(value.into());
         }
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         db.query_row(
             "SELECT s.account_id FROM account_settings s JOIN accounts a ON a.id=s.account_id WHERE s.alias=?1 AND a.removed_at IS NULL",
             [value],
@@ -67,10 +59,7 @@ impl Store {
     }
     pub fn account_alias(&self, account: &str) -> Result<Option<String>> {
         self.account(account)?;
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         use rusqlite::OptionalExtension;
         Ok(db
             .query_row(
@@ -92,13 +81,10 @@ impl Store {
             bail!("invalid account alias");
         }
         if alias != account && self.accounts()?.iter().any(|a| a.id == alias) {
-            bail!("account_alias_conflict");
+            bail!(codes::ACCOUNT_ALIAS_CONFLICT);
         }
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        Self::require_registered(&db, account)?;
+        let mut db = self.registry()?;
+        db.require_registered(account)?;
         let tx = db.transaction()?;
         use rusqlite::OptionalExtension;
         let existing: Option<String> = tx
@@ -109,7 +95,7 @@ impl Store {
             )
             .optional()?;
         if existing.is_some_and(|id| id != account) {
-            bail!("account_alias_conflict");
+            bail!(codes::ACCOUNT_ALIAS_CONFLICT);
         }
         tx.execute("INSERT INTO account_settings(account_id,alias)VALUES(?1,?2) ON CONFLICT(account_id)DO UPDATE SET alias=excluded.alias",params![account,alias])?;
         tx.commit()?;
@@ -176,7 +162,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         store.create_account("a").unwrap();
         store.set_account_alias("a", "personal").unwrap();
-        store.db.lock().unwrap().execute_batch("ALTER TABLE account_settings DROP COLUMN auto_download_max_bytes; PRAGMA user_version=3;").unwrap();
+        store.registry().unwrap().execute_batch("ALTER TABLE account_settings DROP COLUMN auto_download_max_bytes; PRAGMA user_version=3;").unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
         assert_eq!(store.resolve_account("personal").unwrap(), "a");

@@ -3,46 +3,60 @@
 These instructions apply to `packages/native-client-rust/`. Follow the
 repository's root `AGENTS.md` as well.
 
-## Prefer pure-Rust crypto and async transport APIs
+## Crates
 
-`wechat-protocol` currently retains its legacy OpenSSL crypto backend
-(`openssl-crypto`) and blocking OS-socket / `reqwest::blocking` I/O backends for
-`3.x` backwards compatibility while existing native callers migrate. Both legacy
-surfaces are scheduled for retirement in `#701`.
+Each crate has one job. A crate may depend only on crates above it in this
+table, and the "Uses" column lists the ones it depends on today.
 
-**For all new code, tests, and refactors:**
+| Crate | Job | Uses | Published |
+| --- | --- | --- | --- |
+| `wechat-error` | The error codes the daemon's crates raise and the API reports, and the `ErrorCode` type. Nothing else | none | no |
+| `wechat-platform` | OS boundaries: private files, permissions, network interfaces, Windows calls | none | yes |
+| `wechat-media` | Inspecting media bytes: images, video containers, WXGF; preparing stickers | platform (not on wasm) | yes |
+| `wechat-protocol` | WeChat transport, authentication and wire codecs. No storage | platform (not on wasm), media | yes |
+| `wechat-profile` | Reading and writing official-format profiles. See its own `AGENTS.md` | platform, media | yes |
+| `wechat-store` | Our own data: the account registry and each account's sidecar (pending work, receipts, idempotency, recovery). Its migrations are here | error, platform, media | no |
+| `wechat-calls` | Call session and audio/video building blocks. No devices, no storage | protocol (optional, on by default, not on wasm) | yes |
+| `wechat-call-contracts` | Messages and binary framing of the calls WebSocket | calls | no |
+| `wechat-audio` | Microphone and speaker devices | none | no |
+| `wechat-call-client` | Client side of a call for `wx` and the desktop app: WebSocket, audio and camera capture, mixing, decoding | calls, call-contracts, audio | no |
+| `wechat-core` | Account actors: sync, sending, media jobs, calls. Joins protocol, profile and store | platform, media, protocol, profile, store, calls, call-contracts | no |
+| `wechat-api` | The daemon's HTTP API, events and calls WebSocket. Generates the TypeScript contracts (`contracts.rs`); some payload types are defined in `wechat-core` | core, store, profile, calls, platform | no |
+| `wechat-simulator` | A local stand-in for the WeChat upstream that exchanges decoded messages (no WeChat transport), and the `wx-dev` and `wx-calls-fixture` executables | api, core, store, profile, protocol, platform | no |
+| `wx` (package `wx-native`) | The CLI and daemon executable | api, core, store, profile, media, platform, calls, audio, call-client | no |
 
-1. **Use pure-Rust crypto (`pure-rust-crypto`) and portable `crypto` APIs.** Do
-   not add new OpenSSL dependencies, `openssl`-typed signatures, or callers of
-   the legacy OpenSSL helpers in `wechat-protocol`. (SQLCipher in
-   `wechat-profile` and `wechat-store` remains OpenSSL-backed separately.)
-2. **Use async `ProtocolTransport` / `HttpTransport` APIs.** Put protocol,
+- Put new code in the crate whose job it matches. Don't put a type in a crate
+  only because other crates can already reach it: `wechat-platform` is not a
+  home for shared types that have nothing to do with the OS.
+- If nothing fits, say so and propose where it should go before adding a crate
+  or a dependency between crates.
+- A published crate has users outside this repository. See "Published crates"
+  under "Code health" in the root `AGENTS.md` before changing its public items.
+- Keep the table current when a crate is added, or its job or dependencies
+  change.
+
+## Keep `wechat-protocol` async and pure Rust
+
+Since 4.0 (`#701`), `wechat-protocol` has no blocking I/O API and no OpenSSL
+dependency. Every `NativeClient` is bound to a `ProtocolTransport`.
+
+1. **Use the `crypto` module.** Do not add an OpenSSL dependency or
+   `openssl`-typed signatures to `wechat-protocol`. (SQLCipher in
+   `wechat-profile` and `wechat-store` remains OpenSSL-backed separately.) The
+   `pure-rust-crypto` feature selects nothing; it is kept so manifests and CI
+   commands that name it still resolve.
+2. **Use the async `ProtocolTransport` / `HttpTransport` APIs.** Put protocol,
    framing, validation, and state-machine logic in shared sans-I/O cores
    (`mmtls::SessionCore`, `DownloadState`, upload builders) so it works on both
-   native and `wasm32-unknown-unknown`. Do not add new features or new callers
-   to the legacy blocking `std::net::TcpStream` or `reqwest::blocking` paths.
+   native and `wasm32-unknown-unknown`. Do not add blocking
+   `std::net::TcpStream` or `reqwest::blocking` paths, or `spawn_blocking`
+   wrappers around protocol requests.
 3. **Keep `wasm32-unknown-unknown` clean.** Verify that `wechat-media` and
    `wechat-protocol --no-default-features --features pure-rust-crypto` pass
    `wasm32-unknown-unknown` Clippy (`-D warnings`) when changing shared code.
-
-## Legacy APIs to avoid in new code
-
-The public blocking APIs below, and `NativeClient::new` / `from_account*`
-without a transport, are `#[deprecated]` since 3.2 and are removed in 4.0
-(#701); the internal `CdnSession`, `push::Connection` and `spawn_blocking`
-fallbacks are reachable only through them. No workspace crate outside
-`wechat-protocol` uses them, and CI's warning-denying Clippy keeps it that
-way. Inside `wechat-protocol`, only the modules that define or still use the
-deprecated items allow the lint, until 4.0 deletes them.
-
-| Legacy (avoid in new code; tracked in `#701`) | Preferred replacement |
-| --- | --- |
-| `openssl-crypto` feature, `crypto::openssl_backend`, `crypto::Ecdh::generate`, `crypto::Ecdh::from_private`, `crypto::cbc` | `pure-rust-crypto` feature, `crypto::Curve`, `Ecdh::generate_for`, `Ecdh::from_private_for`, `crypto::cbc_encrypt`, `crypto::cbc_decrypt` |
-| `mmtls::Session`, `mmtls::short_exchange` | `mmtls::AsyncSession`, `mmtls::short_exchange_async` |
-| `push::Connection`, `AccountPushConnection`, `NativeClient::open_push_connection_blocking` | `push::AsyncConnection`, `AsyncPushConnection`, `NativeClient::open_push_connection` |
-| Blocking `NativeClient` login and escape hatches (`start_*_login`, `poll_login`, `complete_login`, `refresh_qr_login`, `*_blocking`, `spawn_blocking` fallbacks) | `NativeClient::with_transport`, `from_account_with_transport*` with `ProtocolTransport::native()` on native targets, `*_login_async`, and `NativeClient` async RPCs |
-| Blocking `CdnSession`, `CdnClient::{download*, upload*}`, `PreparedFileUpload` | `CdnClient::*_async` over `NativeHttpTransport` (`DestinationPolicy::System`), `PreparedAsyncUpload::from_file` / `FileUploadSource`, `AsyncDownloadSink` |
-| Blocking `download_advertised_avatar`, `fetch_sticker*`, `fetch_link_thumbnail`, `fetch_tp_media*`, `fetch_channels_video` | `download_advertised_avatar_async`, `fetch_sticker*_async`, `fetch_link_thumbnail_async`, `fetch_tp_media*_async`, `fetch_channels_video_async` over `NativeHttpTransport` (`DestinationPolicy::PublicOnly`) |
+4. **Test primitives against published vectors.** A cryptographic primitive
+   needs a known-answer test whose expected values come from a public standard
+   (RFC, NIST), cited in a comment, not from this crate's own output.
 
 ## Runtime notes
 
@@ -58,5 +72,8 @@ and reason. Retention reads lifetimes from that list.
 - `scripts/smoke/soak.mjs` repeats activity against the simulator and fails on a
   key of no kind, queued work that never drains, per-entity notes that keep
   growing, traffic notes that grow faster over time, leftover admission copies,
-  or requests while idle. Let CI run it on pull requests and nightly
+  requests while idle, or store work beyond the limits pinned in the script
+  (the background loops running, connections, writes and statements per loop
+  pass while idle, the hub's own connections and writes per operation, empty
+  write transactions), which it reads from `wx-dev hub`. Let CI run it on pull requests and nightly
   (`soak.yml`) instead of running it locally unless reproducing a soak failure.

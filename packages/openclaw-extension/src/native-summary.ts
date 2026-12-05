@@ -44,33 +44,79 @@ export function isKnownNativeSummary(summary: MessageSummary | null | undefined)
   return !!summary && KNOWN_SUMMARY_KINDS.has(summary.kind);
 }
 
+/**
+ * Strip per-read local/ephemeral enrichment fields so custody hashes and
+ * pre-dispatch rechecks stay stable across list vs. single-message reads.
+ */
+export function comparableNativeSummary(summary: MessageSummary): MessageSummary {
+  if (summary.kind !== "contact_card") return summary;
+  const { recipientRef: _recipientRef, contactId: _contactId, isSelf: _isSelf, avatarAvailable: _avatarAvailable, ...stable } = summary;
+  return stable;
+}
+
+export function sameNativeSummary(a: MessageSummary | null | undefined, b: MessageSummary | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return JSON.stringify(comparableNativeSummary(a)) === JSON.stringify(comparableNativeSummary(b));
+}
+
 export function summaryQuoteLabel(summary: MessageSummary): string {
   switch (summary.kind) {
-    case "contact_card": return "contact card";
-    case "call": return summary.media === "video" ? "video call" : summary.media === "voice" ? "voice call" : "call";
-    case "note": return "note";
-    case "mini_program": return "Mini Program";
-    case "channels_live": return "Channels Live";
-    case "transfer": return "transfer";
-    case "red_packet": return "red packet";
-    case "split_bill": return "split bill";
-    case "location_sharing": return "location sharing notice";
-    case "file_upload": return "file upload notice";
-    case "group_announcement": return "group announcement";
-    default: return "message";
+    case "contact_card":
+      return "contact card";
+    case "call":
+      return summary.media === "video" ? "video call" : summary.media === "voice" ? "voice call" : "call";
+    case "note":
+      return "note";
+    case "mini_program":
+      return "Mini Program";
+    case "channels_live":
+      return "Channels Live";
+    case "transfer":
+      return "transfer";
+    case "red_packet":
+      return "red packet";
+    case "split_bill":
+      return "split bill";
+    case "location_sharing":
+      return "location sharing notice";
+    case "file_upload":
+      return "file upload notice";
+    case "group_announcement":
+      return "group announcement";
+    default:
+      return "message";
   }
 }
 
 export function formatNativeSummary(summary: MessageSummary, fallback?: string | null): string {
   switch (summary.kind) {
     case "contact_card": {
-      const kindLabel = summary.cardKind === "official_account" ? "Official Account"
-        : summary.cardKind === "wecom" ? "WeCom"
-        : summary.cardKind === "customer_support" ? "Customer Support"
-        : summary.cardKind === "photo_account" ? "Photo Account"
-        : "Personal";
-      const name = summary.nickname?.trim() || summary.username?.trim() || "Unknown";
-      const extra = [summary.organization?.trim(), summary.certInfo?.trim()].filter(Boolean).join(" · ");
+      const kindLabel =
+        summary.cardKind === "official_account"
+          ? "Official Account"
+          : summary.cardKind === "wecom"
+            ? "WeCom"
+            : summary.cardKind === "customer_support"
+              ? "Customer Support"
+              : summary.cardKind === "photo_account"
+                ? "Photo Account"
+                : "Personal";
+      const nickname = summary.nickname?.trim();
+      const rawUsername = summary.username?.trim();
+      const username = rawUsername && !rawUsername.endsWith("@stranger") ? rawUsername : undefined;
+      const name = nickname || username || "Unknown";
+      const alias = summary.alias?.trim();
+      const region = summary.region?.trim();
+      const extra = [
+        summary.verified ? "Verified" : undefined,
+        summary.organization?.trim(),
+        summary.certInfo?.trim(),
+        alias ? `WeChat ID: ${alias}` : undefined,
+        username && username !== name ? `Username: ${username}` : undefined,
+        region ? `Region: ${region}` : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ");
       return `[Contact card (${kindLabel})] ${name}${extra ? ` (${extra})` : ""}`;
     }
     case "call": {

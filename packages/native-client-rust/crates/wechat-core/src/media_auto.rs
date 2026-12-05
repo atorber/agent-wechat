@@ -1,5 +1,6 @@
 //! Receipt-time hub downloads, independent of API clients and UI visibility.
 use super::*;
+use wechat_error::codes;
 
 // Keep the existing voice queue readable across daemon upgrades.
 const VOICE_PREFIX: &str = "received-voice:";
@@ -7,7 +8,9 @@ const MEDIA_PREFIX: &str = "received-media:";
 
 pub(super) fn advertised_length(plan: &DownloadPlan) -> Option<u64> {
     match plan {
-        DownloadPlan::Cdn { descriptor } => descriptor.expected_bytes,
+        DownloadPlan::Cdn { descriptor } | DownloadPlan::ChatHistoryCdn { descriptor, .. } => {
+            descriptor.expected_bytes
+        }
         DownloadPlan::TpHttp { descriptor } => descriptor.expected_bytes,
         DownloadPlan::Voice { length, .. } => Some(u64::from(*length)),
         DownloadPlan::Sticker { descriptor } => Some(descriptor.expected_bytes),
@@ -52,7 +55,11 @@ impl Core {
         let assets = match self.media_assets(account, message) {
             Ok(assets) => assets,
             Err(error) => {
-                if error.to_string() != "unsupported_application_media" {
+                // Neither has a message-level attachment: application messages without media,
+                // and chat histories, whose items are not downloaded automatically.
+                if !codes::UNSUPPORTED_APPLICATION_MEDIA.is(&error)
+                    && !codes::CHAT_HISTORY_ITEM_REQUIRED.is(&error)
+                {
                     self.store.append_event_once(
                         account,
                         &format!("auto-media-unavailable:{message}"),
@@ -117,12 +124,12 @@ impl Core {
                         .request
                         .asset_id
                         .as_deref()
-                        .context("invalid_automatic_media")?,
+                        .context(codes::INVALID_AUTOMATIC_MEDIA)?,
                 )?;
                 ensure!(
                     asset.message_id.as_deref() == Some(message_id.as_str())
                         && asset.variant == pending.request.quality,
-                    "invalid_automatic_media"
+                    codes::INVALID_AUTOMATIC_MEDIA
                 );
                 if asset.auto_download_allowed != Some(true) {
                     return Ok(None);
@@ -137,7 +144,13 @@ impl Core {
                     admitted += 1;
                 }
                 Ok(None) => self.store.clear_runtime(account, &key)?,
-                Err(error) if error.to_string() == "media_queue_full" => break,
+                Err(error)
+                    if error
+                        .downcast_ref::<wechat_store::MediaQueueFullError>()
+                        .is_some() =>
+                {
+                    break
+                }
                 Err(_) => {
                     pending.attempts = pending.attempts.saturating_add(1);
                     if pending.attempts >= 3 {
@@ -158,11 +171,25 @@ impl Core {
         Ok(admitted)
     }
 
+    pub(crate) fn media_network_suspended(&self, account: &str) -> Result<bool> {
+        let disconnected =
+            self.store.runtime(account, "desired")?.as_deref() == Some(b"disconnected");
+        let auto_disabled = self.store.runtime(account, "auto-connect")?.as_deref() == Some(b"0")
+            && self
+                .store
+                .runtime(account, "validated-generation")?
+                .as_deref()
+                != Some(self.ownership_generation.as_bytes());
+        Ok(disconnected || auto_disabled)
+    }
+
     pub(crate) fn start_received_media_worker(self: &Arc<Self>, account: &str) {
         let core = self.clone();
         let account = account.to_owned();
         tokio::spawn(async move {
+            let _running = core.loop_running(crate::LoopKind::ReceivedMedia);
             loop {
+                let pass = core.loop_pass(crate::LoopKind::ReceivedMedia);
                 if core.stopping.load(Ordering::SeqCst) || core.store.account(&account).is_err() {
                     break;
                 }
@@ -175,6 +202,7 @@ impl Core {
                     })
                     .await;
                 }
+                drop(pass);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });

@@ -2,6 +2,9 @@ use super::*;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Notify};
 
+#[path = "admission_tests.rs"]
+mod admission;
+
 struct Attempt {
     request: BackendRequest,
     sink: BackendSink,
@@ -516,74 +519,6 @@ async fn mute_interrupts_queued_audio_once_and_sends_silence_in_the_new_generati
     service.validate_media(&media.id).await.unwrap();
     sink.ended().await.unwrap();
     assert!(sink.peer_microphone(true).await.is_err());
-}
-
-#[tokio::test]
-async fn held_initial_start_is_revoked_by_cancel_or_disconnect_and_cannot_revive() {
-    for (cancel, terminal) in [(true, false), (false, false), (true, true)] {
-        let (backend, mut attempts) = FakeBackend::new();
-        *backend.stop_outcome.lock().unwrap() = BackendOutcome::Uncertain;
-        let service = Arc::new(CallService::new(backend.clone()));
-        let mut owner = ready(&service, "a", "owner").await;
-        service
-            .command(&owner.client_id, dial("held-start"))
-            .await
-            .unwrap();
-        let (_, call, _, _) = result(&mut owner, "held-start").await;
-        let view = state(&mut owner, CallState::Dialing).await;
-        let attempt = next_attempt(&mut attempts).await;
-        assert!(attempt.sink.is_current());
-        if cancel {
-            service
-                .command(
-                    &owner.client_id,
-                    CallCommand::Cancel {
-                        request_id: "cancel-held".into(),
-                        call_id: call.unwrap(),
-                        expected_revision: view.revision,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                result(&mut owner, "cancel-held").await.0,
-                CallCommandStatus::Accepted
-            );
-            assert!(attempts.try_recv().is_err());
-        } else {
-            service.disconnect(&owner.client_id).await;
-        }
-        assert!(!attempt.sink.is_current());
-        attempt
-            .reply
-            .send(Ok(if terminal {
-                BackendOutcome::Ended
-            } else {
-                BackendOutcome::Connected
-            }))
-            .unwrap_or_else(|_| panic!("held start outcome"));
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-            if !service
-                .current("a", "observer")
-                .await
-                .unwrap()
-                .availability
-                .busy
-            {
-                break;
-            }
-        }
-        assert!(
-            !service
-                .current("a", "observer")
-                .await
-                .unwrap()
-                .availability
-                .busy
-        );
-        assert!(!attempt.sink.is_current());
-    }
 }
 
 #[tokio::test]
@@ -1331,6 +1266,7 @@ async fn conference_creation_and_later_invitation_keep_admission_outcomes_separa
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines)]
 async fn video_negotiation_camera_control_and_binary_frames_work_independently_of_audio() {
     let (backend, mut attempts) = FakeBackend::new();
     backend.video_enabled.store(true, Ordering::Release);
@@ -1637,6 +1573,7 @@ async fn video_negotiation_camera_control_and_binary_frames_work_independently_o
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines)]
 async fn attach_media_replays_pre_attach_video_gop_and_requests_keyframe_on_gap() {
     let (backend, mut attempts) = FakeBackend::new();
     backend.video_enabled.store(true, Ordering::Release);
@@ -2139,6 +2076,7 @@ async fn clear_video_drops_queued_synced_frames_keeps_camera_on_and_requests_key
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines)]
 async fn shared_clock_single_long_gop_overflow_drops_until_next_keyframe() {
     let (backend, mut attempts) = FakeBackend::new();
     backend.video_enabled.store(true, Ordering::Release);

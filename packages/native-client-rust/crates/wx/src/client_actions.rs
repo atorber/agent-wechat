@@ -384,38 +384,7 @@ pub async fn resource(r: &Remote, kind: &str, command: ResourceAction) -> Result
         }
     }
 }
-pub async fn wait_resource(r: &Remote, mut value: Value, kind: &str, wait: u64) -> Result<Value> {
-    let max_wait = if kind == "jobs" { 3600 } else { 900 };
-    if wait > max_wait {
-        bail!("wait must be at most{max_wait}seconds");
-    }
-    if wait == 0 {
-        return Ok(value);
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(wait);
-    while matches!(
-        value["state"].as_str(),
-        Some("queued" | "running" | "preparing" | "uploading" | "submitting")
-    ) {
-        if std::time::Instant::now() >= deadline {
-            value["clientWaitExpired"] = json!(true);
-            return Ok(value);
-        }
-        tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);value["clientInterrupted"]=json!(true);return Ok(value);},_=tokio::time::sleep(Duration::from_millis(250))=>{}}
-        let id = value["id"].as_str().context("resource identity missing")?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let request_path = r.path(&format!("{kind}/{}", encode(id)))?;
-        let next = tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);value["clientInterrupted"]=json!(true);return Ok(value);},next=tokio::time::timeout(remaining,r.get(&request_path))=>next};
-        match next {
-            Ok(result) => value = result?,
-            Err(_) => {
-                value["clientWaitExpired"] = json!(true);
-                return Ok(value);
-            }
-        }
-    }
-    Ok(value)
-}
+pub use crate::wait::wait_resource;
 pub(super) fn write_replace(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().context("invalid receipt path")?;
     let mut output = wechat_platform::private_tempfile_in(parent, ".wx-receipt-")?;
@@ -456,12 +425,7 @@ fn receipt_with_video_quality(
         .parent()
         .context("client config location missing")?
         .join("receipts");
-    std::fs::create_dir_all(&directory)?;
-    let metadata = std::fs::symlink_metadata(&directory)?;
-    if !metadata.is_dir() || !wechat_platform::owned_path(&directory)? {
-        bail!("receipt directory must be owned by this user");
-    }
-    wechat_platform::protect_path(&directory, true)?;
+    ensure_private_user_dir(&directory, "receipt directory")?;
     let path = directory.join(format!(
         "{:x}.json",
         Sha256::digest(format!("{}\0{}\0{key}", r.base, r.account()?).as_bytes())
@@ -569,6 +533,124 @@ pub async fn recall(
     result["receiptPath"] = json!(path);
     Ok(result)
 }
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward(
+    r: &Remote,
+    config: &settings::File,
+    destination: String,
+    message_ids: Vec<String>,
+    from: Option<String>,
+    mode: String,
+    title: Option<String>,
+    note: Option<String>,
+    key: Option<String>,
+    detach: bool,
+    wait: u64,
+) -> Result<Value> {
+    if destination.is_empty() || destination.len() > 256 {
+        bail!("invalid destination chat ID");
+    }
+    if message_ids.is_empty() || message_ids.len() > 100 {
+        bail!("provide between 1 and 100 message IDs");
+    }
+    if title.is_some() && mode != "combine" {
+        bail!("--title is only valid with --mode combine");
+    }
+    if wait > 900 {
+        bail!("wait must be at most 900 seconds");
+    }
+    let mut body = json!({
+        "destination": destination,
+        "messageIds": message_ids,
+        "mode": mode,
+    });
+    if let Some(source_thread) = &from {
+        body["sourceThreadId"] = json!(source_thread);
+    }
+    if let Some(title_value) = &title {
+        body["title"] = json!(title_value);
+    }
+    if let Some(note_value) = &note {
+        body["note"] = json!(note_value);
+    }
+    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&body)?));
+    let key = key.unwrap_or_else(|| format!("forward-{}", uuid::Uuid::new_v4()));
+    let (path, mut saved) = receipt(
+        config,
+        r,
+        &destination,
+        "message_forward",
+        &hash,
+        &key,
+        None,
+    )?;
+    eprintln!("Forward receipt: {}", path.display());
+    let op = if let Some(id) = saved["operationId"].as_str() {
+        r.get(&r.path(&format!("operations/{}", encode(id)))?)
+            .await?
+    } else {
+        saved["state"] = json!("submitting");
+        write_replace(&path, &saved)?;
+        let op = match r
+            .request(
+                reqwest::Method::POST,
+                &r.path("forwards")?,
+                Some(body),
+                Some(&key),
+            )
+            .await
+        {
+            Ok(op) => op,
+            Err(err) => {
+                let described = outcome::describe(&err);
+                let definite_client_rejection = matches!(described.exit, 4 | 9)
+                    || described.message.starts_with("daemon request failed (4");
+                if definite_client_rejection {
+                    saved["state"] = json!("rejected");
+                    saved["errorCode"] = json!(described.code);
+                    let _ = write_replace(&path, &saved);
+                    return Err(err);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "forward response unavailable; keep the same request and key from receipt {} and inspect the daemon before retrying",
+                        path.display()
+                    )
+                });
+            }
+        };
+        validate_forward_operation(r, &op, &destination, None)?;
+        saved["operationId"] = op["id"].clone();
+        saved["state"] = json!("accepted_by_daemon");
+        write_replace(&path, &saved)?;
+        op
+    };
+    let operation_id = saved["operationId"]
+        .as_str()
+        .context("invalid forward operation receipt")?;
+    let mut result = wait_operation_checked(r, op, if detach { 0 } else { wait }, |value| {
+        validate_forward_operation(r, value, &destination, Some(operation_id))
+    })
+    .await?;
+    result["receiptPath"] = json!(path);
+    Ok(result)
+}
+fn validate_forward_operation(
+    r: &Remote,
+    operation: &Value,
+    destination: &str,
+    expected_id: Option<&str>,
+) -> Result<()> {
+    if operation["accountId"].as_str() != Some(r.account()?)
+        || operation["kind"] != "message_forward"
+        || operation["id"].as_str().is_none_or(str::is_empty)
+        || expected_id.is_some_and(|id| operation["id"].as_str() != Some(id))
+        || operation["result"]["destination"].as_str() != Some(destination)
+    {
+        bail!("daemon returned an unexpected forward operation");
+    }
+    Ok(())
+}
 fn validate_recall_operation(
     r: &Remote,
     operation: &Value,
@@ -598,6 +680,7 @@ pub async fn send(
     title: Option<String>,
     description: Option<String>,
     thumbnail_url: Option<String>,
+    contact_card: Option<String>,
     text: Option<String>,
     quote_message_id: Option<String>,
     quote_server_id: Option<String>,
@@ -621,6 +704,7 @@ pub async fn send(
         title,
         description,
         thumbnail_url,
+        contact_card,
         text,
         quote_message_id,
         quote_server_id,
@@ -641,6 +725,7 @@ pub async fn send(
 }
 
 #[allow(clippy::too_many_arguments)] // Mirrors one command's mutually exclusive payload flags.
+#[expect(clippy::too_many_lines)]
 pub async fn send_with_replay_status(
     r: &Remote,
     config: &settings::File,
@@ -649,6 +734,7 @@ pub async fn send_with_replay_status(
     title: Option<String>,
     description: Option<String>,
     thumbnail_url: Option<String>,
+    contact_card: Option<String>,
     text: Option<String>,
     quote_message_id: Option<String>,
     quote_server_id: Option<String>,
@@ -708,10 +794,22 @@ pub async fn send_with_replay_status(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    if inputs.len() + usize::from(text.is_some()) + usize::from(share.is_some()) != 1 {
-        bail!("choose exactly one of --text/--share/--image/--file/--video/--voice");
+    if inputs.len()
+        + usize::from(text.is_some())
+        + usize::from(share.is_some())
+        + usize::from(contact_card.is_some())
+        != 1
+    {
+        bail!("choose exactly one of --text/--share/--contact-card/--image/--file/--video/--voice");
     }
-    let (kind, bytes, name) = if let Some(url) = share {
+    let (kind, bytes, name) = if let Some(contact_id) = contact_card {
+        let request = wechat_core::ContactCardSendRequest::ContactCard {
+            thread_id: thread.clone(),
+            contact_id,
+        };
+        request.validate()?;
+        ("contact_card", serde_json::to_vec(&request)?, None)
+    } else if let Some(url) = share {
         let request = wechat_core::ShareSendRequest::Share {
             thread_id: thread.clone(),
             title: title.context("--share requires --title")?,
@@ -797,13 +895,17 @@ pub async fn send_with_replay_status(
         value["receiptPath"] = json!(path);
         return Ok((value, true));
     }
-    let (mut result, resource) = if kind == "text" || kind == "share" {
+    let (mut result, resource) = if kind == "text" || kind == "share" || kind == "contact_card" {
         (
             r.request(
                 reqwest::Method::POST,
                 &r.path("sends")?,
                 Some(
-                    if kind == "share" || quote.is_some() || mentions.is_some() {
+                    if kind == "share"
+                        || kind == "contact_card"
+                        || quote.is_some()
+                        || mentions.is_some()
+                    {
                         serde_json::from_slice(&bytes)?
                     } else {
                         json!({"threadId":thread,"text":std::str::from_utf8(&bytes)?})
@@ -879,122 +981,10 @@ fn send_kind_source_limit(kind: &str) -> Result<usize> {
     };
     Ok(kind.max_source_bytes())
 }
-#[allow(clippy::too_many_arguments)] // One command's identity, quality, output and wait policy.
-pub async fn media(
-    r: &Remote,
-    thread: &str,
-    message: &str,
-    quality: &str,
-    output: Option<PathBuf>,
-    cached_only: bool,
-    detach: bool,
-    wait: u64,
-) -> Result<Value> {
-    let record = r
-        .get(&r.path(&format!("messages/{}", encode(message)))?)
-        .await?;
-    if record["threadId"] != thread {
-        bail!("message does not belong to selected thread");
-    }
-    let quality = if quality == "full" {
-        "original"
-    } else {
-        quality
-    };
-    let list = r
-        .get(&r.path(&format!("messages/{}/media", encode(message)))?)
-        .await?;
-    let items = list["items"].as_array().context("invalid media catalog")?;
-    let mut candidates = items
-        .iter()
-        .filter(|a| {
-            a["state"] == "available" && (quality == "best" || a["actualVariant"] == quality)
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|a| match a["actualVariant"].as_str() {
-        Some("original") => 0,
-        Some("standard" | "normal") => 1,
-        Some("thumbnail") => 2,
-        _ => 3,
-    });
-    let found = candidates.first().copied().cloned();
-    let asset = if let Some(asset) = found {
-        asset
-    } else if cached_only {
-        return Ok(json!({"state":"not_cached","quality":quality,"messageId":message}));
-    } else {
-        let job = r
-            .post(
-                &r.path(&format!("messages/{}/media-transfers", encode(message)))?,
-                json!({"messageId":message,"quality":quality}),
-            )
-            .await?;
-        let job = wait_resource(r, job, "jobs", if detach { 0 } else { wait }).await?;
-        if !matches!(
-            job["state"].as_str(),
-            Some("succeeded" | "available" | "completed")
-        ) {
-            return Ok(job);
-        }
-        let id = job["assetId"]
-            .as_str()
-            .context("completed transfer asset missing")?;
-        r.get(&r.path(&format!("media/{}", encode(id)))?).await?
-    };
-    if let Some(path) = output {
-        if asset["state"] != "available" {
-            return Ok(asset);
-        }
-        let id = asset["id"].as_str().context("media identity missing")?;
-        let response = r
-            .response_with_timeout(
-                reqwest::Method::GET,
-                &r.path(&format!("media/{}/content", encode(id)))?,
-                None,
-                None,
-                Duration::from_secs(3600),
-            )
-            .await?;
-        super::private_media_output(
-            &path,
-            response,
-            media_output_limit(asset["kind"].as_str()),
-            asset["byteLength"].as_u64(),
-            asset["sha256"].as_str(),
-        )
-        .await?;
-        let mut asset = asset;
-        asset["output"] = json!(path);
-        return Ok(asset);
-    }
-    Ok(asset)
-}
-
-/// Saved files and videos use the daemon's 512 MiB download ceiling; the
-/// output writer streams to disk and still checks size and SHA-256.
-fn media_output_limit(kind: Option<&str>) -> usize {
-    match kind {
-        Some("file" | "video") => wechat_core::MAX_SOURCE_BYTES,
-        _ => 128 * 1024 * 1024,
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn media_output_limits_follow_download_ceilings_not_send_limits() {
-        assert_eq!(
-            media_output_limit(Some("file")),
-            wechat_core::MAX_SOURCE_BYTES
-        );
-        // Matches wechat-protocol's incoming MAX_VIDEO_DOWNLOAD_BYTES.
-        assert_eq!(media_output_limit(Some("video")), 536_870_912);
-        for kind in [Some("image"), Some("voice"), Some("sticker"), None] {
-            assert_eq!(media_output_limit(kind), 128 * 1024 * 1024);
-        }
-    }
 
     #[test]
     fn chat_pin_commands_keep_mutation_options_and_require_a_target() {
@@ -1170,6 +1160,23 @@ mod tests {
         }
     }
     #[test]
+    fn contact_card_flags_are_mutually_exclusive_with_other_payloads() {
+        assert!(
+            Cli::try_parse_from(["wx", "messages", "send", "peer", "--contact-card", "self",])
+                .is_ok()
+        );
+        for flags in [
+            vec!["--contact-card", "self", "--text", "hi"],
+            vec!["--contact-card", "self", "--mention-all"],
+        ] {
+            assert!(Cli::try_parse_from(
+                ["wx", "messages", "send", "peer"].into_iter().chain(flags)
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn quote_flags_require_both_ids_and_a_text_payload() {
         let base = ["wx", "messages", "send", "peer", "--text", "Reply"];
         let valid = [
@@ -1253,6 +1260,7 @@ mod tests {
                 remote,
                 config,
                 "peer".into(),
+                None,
                 None,
                 None,
                 None,
@@ -1474,6 +1482,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 vec![],
                 false,
                 (kind == "image").then(|| path.clone()),
@@ -1492,5 +1501,131 @@ mod tests {
                 .to_string()
                 .contains("source must be a nonempty regular file"));
         }
+    }
+
+    #[tokio::test]
+    async fn forward_4xx_rejection_returns_clean_error_and_marks_receipt_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(
+            status: &str,
+            body: &str,
+        ) -> (reqwest::Url, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status = status.to_owned();
+            let body = body.to_owned();
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+            (
+                reqwest::Url::parse(&format!("http://{addr}/")).unwrap(),
+                task,
+            )
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = settings::File {
+            path: temp.path().join("client.toml"),
+            settings: Default::default(),
+        };
+
+        // 1. Clean 400 validation error: direct error without "forward response unavailable",
+        //    and receipt transitions to "rejected" instead of staying "submitting".
+        let (url, task) = serve_once(
+            "400 Bad Request",
+            r#"{"error":{"code":"unsupported_forward_message_type"}}"#,
+        )
+        .await;
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            url,
+            "synthetic-test-token",
+            Some("synthetic".into()),
+        );
+        let err = forward(
+            &remote,
+            &config,
+            "filehelper".into(),
+            vec!["msg_1".into()],
+            None,
+            "separate".into(),
+            None,
+            None,
+            Some("fwd-400-key".into()),
+            false,
+            0,
+        )
+        .await
+        .unwrap_err();
+        task.await.unwrap();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("unsupported_forward_message_type"),
+            "unexpected error: {rendered}"
+        );
+        assert!(
+            !rendered.contains("forward response unavailable"),
+            "4xx rejection must not look like an unavailable response: {rendered}"
+        );
+        let receipt_path = temp.path().join("receipts").join(format!(
+            "{:x}.json",
+            Sha256::digest(format!("{}\0synthetic\0fwd-400-key", remote.base).as_bytes())
+        ));
+        let receipt_json: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt_json["state"], "rejected");
+        assert_eq!(
+            receipt_json["errorCode"],
+            "unsupported_forward_message_type"
+        );
+
+        // 2. 503 server error: uncertain outcome keeps "submitting" and wraps with recovery hint.
+        let (url, task) = serve_once(
+            "503 Service Unavailable",
+            r#"{"error":{"code":"service_unavailable"}}"#,
+        )
+        .await;
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            url,
+            "synthetic-test-token",
+            Some("synthetic".into()),
+        );
+        let err = forward(
+            &remote,
+            &config,
+            "filehelper".into(),
+            vec!["msg_1".into()],
+            None,
+            "separate".into(),
+            None,
+            None,
+            Some("fwd-503-key".into()),
+            false,
+            0,
+        )
+        .await
+        .unwrap_err();
+        task.await.unwrap();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("forward response unavailable"),
+            "5xx failure must include receipt recovery guidance: {rendered}"
+        );
+        let receipt_path = temp.path().join("receipts").join(format!(
+            "{:x}.json",
+            Sha256::digest(format!("{}\0synthetic\0fwd-503-key", remote.base).as_bytes())
+        ));
+        let receipt_json: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt_json["state"], "submitting");
     }
 }

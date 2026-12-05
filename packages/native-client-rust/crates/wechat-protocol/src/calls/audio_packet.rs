@@ -2,6 +2,9 @@
 //! bytes does not establish negotiated capabilities, room ownership or permission
 //! to send. Media transmission requires a separately admitted generation/scope.
 
+mod error;
+pub use error::LiveMediaError;
+
 use crate::calls::video_packet::VIDEO_ARQ_RESPONSE_PREFIX;
 use crate::crypto::{
     chacha20_xor, constant_time_eq, hmac_sha256_slices, poly1305_mac, sha256_array,
@@ -53,16 +56,6 @@ pub struct MediaContext {
     pub own_member: u16,
     pub peer_member: u16,
     pub connection_id: u16,
-}
-
-/// An untrusted routing hint for selecting a roster-bound receiver. The chosen
-/// receiver must still authenticate the packet and check its protected member.
-pub fn unverified_live96_member(packet: &[u8]) -> Result<u16> {
-    ensure!(
-        (38..=MAX_PACKET).contains(&packet.len()) && packet[..2] == [0x96, 19],
-        "Unsupported Live96 packet shape"
-    );
-    Ok(u16::from_le_bytes(packet[10..12].try_into()?))
 }
 
 /// An untrusted routing hint for selecting a roster-bound receiver from either a
@@ -277,7 +270,7 @@ impl Live96 {
     fn check(&mut self, current: MediaEpoch) -> Result<()> {
         if self.closed || self.epoch != current {
             self.close();
-            bail!("Media generation changed or closed");
+            bail!(LiveMediaError::GenerationClosed);
         }
         Ok(())
     }
@@ -381,7 +374,7 @@ impl Live96 {
             Ok(())
         } else {
             self.close();
-            bail!("Known media cross-direction nonce reuse")
+            bail!(LiveMediaError::CrossDirectionNonceReuse)
         }
     }
     pub fn known_audio_overlaps(&self) -> u64 {
@@ -590,7 +583,7 @@ impl Live96 {
         ensure!(
             u64::from_le_bytes(packet[2..10].try_into()?) == self.context.room_id
                 && member == self.context.peer_member,
-            "Media room/member mismatch"
+            LiveMediaError::RoomOrMemberMismatch
         );
         let kind = packet[14];
         let (sequence32, ext_byte, hdr_len) = if magic == 0x98 {
@@ -616,7 +609,7 @@ impl Live96 {
             0x20 | 0x40 | 0x60 => ext_byte <= 2 || arq_retransmit,
             _ => false,
         };
-        ensure!(family_ok, "Unsupported Live96 packet family or extension");
+        ensure!(family_ok, LiveMediaError::UnsupportedFamilyOrExtension);
         let nonce_kind = if (kind & 0xf0) == 0x60 {
             kind & 0x2f
         } else {
@@ -628,7 +621,7 @@ impl Live96 {
             clear.len() > 2
                 && clear.len() <= 1484
                 && u16::from_le_bytes(clear[..2].try_into()?) == self.context.peer_member,
-            "Protected media member mismatch or extent"
+            LiveMediaError::ProtectedMemberMismatch
         );
         // The extension byte is not authenticated, so only a payload that really is a `0x67`
         // ARQ response may use the retransmission ledger; anything else relabelled with
@@ -673,7 +666,7 @@ impl Live96 {
             }
             if !self.legacy_receive_nonce_reuse {
                 self.close();
-                bail!("Authenticated media nonce conflict");
+                bail!(LiveMediaError::NonceConflict);
             }
             let count = self.receive_nonce_reuses.entry(nonce_kind).or_default();
             *count = count.saturating_add(1);
@@ -973,7 +966,7 @@ fn open_original(key: &[u8; 32], nonce: [u8; 8], sealed: &[u8]) -> Result<Zeroiz
     let actual = tag(key, nonce, cipher)?;
     ensure!(
         constant_time_eq(&actual, expected),
-        "Call media authentication failed"
+        LiveMediaError::AuthenticationFailed
     );
     xor(key, nonce, 1, cipher)
 }
@@ -1144,16 +1137,6 @@ mod tests {
                 )
                 .is_err());
         }
-    }
-
-    #[test]
-    fn strict_receive_conflicting_ciphertext_still_closes() {
-        let first = peer().seal(epoch(), 0, 0x70, &[8, 1]).unwrap();
-        let different = peer().seal(epoch(), 0, 0x70, &[8, 2]).unwrap();
-        let mut receive = receiver();
-        receive.open(epoch(), &first).unwrap();
-        assert!(receive.open(epoch(), &different).is_err());
-        assert!(receive.open(epoch(), &first).is_err());
     }
 
     #[test]

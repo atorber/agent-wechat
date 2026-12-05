@@ -15,13 +15,6 @@ pub(super) fn routes() -> Router<App> {
         .api_route("/v1/accounts/{a}/disconnect", post(disconnect))
         .api_route("/v1/accounts/{a}/logout", post(logout))
         .api_route("/v1/accounts/{a}/forget-credentials", post(forget))
-        .api_route("/v1/accounts/{a}/login-attempts", post(login))
-        .api_route(
-            "/v1/accounts/{a}/login-attempts/{id}",
-            get(operation).delete(cancel),
-        )
-        .api_route("/v1/accounts/{a}/login-attempts/{id}/qr", get(qr))
-        .api_route("/v1/accounts/{a}/login-attempts/{id}/cancel", post(cancel))
         .api_route(
             "/v1/accounts/{a}/sends/by-idempotency-key",
             get(send_by_key),
@@ -29,22 +22,16 @@ pub(super) fn routes() -> Router<App> {
         .api_route("/v1/accounts/{a}/sends/{id}/cancel", post(cancel_send))
         .api_route("/v1/accounts/{a}/threads/{id}", get(thread))
         .api_route("/v1/accounts/{a}/contacts/{id}", get(contact))
-        .api_route("/v1/accounts/{a}/groups/{id}", get(group))
         .api_route(
             "/v1/accounts/{a}/contacts/{id}/refresh",
             post(refresh_contact),
-        )
-        .api_route("/v1/accounts/{a}/groups/{id}/refresh", post(refresh_group))
-        .api_route(
-            "/v1/accounts/{a}/groups/{id}/members/refresh",
-            post(refresh_members),
         )
         .api_route(
             "/v1/accounts/{a}/avatars/{id}/refresh",
             post(refresh_avatar),
         )
         .api_route("/v1/accounts/{a}/contact-sync", post(sync_contacts))
-        .api_route("/v1/accounts/{a}/group-sync", post(sync_groups))
+        .merge(downloads::routes())
 }
 async fn recall_message(
     State(app): State<App>,
@@ -150,13 +137,69 @@ async fn capabilities(
     c.require(Some(&a), "read")?;
     app.core.store.account(&a)?;
     if app.core.upstream_kind() == wechat_core::upstream::UpstreamKind::Simulator {
-        return Ok(Json(
-            json!({"nativeRuntime":true,"upstream":"simulator","officialBinaryRequired":false,"stickers":false,"textMentions":true,"inlineTextMentions":true,"quotedTextSend":true,"quotedTextSendScopes":["read","send"],"quotedTextSendLiveValidated":false,"mediaUploadMaxBytes":wechat_core::MediaKind::Image.max_source_bytes(),"mediaSendMaxBytes":{"file":wechat_core::MediaKind::Image.max_source_bytes(),"image":wechat_core::MediaKind::Image.max_source_bytes(),"voice":wechat_core::MediaKind::Image.max_source_bytes(),"video":wechat_core::MediaKind::Image.max_source_bytes()},"groupMutations":["create","rename","leave","add_members","remove_members","my_name","clear_announcement"],"groupMutationScope":"admin","groupCreateMinSelectedMembers":2,"groupMutationMaxSelectedMembers":40,"threadNotificationTargets":["direct","group"],"threadPinningTargets":["direct","group"],"threadPinningScope":"admin","incomingGroupUpdates":"partial","mediaKinds":["image","file","video","voice"],"downloadQualities":["best","thumbnail","standard","original","normal","encoded"],"logout":true,"savedDeviceLogin":true,"profileKeysConfigured":app.core.store.keys_file(&a)?.is_some()}),
-        ));
+        return Ok(Json(json!({
+            "nativeRuntime": true,
+            "upstream": "simulator",
+            "officialBinaryRequired": false,
+            "stickers": false,
+            "contactCardSend": true,
+            "messageForward": true,
+            "messageDownload": true,
+            "textMentions": true,
+            "inlineTextMentions": true,
+            "quotedTextSend": true,
+            "quotedTextSendScopes": ["read", "send"],
+            "quotedTextSendLiveValidated": false,
+            "mediaUploadMaxBytes": wechat_core::MediaKind::Image.max_source_bytes(),
+            "mediaSendMaxBytes": {
+                "file": wechat_core::MediaKind::Image.max_source_bytes(),
+                "image": wechat_core::MediaKind::Image.max_source_bytes(),
+                "voice": wechat_core::MediaKind::Image.max_source_bytes(),
+                "video": wechat_core::MediaKind::Image.max_source_bytes(),
+            },
+            "groupMutations": ["create", "rename", "leave", "add_members", "remove_members", "my_name", "clear_announcement"],
+            "groupMutationScope": "admin",
+            "groupCreateMinSelectedMembers": 2,
+            "groupMutationMaxSelectedMembers": 40,
+            "threadNotificationTargets": ["direct", "group"],
+            "threadPinningTargets": ["direct", "group"],
+            "threadPinningScope": "admin",
+            "incomingGroupUpdates": "partial",
+            "mediaKinds": ["image", "file", "video", "voice"],
+            "downloadQualities": ["best", "thumbnail", "standard", "original", "normal", "encoded"],
+            "logout": true,
+            "savedDeviceLogin": true,
+            "profileKeysConfigured": app.core.store.keys_file(&a)?.is_some(),
+        })));
     }
-    Ok(Json(
-        json!({"nativeRuntime":true,"officialBinaryRequired":false,"stickers":true,"textMentions":true,"inlineTextMentions":true,"quotedTextSend":true,"quotedTextSendScopes":["read","send"],"quotedTextSendLiveValidated":false,"mediaUploadMaxBytes":wechat_core::MAX_SOURCE_BYTES,"mediaSendMaxBytes":media_send_max_bytes(),"mediaKinds":["image","file","video","voice"],"downloadQualities":["best","thumbnail","standard","original","normal","encoded"],"logout":true,"savedDeviceLogin":true,"profileKeysConfigured":app.core.store.keys_file(&a)?.is_some(),"groupMutations":["create","rename","leave","add_members","remove_members","my_name","clear_announcement"],"groupMutationScope":"admin","groupCreateMinSelectedMembers":2,"groupMutationMaxSelectedMembers":40,"threadNotificationTargets":["direct","group"],"threadPinningTargets":["direct","group"],"threadPinningScope":"admin","incomingGroupUpdates":"partial"}),
-    ))
+    Ok(Json(json!({
+        "nativeRuntime": true,
+        "officialBinaryRequired": false,
+        "stickers": true,
+        "contactCardSend": true,
+        "messageForward": true,
+        "messageDownload": true,
+        "textMentions": true,
+        "inlineTextMentions": true,
+        "quotedTextSend": true,
+        "quotedTextSendScopes": ["read", "send"],
+        "quotedTextSendLiveValidated": false,
+        "mediaUploadMaxBytes": wechat_core::MAX_SOURCE_BYTES,
+        "mediaSendMaxBytes": media_send_max_bytes(),
+        "mediaKinds": ["image", "file", "video", "voice"],
+        "downloadQualities": ["best", "thumbnail", "standard", "original", "normal", "encoded"],
+        "logout": true,
+        "savedDeviceLogin": true,
+        "profileKeysConfigured": app.core.store.keys_file(&a)?.is_some(),
+        "groupMutations": ["create", "rename", "leave", "add_members", "remove_members", "my_name", "clear_announcement"],
+        "groupMutationScope": "admin",
+        "groupCreateMinSelectedMembers": 2,
+        "groupMutationMaxSelectedMembers": 40,
+        "threadNotificationTargets": ["direct", "group"],
+        "threadPinningTargets": ["direct", "group"],
+        "threadPinningScope": "admin",
+        "incomingGroupUpdates": "partial",
+    })))
 }
 fn media_send_max_bytes() -> Value {
     use wechat_core::MediaKind;
@@ -230,7 +273,7 @@ async fn send_by_key(
     }
     let result = match app.core.store.send_by_key(&a, &q.key) {
         Ok(send) => serde_json::to_value(send),
-        Err(_) => serde_json::to_value(app.core.media_job_by_key(&a, &q.key)?),
+        Err(_) => serde_json::to_value(app.core.media(&a).job_by_key(&q.key)?),
     };
     Ok(Json(result.map_err(anyhow::Error::from)?))
 }
@@ -242,70 +285,38 @@ async fn cancel_send(
     c.require(Some(&a), "send")?;
     let result = match app.core.store.send(&a, &id) {
         Ok(_) => serde_json::to_value(app.core.store.cancel_send(&a, &id)?),
-        Err(_) => serde_json::to_value(app.core.cancel_media_job(&a, &id)?),
+        Err(_) => serde_json::to_value(app.core.media(&a).cancel_job(&id)?),
     };
     Ok(Json(result.map_err(anyhow::Error::from)?))
-}
-async fn exact(
-    app: App,
-    c: Claims,
-    a: String,
-    id: String,
-    kind: &'static str,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    let value = app
-        .core
-        .read(&a.clone(), move |core| {
-            if kind == "groups" {
-                core.group_info(&a, &id)
-            } else {
-                core.catalog_item(&a, kind, &id)
-            }
-        })
-        .await
-        .map_err(ApiError::from)?;
-    match kind {
-        "threads" => checked::<contracts::NativeThread>(value),
-        "contacts" => checked::<contracts::NativeContact>(value),
-        "groups" => checked::<contracts::NativeGroup>(value),
-        _ => Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request")),
-    }
 }
 async fn thread(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
     Path((a, id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    exact(app, c, a, id, "threads").await
+    c.require(Some(&a), "read")?;
+    let value = app
+        .core
+        .read(&a.clone(), move |core| {
+            core.catalog_item(&a, "threads", &id)
+        })
+        .await
+        .map_err(ApiError::from)?;
+    checked::<contracts::NativeThread>(value)
 }
 async fn contact(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
     Path((a, id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    exact(app, c, a, id, "contacts").await
-}
-async fn group(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
-    exact(app, c, a, id, "groups").await
-}
-fn metadata(
-    app: App,
-    c: Claims,
-    a: String,
-    action: wechat_core::MetadataAction,
-) -> ApiResult<(StatusCode, Json<Value>)> {
     c.require(Some(&a), "read")?;
+    checked::<contracts::NativeContact>(app.core.contact_account(&a).get(&id).await?)
+}
+/// The 202 response of a started metadata operation.
+pub(crate) fn started(op: wechat_store::Operation) -> ApiResult<(StatusCode, Json<Value>)> {
     Ok((
         StatusCode::ACCEPTED,
-        Json(
-            serde_json::to_value(app.core.start_metadata(&a, action)?)
-                .map_err(anyhow::Error::from)?,
-        ),
+        Json(serde_json::to_value(op).map_err(anyhow::Error::from)?),
     ))
 }
 async fn refresh_contact(
@@ -313,39 +324,8 @@ async fn refresh_contact(
     Extension(c): Extension<Claims>,
     Path((a, id)): Path<(String, String)>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    metadata(
-        app,
-        c,
-        a,
-        wechat_core::MetadataAction::Contact { contact_id: id },
-    )
-}
-async fn refresh_group(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    metadata(
-        app,
-        c,
-        a,
-        wechat_core::MetadataAction::Group { group_id: id },
-    )
-}
-async fn refresh_members(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    metadata(
-        app,
-        c,
-        a,
-        wechat_core::MetadataAction::Members {
-            group_id: id,
-            version: 0,
-        },
-    )
+    c.require(Some(&a), "read")?;
+    started(app.core.contact_account(&a).refresh(id)?)
 }
 /// Optional group context for an OpenIM member's avatar lookup.
 #[derive(Default, Deserialize, schemars::JsonSchema)]
@@ -399,14 +379,12 @@ async fn refresh_avatar(
     c.require(Some(&a), "media")?;
     let input = RefreshAvatarRequest::from_body(&body)
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_avatar_request"))?;
-    metadata(
-        app,
-        c,
-        a,
-        wechat_core::MetadataAction::Avatar {
-            contact_id: id,
-            room_id: input.room_id,
-        },
+    // Starting a metadata operation needs the read scope as well.
+    c.require(Some(&a), "read")?;
+    started(
+        app.core
+            .contact_account(&a)
+            .refresh_avatar(id, input.room_id)?,
     )
 }
 async fn sync_contacts(
@@ -414,24 +392,8 @@ async fn sync_contacts(
     Extension(c): Extension<Claims>,
     Path(a): Path<String>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    metadata(
-        app,
-        c,
-        a,
-        wechat_core::MetadataAction::ContactSync { max_pages: 10 },
-    )
-}
-async fn sync_groups(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path(a): Path<String>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    metadata(
-        app,
-        c,
-        a,
-        wechat_core::MetadataAction::GroupSync { max_pages: 10 },
-    )
+    c.require(Some(&a), "read")?;
+    started(app.core.contact_account(&a).sync(10)?)
 }
 
 #[cfg(test)]
@@ -475,5 +437,35 @@ mod tests {
             assert_eq!(body["mediaSendMaxBytes"][kind], 26_214_383);
         }
         assert!(body["mediaSendMaxBytes"].get("sticker").is_none());
+    }
+
+    /// A recall submitted while the daemon shuts down is refused before it is
+    /// admitted, as unavailable, so the caller can send it again.
+    #[tokio::test]
+    async fn a_recall_during_shutdown_reports_service_stopping() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
+        store.create_account("one").unwrap();
+        let core = Core::new(store, None).unwrap();
+        core.shutdown();
+        let token = "0123456789abcdef0123456789abcdef";
+        let response = crate::router(core, token)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/accounts/one/messages/msg_1/recall")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", "key")
+                    .body(Body::from(json!({"serverId":"123"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body, json!({"error":{"code":"service_stopping"}}));
     }
 }

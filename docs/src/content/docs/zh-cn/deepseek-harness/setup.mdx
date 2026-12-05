@@ -1,14 +1,14 @@
 ---
 title: DeepSeek Harness 快速上手
 description: 在 DeepSeek Harness 宿主中把微信添加为一个通道，让你的智能体读取并回复聊天消息。
-sourceHash: "c4758f0ce8f7"
+sourceHash: "d0cdb8d4e416"
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
 
-`@agent-wechat/deepseek-harness-extension` 这个 bundle 把 DeepSeek Harness（DSH）连接到一个正在运行的原生微信守护进程。你的智能体接收微信消息，并以你的账号身份回复。它是 [OpenClaw 插件](/openclaw/setup/) 在 DSH 上的对应实现。
+`@agent-wechat/deepseek-harness-extension` 这个 bundle 把 DeepSeek Harness（DSH）连接到一个正在运行的原生微信守护进程。你的智能体接收微信消息，并以你的账号身份回复。它是 [OpenClaw 插件](/start/openclaw/) 在 DSH 上的对应实现。
 
-你需要一个正在运行且已登录的守护进程。如果还没有，参见[连接你的账号](/setup/connect/)。这个守护进程可以是 AgentWechat 桌面应用管理的那个（通常在 `http://127.0.0.1:6174`），也可以是你自己运行的。
+你需要一个正在运行且已登录的守护进程。如果还没有，参见[连接你的账号](/start/connect/)。这个守护进程可以是 AgentWechat 桌面应用管理的那个（通常在 `http://127.0.0.1:6174`），也可以是你自己运行的。
 
 <Steps>
 

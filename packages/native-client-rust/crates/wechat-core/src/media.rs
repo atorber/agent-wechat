@@ -10,6 +10,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
+use wechat_error::codes;
 use wechat_protocol::{
     file_upload::FileUploadReservation,
     media::{
@@ -23,14 +24,30 @@ use wechat_store::{MediaAssetRecord, MediaJobRecord, OwnedMediaSource};
 mod automatic;
 #[path = "media_plain.rs"]
 mod plain;
+#[path = "media_readback.rs"]
+mod readback;
 use plain::{OwnedPayload, Payload, PlainFile};
+use readback::{read_back_uploaded_file, Readback};
+#[path = "media_chat_history.rs"]
+mod chat_history_items;
 #[path = "media_content.rs"]
 mod content;
 pub(crate) use content::VerifiedContent;
+#[path = "media_discovery.rs"]
+mod discovery;
+use discovery::discover;
+#[path = "media_download.rs"]
+mod download;
 #[path = "media_identity.rs"]
 mod identity;
+#[path = "media_listing.rs"]
+mod listing;
 #[path = "media_plan_compaction.rs"]
 mod plan_compaction;
+#[path = "media_send.rs"]
+mod send;
+#[path = "media_send_projection.rs"]
+mod send_projection;
 #[path = "sticker_catalog.rs"]
 mod sticker_catalog;
 #[path = "sticker_jobs.rs"]
@@ -127,6 +144,13 @@ enum DownloadPlan {
     },
     Cdn {
         descriptor: MediaDescriptor,
+    },
+    /// A copy of one item inside a chat history (Combine and Forward). When the CDN refuses the
+    /// first file type with -5103017, the download asks once more with `retry`, as the official
+    /// client does.
+    ChatHistoryCdn {
+        descriptor: MediaDescriptor,
+        retry: Option<MediaQuality>,
     },
     /// Enterprise WeChat (WeCom) encrypted HTTP media (`tpurl`/`tphdurl`/`tpthumburl`/`tpvideourl`).
     TpHttp {
@@ -226,7 +250,7 @@ impl ImageUploadReceipt {
         if quality == ImageSendQuality::Original {
             ensure!(
                 uploaded.original.is_some(),
-                "uploaded_image_original_missing"
+                codes::UPLOADED_IMAGE_ORIGINAL_MISSING
             );
         }
         let unadvertised_original = if quality == ImageSendQuality::Standard {
@@ -310,35 +334,35 @@ fn validate_completed_upload_plan(
             && plan.voice.is_empty()
             && source.byte_length > MAX_ORDINARY_SOURCE_BYTES as u64
             && source.byte_length <= MAX_SOURCE_BYTES as u64,
-        "completed_upload_retry_not_admitted"
+        codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED
     );
     validate_destination(&plan.request.thread_id)?;
     let uploaded = plan
         .uploaded_file
         .as_ref()
-        .context("completed_upload_retry_not_admitted")?;
+        .context(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED)?;
     let material = plan
         .material
         .as_ref()
-        .context("completed_upload_retry_not_admitted")?;
+        .context(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED)?;
     let reservation = plan
         .reservation
         .as_ref()
-        .context("completed_upload_retry_not_admitted")?;
+        .context(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED)?;
     reservation.validate()?;
     let progress = plan
         .file_upload_progress_id
         .as_deref()
-        .context("completed_upload_retry_not_admitted")?;
+        .context(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED)?;
     let prefix = format!("{}_{}_", plan.request.thread_id, plan.created_at);
     let suffix = progress
         .strip_prefix(&prefix)
-        .context("completed_upload_retry_not_admitted")?;
+        .context(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED)?;
     let local = suffix
         .parse::<u32>()
         .ok()
         .filter(|n| *n > 0)
-        .context("completed_upload_retry_not_admitted")?;
+        .context(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED)?;
     ensure!(
         plan.created_at > 0
             && suffix == local.to_string()
@@ -364,14 +388,14 @@ fn validate_completed_upload_plan(
             && uploaded.md5.len() == 32
             && uploaded.md5.bytes().all(|b| b.is_ascii_hexdigit())
             && source_md5.is_none_or(|value| value == uploaded.md5),
-        "completed_upload_retry_not_admitted"
+        codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED
     );
     if let Some(reuse) = &plan.reuse_completed_upload {
         ensure!(
             reuse.version == 1
                 && reuse.source_sha256 == source.sha256
                 && reuse.plan_binding_sha256 == completed_upload_binding(plan)?,
-            "completed_upload_retry_not_admitted"
+            codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED
         );
     }
     Ok(())
@@ -394,28 +418,28 @@ fn validate_send_source_sizes(
 ) -> Result<()> {
     ensure!(
         request.kind == MediaKind::Video || request.video_quality.is_none(),
-        "invalid_video_quality"
+        codes::INVALID_VIDEO_QUALITY
     );
     ensure!(
         request.kind == MediaKind::Image || request.image_quality.is_none(),
-        "invalid_image_quality"
+        codes::INVALID_IMAGE_QUALITY
     );
     ensure!(
         request.kind == MediaKind::Image || standard.is_none(),
-        "unsupported_standard_variant"
+        codes::UNSUPPORTED_STANDARD_VARIANT
     );
     ensure!(
         matches!(request.kind, MediaKind::Image | MediaKind::Video) || thumbnail.is_none(),
-        "unsupported_thumbnail_variant"
+        codes::UNSUPPORTED_THUMBNAIL_VARIANT
     );
     ensure!(
         primary > 0 && primary <= request.kind.max_source_bytes() as u64,
-        "source_size_limit"
+        codes::SOURCE_SIZE_LIMIT
     );
     for size in [standard, thumbnail].into_iter().flatten() {
         ensure!(
             size > 0 && size <= MAX_ORDINARY_SOURCE_BYTES as u64,
-            "source_size_limit"
+            codes::SOURCE_SIZE_LIMIT
         );
     }
     Ok(())
@@ -442,7 +466,7 @@ fn initialize_file_upload_ids(plan: &mut SendPlan, source_bytes: usize) -> Resul
     }
     ensure!(
         plan.reservation.is_none() && plan.uploaded_file.is_none(),
-        "file_reservation_needs_review"
+        codes::FILE_RESERVATION_NEEDS_REVIEW
     );
     let local = u32::from_le_bytes(wechat_protocol::crypto::random::<4>()?).max(1);
     let progress_id = format!("{}_{}_{local}", plan.request.thread_id, plan.created_at);
@@ -493,7 +517,7 @@ fn public_job(account: &str, row: &MediaJobRecord) -> MediaJob {
     }
 }
 impl Core {
-    pub fn upload_source(
+    pub(crate) fn upload_source(
         &self,
         account: &str,
         name: &str,
@@ -505,7 +529,7 @@ impl Core {
     /// Store an upload read from `input`, encrypting it as it arrives so the
     /// whole file is never held in memory. An empty input or one longer than the
     /// upload limit fails with `source_size_limit` and stores nothing.
-    pub fn upload_source_stream(
+    pub(crate) fn upload_source_stream(
         &self,
         account: &str,
         name: &str,
@@ -520,11 +544,11 @@ impl Core {
                 && name != ".."
                 && !name.contains(['/', '\\'])
                 && !name.chars().any(|c| c.is_control()),
-            "invalid_upload_filename"
+            codes::INVALID_UPLOAD_FILENAME
         );
         ensure!(
             mime.len() <= 128 && !mime.chars().any(|c| c.is_control()),
-            "invalid_content_type"
+            codes::INVALID_CONTENT_TYPE
         );
         let id = format!("upload_{}", uuid::Uuid::new_v4());
         self.store
@@ -540,21 +564,19 @@ impl Core {
                     )
                     .map_err(|error| {
                         if error.to_string() == "protected record exceeds limit" {
-                            anyhow::anyhow!("source_size_limit")
+                            anyhow::anyhow!(codes::SOURCE_SIZE_LIMIT)
                         } else {
                             error
                         }
                     })?;
-                ensure!(length > 0, "source_size_limit");
+                ensure!(length > 0, codes::SOURCE_SIZE_LIMIT);
                 Ok((length, sha256))
             })
             .map_err(|error| {
-                match error
-                    .chain()
-                    .find(|cause| cause.to_string() == "source_size_limit")
-                {
-                    Some(_) => anyhow::anyhow!("source_size_limit"),
-                    None => error,
+                if codes::SOURCE_SIZE_LIMIT.is_in(&error) {
+                    anyhow::anyhow!(codes::SOURCE_SIZE_LIMIT)
+                } else {
+                    error
                 }
             })
     }
@@ -606,7 +628,7 @@ impl Core {
             ensure!(
                 output.length == meta.byte_length
                     && format!("{:x}", output.hash.finalize()) == meta.sha256,
-                "source_integrity_failed"
+                codes::SOURCE_INTEGRITY_FAILED
             );
             Ok(meta)
         })();
@@ -623,11 +645,11 @@ impl Core {
         let bytes = std::mem::take(&mut *opened);
         ensure!(
             bytes.len() as u64 == meta.byte_length && digest(&bytes) == meta.sha256,
-            "source_integrity_failed"
+            codes::SOURCE_INTEGRITY_FAILED
         );
         Ok((meta, bytes))
     }
-    pub fn media_asset(&self, account: &str, id: &str) -> Result<MediaAsset> {
+    pub(crate) fn media_asset(&self, account: &str, id: &str) -> Result<MediaAsset> {
         let row = self.store.media_asset(account, id)?;
         self.authorize_media_record(account, &row)?;
         let mut asset: MediaAsset = serde_json::from_value(row.metadata.clone())?;
@@ -668,14 +690,14 @@ impl Core {
                 || metadata.metadata["preparationExpiresAt"]
                     .as_i64()
                     .is_none_or(|expiry| expiry > chrono::Utc::now().timestamp()),
-            "sticker_preparation_expired"
+            codes::STICKER_PREPARATION_EXPIRED
         );
         let asset: MediaAsset = serde_json::from_value(metadata.metadata)?;
-        ensure!(asset.state == "available", "media_not_available");
+        ensure!(asset.state == "available", codes::MEDIA_NOT_AVAILABLE);
         let row = self.store.media_asset_with_payload(account, id)?;
         self.authorize_media_record(account, &row)?;
         let asset: MediaAsset = serde_json::from_value(row.metadata.clone())?;
-        ensure!(asset.state == "available", "media_not_available");
+        ensure!(asset.state == "available", codes::MEDIA_NOT_AVAILABLE);
         let bytes = match row.payload.as_deref() {
             Some(sealed) => {
                 let mut opened =
@@ -688,14 +710,14 @@ impl Core {
                 let key = self
                     .store
                     .media_asset_profile_key(account, id)?
-                    .context("media_not_cached")?;
+                    .context(codes::MEDIA_NOT_CACHED)?;
                 self.profile_media_bytes(account, &asset, &key)?
             }
         };
         ensure!(
             asset.byte_length == Some(bytes.len() as u64)
                 && asset.sha256.as_deref() == Some(&digest(&bytes)),
-            "media_integrity_failed"
+            codes::MEDIA_INTEGRITY_FAILED
         );
         self.authorize_media_record(account, &row)?;
         Ok(MediaContent {
@@ -703,20 +725,20 @@ impl Core {
             content_type: asset
                 .content_type
                 .unwrap_or_else(|| "application/octet-stream".into()),
-            sha256: asset.sha256.context("media_integrity_failed")?,
+            sha256: asset.sha256.context(codes::MEDIA_INTEGRITY_FAILED)?,
             filename: asset.filename,
             source_sha256: None,
         })
     }
-    pub fn media_preview_content(&self, account: &str, id: &str) -> Result<MediaContent> {
+    pub(crate) fn media_preview_content(&self, account: &str, id: &str) -> Result<MediaContent> {
         // The preview is decoded from the verified source each time; no copy of
         // it is stored.
         let original = self.media_content(account, id)?;
         let asset = self.media_asset(account, id)?;
-        let preview = asset.preview.context("media_preview_unavailable")?;
+        let preview = asset.preview.context(codes::MEDIA_PREVIEW_UNAVAILABLE)?;
         ensure!(
             preview.source_sha256 == original.sha256,
-            "media_integrity_failed"
+            codes::MEDIA_INTEGRITY_FAILED
         );
         let decoded = if asset.kind == MediaKind::Sticker {
             wechat_media::sticker_preview(&original.bytes)?.contact_sheet
@@ -749,10 +771,10 @@ impl Core {
             source_sha256: Some(original.sha256),
         })
     }
-    pub fn media_job(&self, account: &str, id: &str) -> Result<MediaJob> {
+    pub(crate) fn media_job(&self, account: &str, id: &str) -> Result<MediaJob> {
         Ok(public_job(account, &self.store.media_job(account, id)?))
     }
-    pub fn media_job_by_key(&self, account: &str, key: &str) -> Result<MediaJob> {
+    pub(crate) fn media_job_by_key(&self, account: &str, key: &str) -> Result<MediaJob> {
         Ok(public_job(
             account,
             &self
@@ -760,16 +782,16 @@ impl Core {
                 .media_job_by_key(account, &format!("send:{key}"))?,
         ))
     }
-    pub fn cancel_media_job(&self, account: &str, id: &str) -> Result<MediaJob> {
+    pub(crate) fn cancel_media_job(&self, account: &str, id: &str) -> Result<MediaJob> {
         let row = self.store.cancel_media_job(account, id)?;
         Ok(public_job(account, &row))
     }
-    pub fn retry_media_job(self: &Arc<Self>, account: &str, id: &str) -> Result<MediaJob> {
+    pub(crate) fn retry_media_job(self: &Arc<Self>, account: &str, id: &str) -> Result<MediaJob> {
         let row = self.store.retry_media_job(account, id)?;
         self.spawn_media_worker(account, id);
         Ok(public_job(account, &row))
     }
-    pub async fn retry_media_job_reuse_completed_upload(
+    pub(crate) async fn retry_media_job_reuse_completed_upload(
         self: &Arc<Self>,
         account: &str,
         id: &str,
@@ -784,15 +806,15 @@ impl Core {
             Ok::<_, anyhow::Error>((row, account))
         })
         .await
-        .context("media_retry_admission_stopped")??;
+        .context(codes::MEDIA_RETRY_ADMISSION_STOPPED)??;
         self.spawn_media_worker(&account, &row.id);
         Ok(public_job(&account, &row))
     }
     fn queue_completed_upload_reuse(&self, account: &str, id: &str) -> Result<MediaJobRecord> {
-        ensure!(
-            !self.media_network_suspended(account)? && !self.stopping.load(Ordering::Acquire),
-            "media_disconnected"
-        );
+        let stopping = self.stopping.load(Ordering::Acquire);
+        ensure!(!stopping, codes::SERVICE_STOPPING);
+        let suspended = self.media_network_suspended(account)?;
+        ensure!(!suspended, codes::MEDIA_DISCONNECTED);
         let expected = self.store.media_job(account, id)?;
         ensure!(
             expected.kind == "send"
@@ -802,7 +824,7 @@ impl Core {
                 && expected.attempts < 3
                 && !expected.cancel_requested
                 && no_final_media_submission(&expected),
-            "completed_upload_retry_not_admitted"
+            codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED
         );
         let mut plan: SendPlan = serde_json::from_slice(&self.vault.open_record(
             account,
@@ -828,7 +850,7 @@ impl Core {
         let state_cipher = self
             .store
             .runtime(account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         let request_hash = media_request_hash(
             &plan.request,
             &source.sha256,
@@ -888,7 +910,7 @@ impl Core {
         });
     }
     /// Read already indexed media on consistent snapshots; only missing indexing uses the writer.
-    pub async fn media_assets_concurrent(
+    pub(crate) async fn media_assets_concurrent(
         self: &Arc<Self>,
         account: &str,
         ids: Vec<String>,
@@ -897,7 +919,7 @@ impl Core {
             !ids.is_empty()
                 && ids.len() <= 40
                 && ids.iter().all(|id| !id.is_empty() && id.len() <= 8192),
-            "invalid_request"
+            codes::INVALID_REQUEST
         );
         let owned = account.to_owned();
         let rows = self
@@ -964,7 +986,7 @@ impl Core {
             .content
             .text
             .as_deref()
-            .context("media_metadata_unavailable")?;
+            .context(codes::MEDIA_METADATA_UNAVAILABLE)?;
         let mut quoted = msg.clone();
         let plans = if let Some((link, direct)) = message_card(&msg) {
             card_plans(link, direct)
@@ -1004,26 +1026,6 @@ impl Core {
         let reader = self.profile_reader_owned(account)?;
         self.media_assets_with_reader(account, message_id, &reader)
     }
-    pub fn media_assets_batch(
-        &self,
-        account: &str,
-        ids: &[String],
-    ) -> Result<Vec<(String, Result<Vec<MediaAsset>>)>> {
-        if ids.is_empty() || ids.len() > 40 || ids.iter().any(|id| id.is_empty() || id.len() > 8192)
-        {
-            bail!("invalid_request");
-        }
-        let reader = self.profile_reader_owned(account)?;
-        Ok(ids
-            .iter()
-            .map(|id| {
-                (
-                    id.clone(),
-                    self.media_assets_with_reader(account, id, &reader),
-                )
-            })
-            .collect())
-    }
     fn media_assets_with_reader(
         &self,
         account: &str,
@@ -1053,240 +1055,27 @@ impl Core {
             .content
             .text
             .as_deref()
-            .context("media_metadata_unavailable")?;
-        let quoted_image = crate::quotes::quoted_image_content(&msg);
-        let quoted_sticker = crate::quotes::quoted_sticker_content(&msg);
-        let link = message_card(&msg);
-        let sidecar_only = quoted_image.is_some()
-            || quoted_sticker.is_some()
-            || link.is_some()
-            || crate::quotes::message_app(&msg).is_some_and(|app| app.sticker.is_some());
-        let mut quoted = msg.clone();
-        let mut plans = if let Some((link, direct)) = link {
-            card_plans(link, direct)
-        } else if let Some(content) = &quoted_image {
-            quoted.message_type = 3;
-            discover(&quoted, content)?
-        } else if let Some((kind, content)) = &quoted_sticker {
-            quoted.message_type = i64::from(*kind);
-            // Embedded subtype belongs to the quote, not the outer reply.
-            quoted.local_type = kind.to_string();
-            discover(&quoted, content)?
-        } else if msg.message_type == 34 && self.streaming_voice_active(account, message_id)? {
-            // In-progress streaming voice note (endflag="0") within its bounded settle
-            // window: wait for endflag="1" (or fallback settlement) before creating assets.
-            vec![]
-        } else {
-            discover(&msg, content)?
-        };
-        if msg.message_type == 34 {
-            if let Some(server) = &msg.server_message_id {
-                // A plan keeps encoded audio only from a retained sync batch,
-                // which the profile does not hold yet. When the profile holds
-                // the note, a download reads that copy instead.
-                let inline = if plan_compaction::profile_voice(reader, &msg).is_some() {
-                    None
-                } else {
-                    self.native_inline(account, &msg)?
-                };
-                for (_, _, plan, _) in &mut plans {
-                    if let DownloadPlan::Voice {
-                        server_id,
-                        inline: target,
-                        ..
-                    } = plan
-                    {
-                        *server_id = server.parse()?;
-                        *target = inline.clone();
-                    }
-                }
-            }
-        }
+            .context(codes::MEDIA_METADATA_UNAVAILABLE)?;
+        let (sidecar_only, plans) =
+            self.listing_plans(account, message_id, reader, &msg, content)?;
         let limit = self
             .store
             .account_settings(account)?
             .auto_download_max_bytes;
+        let listing = listing::AssetListing {
+            account,
+            message_id,
+            reader,
+            msg: &msg,
+            binding: &binding,
+            content,
+            item: None,
+            sidecar_only,
+            limit,
+        };
         let mut out = vec![];
         for (kind, variant, plan, filename) in plans {
-            let identity = digest(&serde_json::to_vec(&(
-                "bound-source-v1",
-                account,
-                &binding,
-                variant,
-                content,
-            ))?);
-            let id = format!("asset_{}", &identity[..40]);
-            let expires = match &plan {
-                DownloadPlan::Cdn { descriptor } => descriptor.expires_at,
-                DownloadPlan::TpHttp { descriptor } => descriptor.expires_at,
-                DownloadPlan::Sticker { descriptor } => descriptor.expires_at,
-                _ => None,
-            };
-            // Listing restarts retention's idle clock for the row. A row
-            // retention removed in between is recreated below with the same ID.
-            let existing = self
-                .store
-                .media_asset(account, &id)
-                .ok()
-                .filter(|_| self.store.touch_media_asset(account, &id).unwrap_or(false));
-            let mut asset = if let Some(existing) = existing {
-                serde_json::from_value(existing.metadata)?
-            } else {
-                let asset = MediaAsset {
-                    id: id.clone(),
-                    account_id: account.into(),
-                    message_id: Some(message_id.into()),
-                    kind,
-                    variant,
-                    actual_variant: None,
-                    state: "pending".into(),
-                    content_type: None,
-                    byte_length: None,
-                    advertised_byte_length: automatic::advertised_length(&plan),
-                    auto_download_allowed: None,
-                    sha256: None,
-                    filename,
-                    expires_at: expires,
-                    reason: None,
-                    retryable: true,
-                    job_id: None,
-                    content_url: None,
-                    animation_frames: None,
-                    preview: None,
-                    official_writeback: if !sidecar_only
-                        && matches!(
-                            kind,
-                            MediaKind::Voice
-                                | MediaKind::Image
-                                | MediaKind::File
-                                | MediaKind::Video
-                        ) {
-                        "pending"
-                    } else {
-                        "unsupported"
-                    }
-                    .into(),
-                };
-                let sealed = self.vault.seal(
-                    account,
-                    &format!("plan:{id}"),
-                    &serde_json::to_vec(&identity::AuthorizedPlan {
-                        identity: Some(binding.clone()),
-                        plan: plan.clone(),
-                    })?,
-                )?;
-                self.store.put_media_asset(
-                    account,
-                    &MediaAssetRecord {
-                        id: id.clone(),
-                        message_id: Some(message_id.into()),
-                        variant: serde_json::to_value(variant)?.as_str().unwrap().into(),
-                        kind: serde_json::to_value(kind)?.as_str().unwrap().into(),
-                        metadata: serde_json::to_value(&asset)?,
-                        plan: sealed,
-                        payload: None,
-                    },
-                )?;
-                asset
-            };
-            if asset.state != "available" && kind == MediaKind::Image && !sidecar_only {
-                let q = match variant {
-                    MediaVariant::Original => wechat_profile::ImageQuality::Original,
-                    MediaVariant::Thumbnail => wechat_profile::ImageQuality::Thumbnail,
-                    _ => wechat_profile::ImageQuality::Standard,
-                };
-                if let Ok(cached) = reader.cached_image(&msg.id, q) {
-                    asset = self.cache_asset(
-                        account,
-                        &id,
-                        &cached.media.bytes,
-                        &cached.media.media_type,
-                        match cached.quality {
-                            wechat_profile::VerifiedImageQuality::Original => {
-                                Some(MediaVariant::Original)
-                            }
-                            wechat_profile::VerifiedImageQuality::Standard => {
-                                Some(MediaVariant::Standard)
-                            }
-                            wechat_profile::VerifiedImageQuality::Thumbnail => {
-                                Some(MediaVariant::Thumbnail)
-                            }
-                            wechat_profile::VerifiedImageQuality::Unknown => None,
-                        },
-                        None,
-                    )?;
-                }
-            }
-            if asset.state != "available" && matches!(kind, MediaKind::File | MediaKind::Video) {
-                let expected_md5 = match &plan {
-                    DownloadPlan::Cdn { descriptor } => descriptor.expected_md5.as_deref(),
-                    DownloadPlan::TpHttp { descriptor } => descriptor.expected_md5.as_deref(),
-                    _ => None,
-                };
-                if let Some(md5) = expected_md5 {
-                    let cache_kind = if kind == MediaKind::File {
-                        wechat_profile::HardlinkKind::File
-                    } else {
-                        wechat_profile::HardlinkKind::Video
-                    };
-                    if variant == MediaVariant::Thumbnail {
-                        // A video thumbnail is a small JPEG, checked in memory.
-                        if let Ok(cached) = reader.cached_hardlink_file(cache_kind, md5) {
-                            if let Ok((mime, frames)) =
-                                validate_asset_bytes(kind, variant, &cached.bytes)
-                            {
-                                asset = self.cache_asset(
-                                    account,
-                                    &id,
-                                    &cached.bytes,
-                                    &mime,
-                                    Some(variant),
-                                    frames,
-                                )?;
-                            }
-                        }
-                    } else if let Ok(cached) = reader.verified_hardlink_file(cache_kind, md5) {
-                        // The profile already holds these bytes, for example after
-                        // the same file was sent or received before. They are
-                        // checked and sealed from the profile file in steps.
-                        let file = PlainFile::existing(
-                            cached.path,
-                            cached.byte_length,
-                            cached.md5,
-                            cached.sha256,
-                        );
-                        if let Ok((mime, frames)) = validate_asset_file(kind, &file) {
-                            asset = self.cache_asset_payload(
-                                account,
-                                &id,
-                                Payload::File(&file),
-                                &mime,
-                                Some(variant),
-                                frames,
-                            )?;
-                        }
-                    }
-                }
-            }
-            if asset.state != "available"
-                && expires.is_some_and(|t| {
-                    t <= wechat_protocol::wire::unix_time().unwrap_or(u32::MAX) as u64
-                })
-            {
-                asset.state = "expired".into();
-                asset.reason = Some("media_expired".into());
-                asset.retryable = false;
-                self.store
-                    .save_media_asset(account, &id, &serde_json::to_value(&asset)?, None)?;
-            }
-            if asset.state == "available" && asset.official_writeback != "complete" {
-                asset = self.repair_cached_asset(account, asset)?;
-            }
-            self.authorize_media_record(account, &self.store.media_asset(account, &id)?)?;
-            asset.advertised_byte_length = automatic::advertised_length(&plan);
-            asset.auto_download_allowed = Some(automatic::allowed(&asset, limit));
-            report_renewal(&mut asset);
-            out.push(asset);
+            out.push(self.list_planned_asset(listing, kind, variant, plan, filename)?);
         }
         Ok(out)
     }
@@ -1343,24 +1132,36 @@ impl Core {
             DownloadPlan::Channels { .. }
         ))
     }
-    pub fn start_media_transfer(
+    pub(crate) fn start_media_transfer(
         self: &Arc<Self>,
         account: &str,
         request: MediaTransferRequest,
     ) -> Result<MediaJob> {
+        Ok(self.start_media_transfer_owned(account, request)?.0)
+    }
+    pub(crate) fn start_media_transfer_owned(
+        self: &Arc<Self>,
+        account: &str,
+        request: MediaTransferRequest,
+    ) -> Result<(MediaJob, bool)> {
+        let mut item = None;
         if let Some(id) = &request.asset_id {
             let captured = self.media_asset(account, id)?;
             ensure!(
                 captured.message_id.as_deref() == Some(request.message_id.as_str()),
-                "media_source_changed"
+                codes::MEDIA_SOURCE_CHANGED
             );
+            item = captured.item_id;
         }
-        let assets = self.media_assets(account, &request.message_id)?;
+        let assets = match &item {
+            Some(item) => self.chat_history_item_assets(account, &request.message_id, item)?,
+            None => self.media_assets(account, &request.message_id)?,
+        };
         let asset = if let Some(id) = &request.asset_id {
             assets
                 .into_iter()
                 .find(|a| &a.id == id)
-                .context("media_asset_not_found")?
+                .context(codes::MEDIA_ASSET_NOT_FOUND)?
         } else {
             select_asset(assets, request.quality)?
         };
@@ -1369,7 +1170,7 @@ impl Core {
                 || (asset.variant == request.quality
                     && (asset.state != "available"
                         || asset.actual_variant == Some(request.quality))),
-            "unsupported_media_variant"
+            codes::UNSUPPORTED_MEDIA_VARIANT
         );
         if matches!(asset.state.as_str(), "expired" | "unsupported") {
             bail!(
@@ -1439,7 +1240,7 @@ impl Core {
             row.phase = "completed".into();
             row.data["completedBytes"] = asset.byte_length.into();
             let saved = self.store.save_media_job(account, &row)?;
-            return Ok(public_job(account, &saved));
+            return Ok((public_job(account, &saved), created));
         }
         if created {
             let mut metadata = asset;
@@ -1457,7 +1258,7 @@ impl Core {
         if row.state == "queued" {
             self.spawn_media_worker(account, &row.id);
         }
-        Ok(public_job(account, &row))
+        Ok((public_job(account, &row), created))
     }
     pub fn send_media(
         self: &Arc<Self>,
@@ -1467,36 +1268,36 @@ impl Core {
     ) -> Result<MediaJob> {
         ensure!(
             request.kind == MediaKind::Video || request.video_quality.is_none(),
-            "invalid_video_quality"
+            codes::INVALID_VIDEO_QUALITY
         );
         if request.kind == MediaKind::Video {
             request.video_quality = Some(request.video_quality.unwrap_or_default());
         }
         self.account_state(account)?;
         if self.store.send_by_key(account, key).is_ok() {
-            bail!("idempotency_conflict");
+            bail!(codes::IDEMPOTENCY_CONFLICT);
         }
         ensure!(
             !key.is_empty() && key.len() <= 200 && !key.chars().any(char::is_control),
-            "invalid_media_idempotency_key"
+            codes::INVALID_MEDIA_IDEMPOTENCY_KEY
         );
         ensure!(
             request.play_seconds.is_none_or(|n| n > 0 && n <= 3600),
-            "invalid_video_duration"
+            codes::INVALID_VIDEO_DURATION
         );
         ensure!(
             request.kind == MediaKind::Image || request.standard_source_id.is_none(),
-            "unsupported_standard_variant"
+            codes::UNSUPPORTED_STANDARD_VARIANT
         );
         ensure!(
             matches!(request.kind, MediaKind::Image | MediaKind::Video)
                 || request.thumbnail_source_id.is_none(),
-            "unsupported_thumbnail_variant"
+            codes::UNSUPPORTED_THUMBNAIL_VARIANT
         );
         validate_destination(&request.thread_id)?;
         ensure!(
             request.kind != MediaKind::Sticker,
-            "sticker_send_unsupported"
+            codes::STICKER_SEND_UNSUPPORTED
         );
         // Only the metadata row is read here; the bytes are checked when the
         // job runs, before any network request.
@@ -1587,9 +1388,9 @@ impl Core {
         asset.preview = if mime == "image/x-wxgf" {
             ensure!(
                 matches!(asset.kind, MediaKind::Image | MediaKind::Sticker),
-                "unsupported_media"
+                codes::UNSUPPORTED_MEDIA
             );
-            let bytes = payload.bytes().context("unsupported_media")?;
+            let bytes = payload.bytes().context(codes::UNSUPPORTED_MEDIA)?;
             Some(self.cache_wxgf_preview(account, id, bytes)?)
         } else {
             None
@@ -1673,17 +1474,6 @@ impl Core {
             ),
         })
     }
-    pub(super) fn media_network_suspended(&self, account: &str) -> Result<bool> {
-        let disconnected =
-            self.store.runtime(account, "desired")?.as_deref() == Some(b"disconnected");
-        let auto_disabled = self.store.runtime(account, "auto-connect")?.as_deref() == Some(b"0")
-            && self
-                .store
-                .runtime(account, "validated-generation")?
-                .as_deref()
-                != Some(self.ownership_generation.as_bytes());
-        Ok(disconnected || auto_disabled)
-    }
     async fn run_media_worker(self: Arc<Self>, account: &str, id: &str) -> Result<()> {
         let kind = self.store.media_job(account, id)?.kind;
         let incoming = kind == "download";
@@ -1750,7 +1540,7 @@ impl Core {
             Ok(())
         })
         .await
-        .context("media_worker_stopped")?
+        .context(codes::MEDIA_WORKER_STOPPED)?
     }
     fn record_media_failure_diagnostics(
         &self,
@@ -1817,18 +1607,18 @@ impl Core {
     }
     fn active_media_job(&self, account: &str, id: &str) -> Result<MediaJobRecord> {
         let row = self.store.media_job(account, id)?;
-        ensure!(!row.cancel_requested, "media_cancelled");
+        ensure!(!row.cancel_requested, codes::MEDIA_CANCELLED);
         ensure!(
             self.store.runtime(account, "logged-out")?.is_none(),
-            "auth_required"
+            codes::AUTH_REQUIRED
         );
         ensure!(
             !self.media_network_suspended(account)?,
-            "media_disconnected"
+            codes::MEDIA_DISCONNECTED
         );
         ensure!(
             !self.stopping.load(Ordering::Acquire),
-            "media_worker_stopping"
+            codes::MEDIA_WORKER_STOPPING
         );
         Ok(row)
     }
@@ -1837,14 +1627,14 @@ impl Core {
         let encrypted = self
             .store
             .runtime(account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         ensure!(
             self.store.saved_login_authorization_current(
                 account,
                 &encrypted,
                 logout_epoch.as_deref()
             )?,
-            "media_authorization_changed"
+            codes::MEDIA_AUTHORIZATION_CHANGED
         );
         Ok(MediaAuthorizationFence {
             authorization: crate::runtime::authorization(&self.account_state(account)?)?,
@@ -1859,31 +1649,16 @@ impl Core {
     ) -> Result<wechat_protocol::AccountState> {
         let current = self
             .media_authorization_fence(account)
-            .map_err(|_| anyhow::anyhow!("media_authorization_changed"))?;
+            .map_err(|_| anyhow::anyhow!(codes::MEDIA_AUTHORIZATION_CHANGED))?;
         ensure!(
             current.authorization == fence.authorization
                 && current.logout_epoch == fence.logout_epoch,
-            "media_authorization_changed"
+            codes::MEDIA_AUTHORIZATION_CHANGED
         );
         self.active_media_job(account, id)?;
         // Push can replace the cookie while CDN I/O is in progress. Never save
         // the pre-transfer AccountState over that newly accepted state.
         self.account_state(account)
-    }
-    fn complete_file_cdn_upload(
-        &self,
-        account: &str,
-        id: &str,
-        plan: &mut SendPlan,
-        uploaded: UploadedMedia,
-        fence: Option<&MediaAuthorizationFence>,
-    ) -> Result<Option<wechat_protocol::AccountState>> {
-        // Completion metadata survives a late cancellation or authorization fence.
-        plan.uploaded_file = Some(uploaded);
-        self.save_send_plan(account, id, plan)?;
-        fence
-            .map(|fence| self.resume_media_state(account, id, fence))
-            .transpose()
     }
     fn fail_media_job(&self, account: &str, id: &str, code: &str) -> Result<()> {
         let mut row = self.store.media_job(account, id)?;
@@ -1947,18 +1722,18 @@ impl Core {
     }
     fn phase_media(&self, account: &str, id: &str, phase: &str) -> Result<MediaJobRecord> {
         let mut row = self.store.media_job(account, id)?;
-        ensure!(!row.cancel_requested, "media_cancelled");
+        ensure!(!row.cancel_requested, codes::MEDIA_CANCELLED);
         ensure!(
             self.store.runtime(account, "logged-out")?.is_none(),
-            "auth_required"
+            codes::AUTH_REQUIRED
         );
         ensure!(
             !self.media_network_suspended(account)?,
-            "media_disconnected"
+            codes::MEDIA_DISCONNECTED
         );
         ensure!(
             !self.stopping.load(Ordering::Acquire),
-            "media_worker_stopping"
+            codes::MEDIA_WORKER_STOPPING
         );
         row.phase = phase.into();
         self.store.save_media_job(account, &row)
@@ -1971,12 +1746,12 @@ impl Core {
         &self,
         account: &str,
         id: &str,
-        mut permit: Option<&mut MediaAccountPermit>,
+        permit: Option<&mut MediaAccountPermit>,
     ) -> Result<()> {
         let row = self.store.media_job(account, id)?;
         let asset_id = row.data["assetId"]
             .as_str()
-            .context("media_asset_not_found")?;
+            .context(codes::MEDIA_ASSET_NOT_FOUND)?;
         let stored = self.store.media_asset(account, asset_id)?;
         self.authorize_media_record(account, &stored)?;
         self.phase_media(account, id, "downloading")?;
@@ -1991,320 +1766,40 @@ impl Core {
                 let bound = wechat_protocol::media::MAX_LINK_THUMBNAIL_BYTES as u64 + 16;
                 ensure!(
                     n <= bound && t.is_none_or(|t| t <= bound),
-                    "link_thumbnail_size_limit"
+                    codes::LINK_THUMBNAIL_SIZE_LIMIT
                 );
             }
             self.progress_media(account, id, n, t)
         };
-        let mut official_writeback = None;
-        let (payload, mime, actual, frames) = match plan {
-            DownloadPlan::Cdn { mut descriptor }
+        let job = download::DownloadJob {
+            account,
+            id,
+            asset_id,
+            asset: &asset,
+            progress: &progress,
+        };
+        let (payload, mime, actual, frames, official_writeback) = match plan {
+            DownloadPlan::Cdn { descriptor }
             | DownloadPlan::LinkThumbnail {
-                source: crate::links::LinkThumbnail::Cdn(mut descriptor),
-            } => {
-                // Persisted plans from older releases also marked normal videos
-                // and CDN original images strict. Normal videos still verify a
-                // selected representation against the CDN response digest; CDN
-                // image originals still keep expected_md5 for non-transcoded
-                // images and only allow size/digest divergence for verified
-                // transcoded JPEGs (rsppicformat=1, substituteftype=1).
-                if (asset.kind == MediaKind::Video && asset.variant == MediaVariant::Normal)
-                    || (asset.kind == MediaKind::Image && asset.variant == MediaVariant::Original)
-                {
-                    descriptor.strict_size = false;
-                }
-                let mut state = self.account_state(account)?;
-                let route = if descriptor.quality == MediaQuality::LargeFile {
-                    Some(LargeCdnRoute::Download)
-                } else if descriptor.quality == MediaQuality::Video
-                    && descriptor
-                        .expected_bytes
-                        .is_some_and(|size| size > 25 * 1024 * 1024)
-                {
-                    Some(LargeCdnRoute::VideoDownload)
-                } else {
-                    None
-                };
-                let cdn = self
-                    .account_upstream(account)?
-                    .media_transport_route(&mut state, route)?;
-                self.save_state(account, &state)?;
-                let unlocked = permit.is_some();
-                let fence = unlocked
-                    .then(|| self.media_authorization_fence(account))
-                    .transpose()?;
-                // A file or movie can be 512 MiB: it is decrypted into a private
-                // file as it arrives, and kept there until every check passed.
-                let streamed = matches!(asset.kind, MediaKind::File | MediaKind::Video)
-                    && asset.variant != MediaVariant::Thumbnail
-                    && !link_thumbnail;
-                let (payload, media, mime, frames) = cdn_transfer(
-                    if unlocked {
-                        permit.as_deref_mut()
-                    } else {
-                        None
-                    },
-                    self,
-                    account,
-                    || {
-                        if streamed {
-                            let mut receipt = None;
-                            let file = PlainFile::write_with("wechat-media-download-", |output| {
-                                receipt = Some(cdn.download_to(&descriptor, &progress, output)?);
-                                Ok(())
-                            })?;
-                            let receipt = receipt.context("media_integrity_failed")?;
-                            ensure!(
-                                file.byte_length == receipt.byte_length
-                                    && file.sha256 == receipt.sha256,
-                                "media_integrity_failed"
-                            );
-                            let (mime, frames) = validate_asset_file(asset.kind, &file)?;
-                            return Ok((OwnedPayload::File(file), receipt, mime, frames));
-                        }
-                        let (bytes, receipt) = cdn.download(&descriptor, &progress)?.into_parts();
-                        let (mime, frames) =
-                            validate_asset_bytes(asset.kind, asset.variant, &bytes)?;
-                        if mime == "image/x-wxgf" {
-                            self.cache_wxgf_preview(account, asset_id, &bytes)?;
-                        }
-                        Ok((OwnedPayload::Bytes(bytes), receipt, mime, frames))
-                    },
-                )?;
-                if let Some(fence) = fence {
-                    self.resume_media_state(account, id, &fence)?;
-                }
-                if link_thumbnail {
-                    ensure!(
-                        media.byte_length
-                            <= wechat_protocol::media::MAX_LINK_THUMBNAIL_BYTES as u64,
-                        "link_thumbnail_size_limit"
-                    );
-                }
-                let transcoded_image_original = asset.kind == MediaKind::Image
-                    && asset.variant == MediaVariant::Original
-                    && mime == "image/jpeg"
-                    && media.picture_format == Some(1)
-                    && media.substituted_filetype == Some(1);
-                ensure!(
-                    asset.variant != MediaVariant::Original
-                        || transcoded_image_original
-                        || (media.advertised_size_matches != Some(false)
-                            && descriptor
-                                .expected_md5
-                                .as_ref()
-                                .is_none_or(|v| v.eq_ignore_ascii_case(&media.md5))),
-                    "unsupported_media_variant"
-                );
-                let actual =
-                    received_video_variant(asset.kind, asset.variant, descriptor.quality, &media);
-                ensure!(actual == Some(asset.variant), "unsupported_media_variant");
-                official_writeback = if asset.official_writeback == "unsupported" {
-                    None
-                } else {
-                    match (asset.kind, payload.as_payload()) {
-                        (MediaKind::Image, Payload::Bytes(bytes)) => {
-                            Some(self.project_received_image(account, id, &asset, bytes))
-                        }
-                        (MediaKind::File | MediaKind::Video, payload) => Some(
-                            self.project_received_hardlink_payload(account, id, &asset, payload),
-                        ),
-                        _ => None,
-                    }
-                };
-                (payload, mime, actual, frames)
+                source: crate::links::LinkThumbnail::Cdn(descriptor),
+            } => self.download_cdn_media(job, permit, descriptor, link_thumbnail)?,
+            DownloadPlan::ChatHistoryCdn { descriptor, retry } => {
+                self.download_chat_history_item(job, permit, descriptor, retry)?
             }
             DownloadPlan::TpHttp { descriptor } => {
-                let unlocked = permit.is_some();
-                let fence = unlocked
-                    .then(|| self.media_authorization_fence(account))
-                    .transpose()?;
-                let streamed = matches!(asset.kind, MediaKind::File | MediaKind::Video)
-                    && asset.variant != MediaVariant::Thumbnail;
-                let (payload, media, mime, frames) = cdn_transfer(
-                    if unlocked {
-                        permit.as_deref_mut()
-                    } else {
-                        None
-                    },
-                    self,
-                    account,
-                    || {
-                        if streamed {
-                            let mut receipt = None;
-                            let file = PlainFile::write_with("wechat-media-download-", |output| {
-                                receipt = Some(self.upstream.download_tp_media_to(
-                                    &descriptor,
-                                    &progress,
-                                    output,
-                                )?);
-                                Ok(())
-                            })?;
-                            let receipt = receipt.context("media_integrity_failed")?;
-                            ensure!(
-                                file.byte_length == receipt.byte_length
-                                    && file.sha256 == receipt.sha256,
-                                "media_integrity_failed"
-                            );
-                            let (mime, frames) = validate_asset_file(asset.kind, &file)?;
-                            return Ok((OwnedPayload::File(file), receipt, mime, frames));
-                        }
-                        let (bytes, receipt) = self
-                            .upstream
-                            .download_tp_media(&descriptor, &progress)?
-                            .into_parts();
-                        let (mime, frames) =
-                            validate_asset_bytes(asset.kind, asset.variant, &bytes)?;
-                        if mime == "image/x-wxgf" {
-                            self.cache_wxgf_preview(account, asset_id, &bytes)?;
-                        }
-                        Ok((OwnedPayload::Bytes(bytes), receipt, mime, frames))
-                    },
-                )?;
-                if let Some(fence) = fence {
-                    self.resume_media_state(account, id, &fence)?;
-                }
-                ensure!(
-                    asset.variant != MediaVariant::Original
-                        || (media.advertised_size_matches != Some(false)
-                            && descriptor
-                                .expected_md5
-                                .as_ref()
-                                .is_none_or(|v| v.eq_ignore_ascii_case(&media.md5))),
-                    "unsupported_media_variant"
-                );
-                official_writeback = if asset.official_writeback == "unsupported" {
-                    None
-                } else {
-                    match (asset.kind, payload.as_payload()) {
-                        (MediaKind::Image, Payload::Bytes(bytes)) => {
-                            Some(self.project_received_image(account, id, &asset, bytes))
-                        }
-                        (MediaKind::File | MediaKind::Video, payload) => Some(
-                            self.project_received_hardlink_payload(account, id, &asset, payload),
-                        ),
-                        _ => None,
-                    }
-                };
-                (payload, mime, Some(asset.variant), frames)
+                self.download_tp_http_media(job, permit, descriptor)?
             }
             DownloadPlan::LinkThumbnail {
                 source: crate::links::LinkThumbnail::Http(url),
-            } => {
-                crate::upstream::require_native(self.upstream.kind())?;
-                let fence = permit
-                    .as_ref()
-                    .map(|_| self.media_authorization_fence(account))
-                    .transpose()?;
-                let http = crate::upstream::public_media_http(&*self.upstream)?;
-                let bytes = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                    crate::async_bridge::block_on(
-                        wechat_protocol::media::fetch_link_thumbnail_async(&url, &*http, progress),
-                    )
-                })?;
-                if let Some(fence) = fence {
-                    self.resume_media_state(account, id, &fence)?;
-                }
-                let (mime, frames) =
-                    validate_asset_bytes(MediaKind::Image, MediaVariant::Thumbnail, &bytes)?;
-                (
-                    OwnedPayload::Bytes(bytes),
-                    mime,
-                    Some(MediaVariant::Thumbnail),
-                    frames,
-                )
-            }
+            } => self.download_http_link_thumbnail(job, permit, url)?,
             DownloadPlan::Channels { object_id, nonce } => {
-                let post = wechat_protocol::ChannelsPost { object_id, nonce };
-                let mut state = self.account_state(account)?;
-                let upstream = self.account_upstream(account)?;
-                let fence = permit
-                    .as_ref()
-                    .map(|_| self.media_authorization_fence(account))
-                    .transpose()?;
-                let before = serde_json::to_vec(&state)?;
-                let fetched = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                    let mut checkpoint = || match &fence {
-                        Some(fence) => self.resume_media_state(account, id, fence).map(|_| ()),
-                        None => self.authorize_media_record(
-                            account,
-                            &self.store.media_asset(account, asset_id)?,
-                        ),
-                    };
-                    upstream.fetch_channels_video(
-                        &mut state,
-                        &post,
-                        wechat_protocol::media::MAX_CHANNELS_VIDEO_BYTES,
-                        &mut checkpoint,
-                        &progress,
-                    )
-                });
-                if let Some(fence) = &fence {
-                    let current = self.resume_media_state(account, id, fence)?;
-                    // A push may refresh cookies while the transfer is in flight.
-                    if serde_json::to_vec(&current)? != before {
-                        state = current;
-                    }
-                }
-                self.save_state(account, &state)?;
-                let video = fetched?;
-                let (mime, frames) =
-                    validate_asset_bytes(MediaKind::Video, MediaVariant::Normal, &video.bytes)
-                        .map_err(|_| {
-                            anyhow::Error::new(wechat_protocol::media::ChannelsDownloadFailure {
-                                check: "container",
-                                facts: video.facts.clone(),
-                            })
-                        })?;
-                (
-                    OwnedPayload::Bytes(video.bytes),
-                    mime,
-                    Some(MediaVariant::Normal),
-                    frames,
-                )
+                self.download_channels_video(job, permit, object_id, nonce)?
             }
             DownloadPlan::Sticker { descriptor } => {
-                let mut state = self.account_state(account)?;
-                let fence = permit
-                    .as_ref()
-                    .map(|_| self.media_authorization_fence(account))
-                    .transpose()?;
-                let (bytes, inspection) =
-                    cdn_transfer(permit.as_deref_mut(), self, account, || {
-                        self.upstream
-                            .download_sticker(&mut state, &descriptor, &progress)
-                    })?;
-                if let Some(fence) = fence {
-                    self.resume_media_state(account, id, &fence)?;
-                }
-                (
-                    OwnedPayload::Bytes(bytes),
-                    inspection.content_type,
-                    Some(MediaVariant::Original),
-                    Some(inspection.frames),
-                )
+                self.download_sticker_media(job, permit, descriptor)?
             }
             DownloadPlan::SavedSticker { id: sticker, url } => {
-                let fence = self.media_authorization_fence(account)?;
-                let http = crate::upstream::public_media_http(&*self.upstream)?;
-                let (bytes, inspection) =
-                    cdn_transfer(permit.as_deref_mut(), self, account, || {
-                        crate::async_bridge::block_on(
-                            wechat_protocol::media::fetch_sticker_original_async(
-                                &url, &sticker, &*http, &progress,
-                            ),
-                        )
-                    })?;
-                self.resume_media_state(account, id, &fence)?;
-                self.write_saved_cache(account, id, &sticker, &bytes)?;
-                let refreshed = self
-                    .custom_sticker(account, &sticker)?
-                    .original
-                    .context("sticker_source_unavailable")?;
-                ensure!(refreshed.state == "available", "sticker_cache_unreadable");
-                // The official cache is canonical. No second payload is installed.
-                let _ = inspection;
-                return self.complete_download(account, id, &refreshed);
+                return self.download_saved_sticker(job, permit, sticker, url);
             }
             DownloadPlan::Voice {
                 server_id,
@@ -2314,291 +1809,14 @@ impl Core {
                 voice_format,
                 cdn,
             } => {
-                // The profile's copy first: plans no longer keep audio the
-                // profile holds. Both official clients accept inline/profile
-                // voice bytes even when their byte length differs from XML.
-                let mut from_profile = false;
-                let mut bytes = inline
-                    .filter(|v| voice::is_usable_inline_voice(v, length, voice_format))
-                    .or_else(|| {
-                        self.profile_voice_for(account, &asset)
-                            .filter(|v| v.len() > 1 && v.len() <= 16 * 1024 * 1024)
-                            .inspect(|_| from_profile = true)
-                    })
-                    .unwrap_or_default();
-                let mut transport: &'static str = if bytes.is_empty() { "cgi" } else { "inline" };
-                let mut cdn_fallback = false;
-                let mut chunk_count = 0usize;
-                let mut offset_mismatch = false;
-                let mut early_eof = false;
-
-                if bytes.is_empty() {
-                    // Official Linux and Android clients try CDN (filetype=15) first
-                    // when `voiceurl` and `aeskey` are present, falling back to CGI 128
-                    // on non-fatal transfer failures.
-                    if let Some(descriptor) = cdn {
-                        let cdn_attempt = (|| -> Result<Vec<u8>> {
-                            let mut state = self.account_state(account)?;
-                            let client = self
-                                .account_upstream(account)?
-                                .media_transport_route(&mut state, None)?;
-                            self.save_state(account, &state)?;
-                            let unlocked = permit.is_some();
-                            let fence = unlocked
-                                .then(|| self.media_authorization_fence(account))
-                                .transpose()?;
-                            let reply = cdn_transfer(
-                                if unlocked {
-                                    permit.as_deref_mut()
-                                } else {
-                                    None
-                                },
-                                self,
-                                account,
-                                || client.download_voice_cdn(&descriptor, &progress),
-                            );
-                            if let Some(fence) = fence {
-                                self.resume_media_state(account, id, &fence)?;
-                            }
-                            let downloaded = reply?;
-                            ensure!(!downloaded.is_empty(), "empty_cdn_voice");
-                            ensure!(
-                                downloaded.len() <= wechat_protocol::media::MAX_VOICE_CDN_BYTES,
-                                "unsupported_voice_size"
-                            );
-                            Ok(downloaded)
-                        })();
-                        match cdn_attempt {
-                            Ok(downloaded) => {
-                                bytes = downloaded;
-                                transport = "cdn";
-                            }
-                            Err(error) => {
-                                let fatal = is_media_auth_rejected(&error)
-                                    || error.chain().any(|cause| {
-                                        matches!(
-                                            cause.to_string().as_str(),
-                                            "media_cancelled"
-                                                | "media_worker_stopping"
-                                                | "media_disconnected"
-                                                | "auth_required"
-                                                | "media_authorization_changed"
-                                        )
-                                    });
-                                if fatal {
-                                    return Err(error);
-                                }
-                                cdn_fallback = true;
-                            }
-                        }
-                    }
-                }
-
-                if bytes.is_empty() {
-                    transport = "cgi";
-                    let mut state = self.account_state(account)?;
-                    let mut renewed = false;
-                    let mut consecutive_empty = 0u8;
-                    const MAX_VOICE_CHUNKS: usize = 512;
-                    while bytes.len() < length as usize {
-                        ensure!(
-                            chunk_count < MAX_VOICE_CHUNKS,
-                            voice::VoiceDownloadFailure {
-                                stage: "cgi_chunk_limit",
-                                transport,
-                                cdn_fallback,
-                                advertised_bytes: length,
-                                received_bytes: bytes.len(),
-                                chunk_count,
-                                offset_mismatch,
-                                voice_format,
-                                detected_format: voice::detect_voice_format(&bytes, voice_format)
-                                    .as_str(),
-                                reason: "media_processing_failed".into(),
-                            }
-                        );
-                        progress(bytes.len() as u64, Some(length as u64))?;
-                        let fence = permit
-                            .as_ref()
-                            .map(|_| self.media_authorization_fence(account))
-                            .transpose()?;
-                        let before = serde_json::to_vec(&state)?;
-                        let reply = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                            self.account_upstream(account)?.download_voice(
-                                &mut state,
-                                server_id,
-                                length,
-                                bytes.len() as u32,
-                            )
-                        });
-                        if let Some(fence) = fence {
-                            let current = self.resume_media_state(account, id, &fence)?;
-                            // A push may refresh cookies while a chunk is in flight.
-                            if serde_json::to_vec(&current)? != before {
-                                state = current;
-                            }
-                        }
-                        self.save_state(account, &state)?;
-                        let chunk = match reply {
-                            Ok(chunk) => chunk,
-                            Err(error) if !renewed && is_media_auth_rejected(&error) => {
-                                state = self
-                                    .account_upstream(account)?
-                                    .renew_session(&state, "agent-wechat media")?;
-                                self.save_state(account, &state)?;
-                                renewed = true;
-                                continue;
-                            }
-                            Err(error) => {
-                                let already_classified = service_diagnostic(&error).is_some()
-                                    || error.chain().any(|cause| {
-                                        matches!(
-                                            cause.to_string().as_str(),
-                                            "media_cancelled"
-                                                | "media_worker_stopping"
-                                                | "media_disconnected"
-                                                | "auth_required"
-                                                | "media_authorization_changed"
-                                        )
-                                    });
-                                if already_classified {
-                                    return Err(error);
-                                }
-                                let reason = classify_error(&error);
-                                return Err(error.context(voice::VoiceDownloadFailure {
-                                    stage: "cgi_chunk",
-                                    transport,
-                                    cdn_fallback,
-                                    advertised_bytes: length,
-                                    received_bytes: bytes.len(),
-                                    chunk_count,
-                                    offset_mismatch,
-                                    voice_format,
-                                    detected_format: voice::detect_voice_format(
-                                        &bytes,
-                                        voice_format,
-                                    )
-                                    .as_str(),
-                                    reason,
-                                }));
-                            }
-                        };
-                        chunk_count += 1;
-                        if !chunk.offset_matches {
-                            offset_mismatch = true;
-                        }
-                        if chunk.bytes.is_empty() {
-                            consecutive_empty = consecutive_empty.saturating_add(1);
-                            if consecutive_empty >= 3 {
-                                if !bytes.is_empty() {
-                                    // Match Android VoiceDownloadTask: treat repeated empty
-                                    // trailing chunks (e.g. shorter transcoded stream) as EOF.
-                                    early_eof = true;
-                                    break;
-                                }
-                                return Err(anyhow::Error::new(voice::VoiceDownloadFailure {
-                                    stage: "cgi_empty",
-                                    transport,
-                                    cdn_fallback,
-                                    advertised_bytes: length,
-                                    received_bytes: 0,
-                                    chunk_count,
-                                    offset_mismatch,
-                                    voice_format,
-                                    detected_format: "unknown",
-                                    reason: "media_processing_failed".into(),
-                                }));
-                            }
-                            continue;
-                        }
-                        consecutive_empty = 0;
-                        bytes.extend(chunk.bytes);
-                        ensure!(bytes.len() <= 16 * 1024 * 1024, "unsupported_voice_size");
-                        progress(
-                            bytes.len() as u64,
-                            Some((length as u64).max(bytes.len() as u64)),
-                        )?;
-                    }
-                    self.save_state(account, &state)?;
-                }
-
-                let bytes = if from_profile {
-                    bytes
-                } else {
-                    voice::normalize_encoded_voice(bytes, voice_format)
+                let note = download::VoiceNote {
+                    server_id,
+                    length,
+                    voice_format,
                 };
-                let detected = voice::detect_voice_format(&bytes, voice_format);
-                // Validate known container framing and reject early-EOF unknown payloads
-                // before decoding or persisting into write-once `VoiceInfo` on both the
-                // Normal (WAV) and Encoded paths.
-                voice::validate_encoded_voice(&bytes, voice_format, early_eof, from_profile)
-                    .map_err(|error| {
-                        let reason = classify_error(&error);
-                        error.context(voice::VoiceDownloadFailure {
-                            stage: "validate",
-                            transport,
-                            cdn_fallback,
-                            advertised_bytes: length,
-                            received_bytes: bytes.len(),
-                            chunk_count,
-                            offset_mismatch,
-                            voice_format,
-                            detected_format: detected.as_str(),
-                            reason,
-                        })
-                    })?;
-                if as_wav {
-                    let wav = voice::decode_voice_to_wav(&bytes, voice_format, || {
-                        self.active_media_job(account, id)?;
-                        Ok(())
-                    })
-                    .map_err(|error| {
-                        let classified = classify_error(&error);
-                        let reason = match classified.as_str() {
-                            "voice_duration_limit"
-                            | "media_encoder_unavailable"
-                            | "media_cancelled"
-                            | "media_disconnected"
-                            | "auth_required"
-                            | "media_worker_stopping" => classified,
-                            "unsupported_media" => "unsupported_voice_codec".into(),
-                            _ => "voice_decode_failed".into(),
-                        };
-                        error.context(voice::VoiceDownloadFailure {
-                            stage: "decode",
-                            transport,
-                            cdn_fallback,
-                            advertised_bytes: length,
-                            received_bytes: bytes.len(),
-                            chunk_count,
-                            offset_mismatch,
-                            voice_format,
-                            detected_format: detected.as_str(),
-                            reason,
-                        })
-                    })?;
-                    official_writeback =
-                        Some(self.project_received_voice(account, id, &asset, &bytes));
-                    (
-                        OwnedPayload::Bytes(wav),
-                        "audio/wav".into(),
-                        Some(MediaVariant::Normal),
-                        None,
-                    )
-                } else {
-                    // Match official clients: store raw encoded voice bytes without
-                    // requiring SILK decoding on `--quality encoded`.
-                    official_writeback =
-                        Some(self.project_received_voice(account, id, &asset, &bytes));
-                    (
-                        OwnedPayload::Bytes(bytes),
-                        detected.content_type().into(),
-                        Some(MediaVariant::Encoded),
-                        None,
-                    )
-                }
+                self.download_voice_note(job, permit, note, inline, as_wav, cdn)?
             }
-            DownloadPlan::CachedOnly => bail!("unsupported_media_transport"),
+            DownloadPlan::CachedOnly => bail!(codes::UNSUPPORTED_MEDIA_TRANSPORT),
         };
         let payload = payload.as_payload();
         self.progress_media(account, id, payload.len(), Some(payload.len()))?;
@@ -2617,7 +1835,7 @@ impl Core {
     /// has no transport path and is safe to call after explicit logout. The
     /// caller holds the account mutation guard for this bounded batch.
     pub fn repair_media_writeback(&self, account: &str, limit: usize) -> Result<serde_json::Value> {
-        ensure!((1..=100).contains(&limit), "invalid_limit");
+        ensure!((1..=100).contains(&limit), codes::INVALID_LIMIT);
         let mut candidates = self.store.media_writeback_candidates(account, limit + 1)?;
         let has_more = candidates.len() > limit;
         candidates.truncate(limit);
@@ -2697,7 +1915,7 @@ impl Core {
         ensure!(
             asset.byte_length == Some(bytes.len() as u64)
                 && asset.sha256.as_deref() == Some(digest(&bytes).as_str()),
-            "media_integrity_failed"
+            codes::MEDIA_INTEGRITY_FAILED
         );
         let receipt = format!("media-cache-repair:{}", asset.id);
         let status = match asset.kind {
@@ -2714,22 +1932,25 @@ impl Core {
                         asset
                             .message_id
                             .as_deref()
-                            .context("media_message_missing")?,
+                            .context(codes::MEDIA_MESSAGE_MISSING)?,
                     )?;
                     let reader = self.profile_reader_owned(account)?;
                     let own = self.profile_username(account)?;
                     let message = reader.message(&source, own.as_deref())?;
-                    let chat = message.peer.as_deref().context("media_message_missing")?;
+                    let chat = message
+                        .peer
+                        .as_deref()
+                        .context(codes::MEDIA_MESSAGE_MISSING)?;
                     let server = message
                         .server_message_id
                         .as_deref()
-                        .context("media_message_missing")?;
+                        .context(codes::MEDIA_MESSAGE_MISSING)?;
                     let shards = reader
                         .schemas()
                         .iter()
                         .filter(|schema| schema.database.rsplit('/').next() == Some("media_0.db"))
                         .collect::<Vec<_>>();
-                    ensure!(shards.len() == 1, "unsupported_media_profile");
+                    ensure!(shards.len() == 1, codes::UNSUPPORTED_MEDIA_PROFILE);
                     let cached = reader
                         .cached_voice(&shards[0].database, chat, &source.local_id, Some(server))
                         .ok()
@@ -2738,7 +1959,7 @@ impl Core {
                         Some(encoded) => encoded,
                         None => self
                             .native_inline(account, &message)?
-                            .context("media_encoded_voice_missing")?,
+                            .context(codes::MEDIA_ENCODED_VOICE_MISSING)?,
                     };
                     let voice_format = message
                         .content
@@ -2747,7 +1968,10 @@ impl Core {
                         .and_then(|t| voice::parse_voice_xml(t, message.peer.as_deref()))
                         .and_then(|v| v.voice_format);
                     let wav = voice::decode_voice_to_wav(&encoded, voice_format, || Ok(()))?;
-                    ensure!(wav.as_slice() == bytes.as_slice(), "media_integrity_failed");
+                    ensure!(
+                        wav.as_slice() == bytes.as_slice(),
+                        codes::MEDIA_INTEGRITY_FAILED
+                    );
                     Ok(encoded)
                 })();
                 match encoded {
@@ -2787,12 +2011,12 @@ impl Core {
                 asset
                     .message_id
                     .as_deref()
-                    .context("media_message_missing")?,
+                    .context(codes::MEDIA_MESSAGE_MISSING)?,
             )?;
             let reader = self.profile_reader_owned(account)?;
             let own = self.profile_username(account)?;
             let message = reader.message(&source, own.as_deref())?;
-            let chat = message.peer.context("media_message_missing")?;
+            let chat = message.peer.context(codes::MEDIA_MESSAGE_MISSING)?;
             let options = self.write_options(account, job)?;
             let (location, keys) = self.profile_location_keys(account)?;
             match asset.kind {
@@ -2811,7 +2035,7 @@ impl Core {
                         MediaVariant::Normal => wechat_profile::VideoQuality::Normal,
                         MediaVariant::Original => wechat_profile::VideoQuality::Original,
                         MediaVariant::Thumbnail => wechat_profile::VideoQuality::Thumbnail,
-                        _ => bail!("unsupported_media_variant"),
+                        _ => bail!(codes::UNSUPPORTED_MEDIA_VARIANT),
                     };
                     wechat_profile::cache_video_projection_payload(
                         &location,
@@ -2823,7 +2047,7 @@ impl Core {
                         &options,
                     )?;
                 }
-                _ => bail!("unsupported_media_variant"),
+                _ => bail!(codes::UNSUPPORTED_MEDIA_VARIANT),
             };
             Ok(())
         };
@@ -2846,17 +2070,17 @@ impl Core {
                 asset
                     .message_id
                     .as_deref()
-                    .context("media_message_missing")?,
+                    .context(codes::MEDIA_MESSAGE_MISSING)?,
             )?;
             let reader = self.profile_reader_owned(account)?;
             let own = self.profile_username(account)?;
             let message = reader.message(&source, own.as_deref())?;
-            let chat = message.peer.context("media_message_missing")?;
+            let chat = message.peer.context(codes::MEDIA_MESSAGE_MISSING)?;
             let quality = match asset.variant {
                 MediaVariant::Original => wechat_profile::ImageQuality::Original,
                 MediaVariant::Standard => wechat_profile::ImageQuality::Standard,
                 MediaVariant::Thumbnail => wechat_profile::ImageQuality::Thumbnail,
-                _ => bail!("unsupported_media_variant"),
+                _ => bail!(codes::UNSUPPORTED_MEDIA_VARIANT),
             };
             let options = self.write_options(account, job)?;
             let (location, keys) = self.profile_location_keys(account)?;
@@ -2884,12 +2108,12 @@ impl Core {
                 asset
                     .message_id
                     .as_deref()
-                    .context("media_message_missing")?,
+                    .context(codes::MEDIA_MESSAGE_MISSING)?,
             )?;
             let reader = self.profile_reader_owned(account)?;
             let own = self.profile_username(account)?;
             let message = reader.message(&source, own.as_deref())?;
-            let chat = message.peer.context("media_message_missing")?;
+            let chat = message.peer.context(codes::MEDIA_MESSAGE_MISSING)?;
             let options = self.write_options(account, job)?;
             let (location, keys) = self.profile_location_keys(account)?;
             wechat_profile::cache_voice_projection(
@@ -3124,246 +2348,21 @@ fn profile_failure_diagnostic(error: &anyhow::Error) -> Option<serde_json::Value
     Some(detail)
 }
 
-const EXACT_MEDIA_ERROR_CODES: &[&str] = &[
-    "channels_post_unavailable",
-    "channels_unsupported_media",
-    "channels_route_unsupported",
-    "channels_rejected",
-    "channels_media_too_large",
-    "channels_download_failed",
-    "channels_integrity_failed",
-    "channels_ticket_failed",
-    "channels_page_failed",
-    "channels_detail_failed",
-    "channels_ticket_unreadable",
-    "channels_page_unreadable",
-    "channels_detail_unreadable",
-    "sticker_pack_not_eligible",
-    "sticker_pack_membership_rejected",
-    "sticker_pack_readback_mismatch",
-    "sticker_pack_list_restarted",
-    "sticker_pack_list_invalid",
-    "sticker_pack_list_rejected",
-    "sticker_pack_detail_rejected",
-    "sticker_pack_captions_rejected",
-    "sticker_pack_acquisition_rejected",
-    "sticker_pack_identity_mismatch",
-    "sticker_pack_duplicate_item",
-    "sticker_pack_item_limit",
-    "sticker_pack_item_not_found",
-    "sticker_pack_not_added",
-    "sticker_caption_duplicate_language",
-    "invalid_sticker_pack_id",
-    "invalid_sticker_pack_record",
-    "invalid_sticker_pack_scalar",
-    "invalid_sticker_pack_locator",
-    "sticker_submission_needs_review",
-    "sticker_revision_mismatch",
-    "sticker_readback_mismatch",
-    "sticker_version_unavailable",
-    "custom_stickers_rejected",
-    "custom_sticker_mutation_rejected",
-    "custom_sticker_not_found",
-    "custom_sticker_anchor_not_found",
-    "invalid_sticker_id",
-    "invalid_sticker_ids",
-    "invalid_sticker_cursor",
-    "invalid_sticker_completion",
-    "invalid_sticker_metadata",
-    "invalid_sticker_placement",
-    "invalid_sticker_source",
-    "invalid_sticker_consumer",
-    "sticker_cursor_limit",
-    "sticker_cursor_missing",
-    "sticker_cursor_not_advancing",
-    "sticker_page_limit",
-    "sticker_receipt_limit",
-    "sticker_request_limit",
-    "sticker_list_invalid",
-    "sticker_metadata_limit",
-    "sticker_metadata_incomplete",
-    "unrequested_sticker_metadata",
-    "sticker_preparation_not_available",
-    "sticker_source_message_mismatch",
-    "sticker_source_size_limit",
-    "sticker_source_unavailable",
-    "sticker_source_changed",
-    "sticker_preview_size_limit",
-    "sticker_projection_conflict",
-    "sticker_archive_expansion_limit",
-    "sticker_archive_pair_missing",
-    "sticker_response_too_large",
-    "sticker_content_encoding_refused",
-    "unsupported_sticker_source",
-    "sticker_send_rejected",
-    "sticker_send_reply_mismatch",
-    "sticker_send_final_id_missing",
-    "invalid_sticker_send_source",
-    "invalid_sticker_send_identity",
-    "invalid_sticker_cache_month",
-    "sticker_upload_rejected",
-    "sticker_upload_item_rejected",
-    "sticker_upload_reply_invalid",
-    "sticker_upload_identity_mismatch",
-    "sticker_upload_progress_invalid",
-    "sticker_upload_offset_invalid",
-    "sticker_cache_unreadable",
-    "sticker_trim_invalid",
-    "sticker_encoder_unavailable",
-    "sticker_encoder_timeout",
-    "sticker_encoder_failed",
-    "sticker_encoder_output_limit",
-    "sticker_duration_changed",
-    "sticker_preparation_expired",
-    "sticker_adjustment_required",
-    "sticker_input_unsupported",
-    "sticker_output_size_limit",
-    "sticker_decoded_size_limit",
-    "sticker_frame_limit",
-    "sticker_timing_invalid",
-    "file_reservation_needs_review",
-    "media_authorization_changed",
-    "source_size_limit",
-    "image_size_limit",
-    "image_decode_limit",
-    "image_decode_failed",
-    "image_no_frames",
-    "jpeg_trailer_missing",
-    "png_trailer_missing",
-    "gif_trailer_missing",
-    "webp_length_invalid",
-    "wxgf_invalid",
-    "wxgf_partition_missing",
-    "wxgf_partition_limit",
-    "wxgf_decode_failed",
-    "wxgf_decoder_unavailable",
-    "wxgf_decode_timeout",
-    "wxgf_preview_limit",
-];
-
-fn classified_chain_codes(error: &anyhow::Error) -> Vec<&'static str> {
-    let mut codes = Vec::new();
-    for cause in error.chain() {
-        let matched = cause
-            .downcast_ref::<wechat_profile::ProfileError>()
-            .map(profile_error_variant_code)
-            .or_else(|| {
-                let message = cause.to_string();
-                EXACT_MEDIA_ERROR_CODES
-                    .iter()
-                    .copied()
-                    .find(|&code| code == message)
-            });
-        if let Some(code) = matched {
-            if !codes.contains(&code) {
-                codes.push(code);
-            }
-        }
-    }
-    codes
-}
-
-pub(crate) fn classify_error(error: &anyhow::Error) -> String {
-    if let Some((stage, code)) = service_diagnostic(error) {
-        if is_media_auth_rejected(error) {
-            return "auth_required".into();
-        }
-        if stage == "http" && matches!(code, 408 | 429 | 500..=599) {
-            return "transport_unavailable".into();
-        }
-        if stage.starts_with("channels") {
-            return "channels_rejected".into();
-        }
-        return "media_service_rejected".into();
-    }
-    if let Some((_, code)) = sticker_service_diagnostic(error) {
-        if code == wechat_protocol::ServiceRejected::SESSION_REJECTED {
-            return "auth_required".into();
-        }
-    }
-    if video_representation_mismatch(error).is_some() {
-        return "media_integrity_failed".into();
-    }
-    for cause in error.chain() {
-        let message = cause.to_string();
-        if EXACT_MEDIA_ERROR_CODES.contains(&message.as_str()) {
-            return message;
-        }
-    }
-    let message = error
-        .chain()
-        .map(|cause| cause.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for code in [
-        "message_recalled",
-        "media_identity_unavailable",
-        "media_source_changed",
-        "voice_cancelled",
-        "media_cancelled",
-        "media_disconnected",
-        "auth_required",
-        "media_expired",
-        "media_worker_stopping",
-        "media_integrity_failed",
-        "media_metadata_invalid",
-        "source_integrity_failed",
-        "unsupported_media_transport",
-        "voice_duration_limit",
-        "media_encoder_unavailable",
-        "sticker_source_not_allowed",
-        "sticker_source_dns_not_public",
-        "link_thumbnail_source_not_allowed",
-        "link_thumbnail_dns_not_public",
-        "link_thumbnail_size_limit",
-        "link_thumbnail_encoding_refused",
-        "link_source_not_allowed",
-        "tp_media_source_not_allowed",
-        "tp_media_dns_not_public",
-        "tp_media_size_limit",
-        "tp_media_encoding_refused",
-    ] {
-        if message.contains(code) {
-            return code.into();
-        }
-    }
-    if let Some(code) = profile_error_code(error) {
-        return code.into();
-    }
-    // Delivered bytes or reply metadata disagree with the advertised tuple.
-    if message.contains("checksum")
-        || message.contains("length mismatch")
-        || message.contains("size mismatch")
-    {
-        return "media_integrity_failed".into();
-    }
-    if message.contains("unsupported") || message.contains("Unsupported") {
-        return "unsupported_media".into();
-    }
-    if message.contains("timed out")
-        || message.contains("connection")
-        || message.contains("fetch_failed")
-        || message.contains("dns_failed")
-        || message.contains("error sending request")
-        || message.contains("incomplete message")
-        || message.contains("unexpected end of file")
-        || message.contains("HTTP status 5")
-    {
-        return "transport_unavailable".into();
-    }
-    "media_processing_failed".into()
-}
+#[path = "media_error_codes.rs"]
+mod error_codes;
+use error_codes::classified_chain_codes;
+pub(crate) use error_codes::classify_error;
 fn validate_destination(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
             && value.len() <= 256
             && !value.chars().any(|c| c.is_control() || c.is_whitespace()),
-        "invalid_send_destination"
+        codes::INVALID_SEND_DESTINATION
     );
     if let Some(group) = value.strip_suffix("@chatroom") {
         ensure!(
             !group.is_empty() && !group.contains('@'),
-            "invalid_send_destination"
+            codes::INVALID_SEND_DESTINATION
         );
     }
     Ok(())
@@ -3409,7 +2408,7 @@ fn select_asset(mut assets: Vec<MediaAsset>, quality: MediaVariant) -> Result<Me
         return assets
             .into_iter()
             .find(|a| a.variant == quality)
-            .context("unsupported_media_variant");
+            .context(codes::UNSUPPORTED_MEDIA_VARIANT);
     }
     if let Some(i) = assets.iter().position(|a| a.state == "available") {
         return Ok(assets.remove(i));
@@ -3425,7 +2424,7 @@ fn select_asset(mut assets: Vec<MediaAsset>, quality: MediaVariant) -> Result<Me
             return Ok(assets.remove(i));
         }
     }
-    bail!("unsupported_media")
+    bail!(codes::UNSUPPORTED_MEDIA)
 }
 fn validate_asset_bytes(
     kind: MediaKind,
@@ -3436,7 +2435,7 @@ fn validate_asset_bytes(
         let result = wechat_protocol::media::inspect_image(bytes)?;
         ensure!(
             result.content_type == "image/jpeg",
-            "media_integrity_failed"
+            codes::MEDIA_INTEGRITY_FAILED
         );
         return Ok((result.content_type, Some(result.frames)));
     }
@@ -3449,11 +2448,11 @@ fn validate_asset_file(kind: MediaKind, file: &PlainFile) -> Result<(String, Opt
         MediaKind::Video => {
             let content_type = file
                 .video_container()
-                .map_err(|_| anyhow::anyhow!("media_integrity_failed"))?;
+                .map_err(|_| anyhow::anyhow!(codes::MEDIA_INTEGRITY_FAILED))?;
             Ok((content_type.into(), None))
         }
         MediaKind::File => Ok(("application/octet-stream".into(), None)),
-        _ => bail!("unsupported_media"),
+        _ => bail!(codes::UNSUPPORTED_MEDIA),
     }
 }
 fn validate_media_bytes(kind: MediaKind, bytes: &[u8]) -> Result<(String, Option<u32>)> {
@@ -3465,12 +2464,12 @@ fn validate_media_bytes(kind: MediaKind, bytes: &[u8]) -> Result<(String, Option
         }
         MediaKind::Video => {
             let content_type = wechat_media::inspect_video_container(bytes)
-                .map_err(|_| anyhow::anyhow!("media_integrity_failed"))?;
+                .map_err(|_| anyhow::anyhow!(codes::MEDIA_INTEGRITY_FAILED))?;
             Ok((content_type.into(), None))
         }
         MediaKind::File => Ok(("application/octet-stream".into(), None)),
         MediaKind::Voice => {
-            ensure!(!bytes.is_empty(), "empty_voice_payload");
+            ensure!(!bytes.is_empty(), codes::EMPTY_VOICE_PAYLOAD);
             Ok((
                 voice::detect_voice_format(bytes, None)
                     .content_type()
@@ -3482,524 +2481,10 @@ fn validate_media_bytes(kind: MediaKind, bytes: &[u8]) -> Result<(String, Option
 }
 
 type DiscoveredMedia = (MediaKind, MediaVariant, DownloadPlan, Option<String>);
-fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<DiscoveredMedia>> {
-    ensure!(content.len() <= 1024 * 1024, "media_metadata_limit");
-    let mut xml = content.trim_start();
-    if !xml.starts_with('<')
-        && msg
-            .peer
-            .as_ref()
-            .is_some_and(|p| p.ends_with("@chatroom") || p.ends_with("@im.chatroom"))
-    {
-        if let Some((prefix, rest)) = xml.split_once(":\n") {
-            ensure!(
-                !prefix.is_empty()
-                    && prefix.len() <= 128
-                    && prefix
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b)),
-                "media_metadata_invalid"
-            );
-            xml = rest;
-        }
-    }
-    ensure!(
-        !xml.to_ascii_uppercase().contains("<!DOCTYPE")
-            && !xml.to_ascii_uppercase().contains("<!ENTITY"),
-        "media_metadata_invalid"
-    );
-    let doc =
-        roxmltree::Document::parse(xml).map_err(|_| anyhow::anyhow!("media_metadata_invalid"))?;
-    ensure!(doc.descendants().count() <= 4096, "media_metadata_limit");
-    let root = doc.root_element();
-    let element = |name: &str| -> Result<roxmltree::Node<'_, '_>> {
-        let list = root
-            .descendants()
-            .filter(|n| {
-                n.is_element() && n.tag_name().name() == name && n.tag_name().namespace().is_none()
-            })
-            .collect::<Vec<_>>();
-        ensure!(list.len() == 1, "media_metadata_invalid");
-        Ok(list[0])
-    };
-    let number = |v: Option<&str>| {
-        v.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|v| v.parse::<u64>().ok())
-    };
-    let key = |v: Option<&str>| -> Result<Vec<u8>> {
-        let k = hex_decode(v.context("media_key_missing")?)?;
-        ensure!(k.len() == 16, "media_metadata_invalid");
-        Ok(k)
-    };
-    let md5_attr = |v: Option<&str>| -> Result<Option<String>> {
-        match v.filter(|s| !s.is_empty()) {
-            None => Ok(None),
-            Some(s) => {
-                ensure!(
-                    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "media_metadata_invalid"
-                );
-                Ok(Some(s.to_string()))
-            }
-        }
-    };
-    let mut out = vec![];
-    match msg.message_type {
-        3 => {
-            let n = element("img")?;
-            let expiry =
-                number(n.attribute("expiretime")).or_else(|| number(n.attribute("expire")));
-            for (variant, cdn_url, cdn_aes, cdn_size, tp_url, tp_aes, tp_size, quality) in [
-                (
-                    MediaVariant::Original,
-                    "cdnbigimgurl",
-                    "aeskey",
-                    "hdlength",
-                    "tphdurl",
-                    "aeskey",
-                    "tphdlength",
-                    MediaQuality::Original,
-                ),
-                (
-                    MediaVariant::Standard,
-                    "cdnmidimgurl",
-                    "aeskey",
-                    "length",
-                    "tpurl",
-                    "aeskey",
-                    "tplength",
-                    MediaQuality::Standard,
-                ),
-                (
-                    MediaVariant::Thumbnail,
-                    "cdnthumburl",
-                    "cdnthumbaeskey",
-                    "cdnthumblength",
-                    "tpthumburl",
-                    "tpthumbaeskey",
-                    "tpthumblength",
-                    MediaQuality::Thumbnail,
-                ),
-            ] {
-                if let Some(file_id) = n.attribute(cdn_url).filter(|v| !v.is_empty()) {
-                    let bytes = number(n.attribute(cdn_size));
-                    if bytes == Some(0) {
-                        continue;
-                    }
-                    let md5 = if variant == MediaVariant::Original {
-                        n.attribute("md5")
-                            .filter(|v| !v.is_empty())
-                            .map(str::to_string)
-                    } else {
-                        None
-                    };
-                    // CDN image downloads with downpicformat=1 may transcode
-                    // non-JPEG originals (such as HEIC photos) into a larger
-                    // JPEG whose size and MD5 differ from the XML attributes.
-                    // Keep expected_bytes and expected_md5 so non-transcoded
-                    // originals stay verified while DownloadState and Core
-                    // accept verified transcoded JPEGs (rsppicformat=1,
-                    // substituteftype=1).
-                    out.push((
-                        MediaKind::Image,
-                        variant,
-                        DownloadPlan::Cdn {
-                            descriptor: MediaDescriptor {
-                                file_id: file_id.into(),
-                                aes_key: key(n.attribute(cdn_aes))?,
-                                quality,
-                                expected_bytes: bytes,
-                                expected_md5: md5,
-                                strict_size: false,
-                                expires_at: expiry,
-                            },
-                        },
-                        None,
-                    ));
-                } else if let Some(url) = n.attribute(tp_url).filter(|v| !v.is_empty()) {
-                    let bytes = number(n.attribute(tp_size));
-                    if bytes == Some(0) {
-                        continue;
-                    }
-                    wechat_protocol::media::validate_tp_media_url(url)?;
-                    let auth_key = n
-                        .attribute("tpauthkey")
-                        .filter(|v| !v.is_empty())
-                        .context("media_metadata_invalid")?;
-                    wechat_protocol::media::validate_tp_auth_key(auth_key)?;
-                    let aes_attr = n.attribute(tp_aes).filter(|v| !v.is_empty()).or_else(|| {
-                        (tp_aes == "tpthumbaeskey")
-                            .then(|| n.attribute("aeskey").filter(|v| !v.is_empty()))
-                            .flatten()
-                    });
-                    let md5 = if variant == MediaVariant::Original {
-                        md5_attr(n.attribute("md5"))?
-                    } else {
-                        None
-                    };
-                    out.push((
-                        MediaKind::Image,
-                        variant,
-                        DownloadPlan::TpHttp {
-                            descriptor: TpMediaDescriptor {
-                                url: url.into(),
-                                auth_key: auth_key.into(),
-                                aes_key: key(aes_attr)?,
-                                quality,
-                                expected_bytes: bytes,
-                                expected_md5: md5,
-                                strict_size: variant == MediaVariant::Original,
-                                expires_at: expiry,
-                            },
-                        },
-                        None,
-                    ));
-                }
-            }
-        }
-        43 => {
-            let n = element("videomsg")?;
-            let expiry = number(n.attribute("expiretime"));
-            for (
-                variant,
-                cdn_url,
-                cdn_aes,
-                cdn_size,
-                cdn_md5,
-                tp_url,
-                tp_aes,
-                tp_size,
-                tp_md5,
-                quality,
-            ) in [
-                (
-                    MediaVariant::Normal,
-                    "cdnvideourl",
-                    "aeskey",
-                    "length",
-                    "md5",
-                    Some("tpvideourl"),
-                    "aeskey",
-                    "length",
-                    Some("md5"),
-                    MediaQuality::Video,
-                ),
-                (
-                    MediaVariant::Original,
-                    "cdnrawvideourl",
-                    "cdnrawvideoaeskey",
-                    "rawlength",
-                    "rawmd5",
-                    None,
-                    "",
-                    "",
-                    None,
-                    MediaQuality::Video,
-                ),
-                (
-                    MediaVariant::Thumbnail,
-                    "cdnthumburl",
-                    "cdnthumbaeskey",
-                    "cdnthumblength",
-                    "cdnthumbmd5",
-                    Some("tpthumburl"),
-                    "tpthumbaeskey",
-                    "tpthumblength",
-                    None,
-                    MediaQuality::Thumbnail,
-                ),
-            ] {
-                let filename = Some(
-                    if variant == MediaVariant::Original {
-                        "original.mp4"
-                    } else if variant == MediaVariant::Thumbnail {
-                        "video-thumbnail.jpg"
-                    } else {
-                        "video.mp4"
-                    }
-                    .into(),
-                );
-                if let Some(id) = n.attribute(cdn_url).filter(|s| !s.is_empty()) {
-                    out.push((
-                        MediaKind::Video,
-                        variant,
-                        DownloadPlan::Cdn {
-                            descriptor: MediaDescriptor {
-                                file_id: id.into(),
-                                aes_key: key(n.attribute(cdn_aes))?,
-                                quality,
-                                expected_bytes: number(n.attribute(cdn_size)),
-                                expected_md5: n
-                                    .attribute(cdn_md5)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string),
-                                strict_size: true,
-                                expires_at: expiry,
-                            },
-                        },
-                        filename,
-                    ));
-                } else if let Some(url) =
-                    tp_url.and_then(|attr| n.attribute(attr).filter(|s| !s.is_empty()))
-                {
-                    let bytes = number(n.attribute(tp_size));
-                    if bytes == Some(0) {
-                        continue;
-                    }
-                    wechat_protocol::media::validate_tp_media_url(url)?;
-                    let auth_key = n
-                        .attribute("tpauthkey")
-                        .filter(|v| !v.is_empty())
-                        .context("media_metadata_invalid")?;
-                    wechat_protocol::media::validate_tp_auth_key(auth_key)?;
-                    let aes_attr = n.attribute(tp_aes).filter(|v| !v.is_empty()).or_else(|| {
-                        (tp_aes == "tpthumbaeskey")
-                            .then(|| n.attribute("aeskey").filter(|v| !v.is_empty()))
-                            .flatten()
-                    });
-                    out.push((
-                        MediaKind::Video,
-                        variant,
-                        DownloadPlan::TpHttp {
-                            descriptor: TpMediaDescriptor {
-                                url: url.into(),
-                                auth_key: auth_key.into(),
-                                aes_key: key(aes_attr)?,
-                                quality,
-                                expected_bytes: bytes,
-                                expected_md5: md5_attr(tp_md5.and_then(|attr| n.attribute(attr)))?,
-                                strict_size: true,
-                                expires_at: expiry,
-                            },
-                        },
-                        filename,
-                    ));
-                }
-            }
-        }
-        49 => {
-            if let Some(sticker) = crate::quotes::app_message(xml).and_then(|app| app.sticker) {
-                let stored = msg.local_type.parse::<u64>().ok().map(|v| v >> 32);
-                ensure!(matches!(stored, Some(0 | 8)), "media_metadata_invalid");
-                if let Some(descriptor) = sticker.original {
-                    out.push((
-                        MediaKind::Sticker,
-                        MediaVariant::Original,
-                        DownloadPlan::Sticker { descriptor },
-                        None,
-                    ));
-                }
-                if let Some(source) = sticker.thumbnail {
-                    out.push((
-                        MediaKind::Sticker,
-                        MediaVariant::Thumbnail,
-                        DownloadPlan::LinkThumbnail { source },
-                        None,
-                    ));
-                }
-                return Ok(out);
-            }
-            let app = element("appmsg")?;
-            let child = |name: &str| {
-                app.children()
-                    .find(|n| n.is_element() && n.tag_name().name() == name)
-            };
-            ensure!(
-                child("type").and_then(|n| n.text()) == Some("6"),
-                "unsupported_application_media"
-            );
-            let attach = child("appattach").context("media_metadata_invalid")?;
-            let value = |name: &str| {
-                attach
-                    .children()
-                    .find(|n| n.is_element() && n.tag_name().name() == name)
-                    .and_then(|n| n.text())
-                    .filter(|s| !s.is_empty())
-            };
-            let encryption = match attach
-                .children()
-                .find(|n| n.is_element() && n.tag_name().name() == "encryver")
-            {
-                None => 1,
-                Some(version) => number(version.text()).context("media_metadata_invalid")?,
-            };
-            // Both observed versions use the supplied AES key and file CDN
-            // transport. Version 0 files still require full size/digest checks.
-            ensure!(
-                matches!(encryption, 0 | 1),
-                "unsupported_attachment_encryption"
-            );
-            let filename = child("title")
-                .and_then(|n| n.text())
-                .filter(|s| {
-                    s.len() <= 255 && !s.contains(['/', '\\']) && !s.chars().any(|c| c.is_control())
-                })
-                .map(str::to_string);
-            let expected_bytes = number(value("totallen"));
-            let quality = file_upload_quality(usize::try_from(expected_bytes.unwrap_or(0))?);
-            let expected_md5 = child("md5")
-                .and_then(|n| n.text())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let expires_at = number(value("expiretime"));
-            let plan = if let Some(file_id) = value("cdnattachurl") {
-                DownloadPlan::Cdn {
-                    descriptor: MediaDescriptor {
-                        file_id: file_id.into(),
-                        aes_key: key(value("aeskey"))?,
-                        quality,
-                        expected_bytes,
-                        expected_md5,
-                        strict_size: true,
-                        expires_at,
-                    },
-                }
-            } else if let Some(url) = value("tpurl") {
-                wechat_protocol::media::validate_tp_media_url(url)?;
-                let auth_key = value("tpauthkey").context("unsupported_attachment_transport")?;
-                wechat_protocol::media::validate_tp_auth_key(auth_key)?;
-                let expected_md5 = md5_attr(expected_md5.as_deref())?;
-                DownloadPlan::TpHttp {
-                    descriptor: TpMediaDescriptor {
-                        url: url.into(),
-                        auth_key: auth_key.into(),
-                        aes_key: key(value("aeskey"))?,
-                        quality,
-                        expected_bytes,
-                        expected_md5,
-                        strict_size: true,
-                        expires_at,
-                    },
-                }
-            } else {
-                bail!("unsupported_attachment_transport");
-            };
-            out.push((MediaKind::File, MediaVariant::Original, plan, filename));
-        }
-        34 => {
-            let n = element("voicemsg")?;
-            if number(n.attribute("cancelflag")) == Some(1) {
-                // Cancelled recordings have no downloadable audio.
-                return Ok(vec![]);
-            }
-            if number(n.attribute("endflag")) == Some(0)
-                && number(n.attribute("length")).unwrap_or(0) == 0
-            {
-                // A zero-length streaming stub has no downloadable bytes yet.
-                return Ok(vec![]);
-            }
-            let length = u32::try_from(
-                number(n.attribute("length")).context("media_voice_length_missing")?,
-            )?;
-            ensure!(
-                length > 0 && length <= 16 * 1024 * 1024,
-                "unsupported_voice_size"
-            );
-            let voice_format =
-                number(n.attribute("voiceformat")).and_then(|v| u32::try_from(v).ok());
-            let cdn = n
-                .attribute("voiceurl")
-                .map(str::trim)
-                .filter(|v| !v.is_empty() && v.len() <= 8192 && !v.chars().any(char::is_control))
-                .and_then(|file_id| {
-                    let aes_key = key(n
-                        .attribute("aeskey")
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty()))
-                    .ok()?;
-                    Some(wechat_protocol::media::VoiceCdnDescriptor {
-                        file_id: file_id.into(),
-                        aes_key,
-                        expected_bytes: Some(u64::from(length)),
-                    })
-                });
-            let server_id = msg
-                .server_message_id
-                .as_ref()
-                .context("media_server_id_missing")?
-                .parse()?;
-            for (variant, as_wav) in [(MediaVariant::Normal, true), (MediaVariant::Encoded, false)]
-            {
-                out.push((
-                    MediaKind::Voice,
-                    variant,
-                    DownloadPlan::Voice {
-                        server_id,
-                        length,
-                        inline: None,
-                        as_wav,
-                        voice_format,
-                        cdn: cdn.clone(),
-                    },
-                    None,
-                ));
-            }
-        }
-        47 => {
-            let n = element("emoji")?;
-            let length = number(n.attribute("len")).context("media_metadata_invalid")?;
-            let md5 = n
-                .attribute("md5")
-                .filter(|v| !v.is_empty())
-                .context("media_metadata_invalid")?;
-            let expires_at = number(n.attribute("expiretime"));
-            if let Some(url) = n.attribute("cdnurl").filter(|v| !v.is_empty()) {
-                wechat_protocol::media::validate_sticker_url(url)?;
-                out.push((
-                    MediaKind::Sticker,
-                    MediaVariant::Original,
-                    DownloadPlan::Sticker {
-                        descriptor: StickerDescriptor {
-                            url: url.into(),
-                            expected_bytes: length,
-                            expected_md5: md5.into(),
-                            expires_at,
-                        },
-                    },
-                    None,
-                ));
-            } else if let Some(url) = n.attribute("tpurl").filter(|v| !v.is_empty()) {
-                ensure!(
-                    length > 0 && length <= 16 * 1024 * 1024,
-                    "media_metadata_invalid"
-                );
-                let md5 = md5_attr(Some(md5))?.context("media_metadata_invalid")?;
-                wechat_protocol::media::validate_tp_media_url(url)?;
-                let auth_key = n
-                    .attribute("tpauthkey")
-                    .filter(|v| !v.is_empty())
-                    .context("media_metadata_invalid")?;
-                wechat_protocol::media::validate_tp_auth_key(auth_key)?;
-                out.push((
-                    MediaKind::Sticker,
-                    MediaVariant::Original,
-                    DownloadPlan::TpHttp {
-                        descriptor: TpMediaDescriptor {
-                            url: url.into(),
-                            auth_key: auth_key.into(),
-                            aes_key: key(n.attribute("aeskey").filter(|v| !v.is_empty()))?,
-                            quality: MediaQuality::Thumbnail,
-                            expected_bytes: Some(length),
-                            expected_md5: Some(md5),
-                            strict_size: true,
-                            expires_at,
-                        },
-                    },
-                    None,
-                ));
-            } else {
-                bail!("unsupported_sticker_source");
-            }
-        }
-        _ => bail!("unsupported_media"),
-    };
-    ensure!(!out.is_empty(), "unsupported_media_transport");
-    Ok(out)
-}
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
     ensure!(
         s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()),
-        "media_metadata_invalid"
+        codes::MEDIA_METADATA_INVALID
     );
     (0..s.len())
         .step_by(2)
@@ -4072,7 +2557,7 @@ impl Core {
             plan.file_upload_progress_id
                 .as_deref()
                 .is_some_and(|value| !value.is_empty()),
-            "file_reservation_needs_review"
+            codes::FILE_RESERVATION_NEEDS_REVIEW
         );
         if let Some(reservation) = &plan.reservation {
             reservation.validate()?;
@@ -4080,7 +2565,7 @@ impl Core {
         }
         ensure!(
             self.store.media_job(account, id)?.phase != "reserving",
-            "file_reservation_needs_review"
+            codes::FILE_RESERVATION_NEEDS_REVIEW
         );
         // CGI6691 can create account state. Persist this boundary first and
         // retain the receipt before any state write or transfer can fail.
@@ -4112,208 +2597,30 @@ impl Core {
         // videos are read from it in steps; nothing here holds them in memory.
         let (source, source_file) = self.source_file(account, &plan.request.source_id)?;
         let source_len = usize::try_from(source.byte_length)?;
-        let source_size = |id: &Option<String>| -> Result<Option<u64>> {
-            id.as_ref()
-                .map(|id| Ok(self.store.media_source_metadata(account, id)?.byte_length))
-                .transpose()
+        let job = send::SendUpload {
+            account,
+            id,
+            source: &source,
+            source_file: &source_file,
+            source_len,
         };
-        validate_send_source_sizes(
-            &plan.request,
-            source.byte_length,
-            source_size(&plan.request.standard_source_id)?,
-            source_size(&plan.request.thumbnail_source_id)?,
-        )?;
-        if let Some(id) = &plan.prepared_video_thumbnail_source_id {
-            ensure!(
-                self.store.media_source_metadata(account, id)?.byte_length
-                    <= MAX_ORDINARY_SOURCE_BYTES as u64,
-                "source_size_limit"
-            );
-        }
-        if row.phase == "readback"
-            && plan.request.kind == MediaKind::File
-            && source_len > MAX_ORDINARY_SOURCE_BYTES
-        {
-            ensure!(
-                plan.reservation.is_some() && plan.uploaded_file.is_some(),
-                "file_reservation_needs_review"
-            );
-        }
+        self.check_send_sources(job, &row, &plan)?;
         if plan.reuse_completed_upload.is_some() {
             // This protected mode branches before every material, reservation
             // and upload path. Authenticate the source before any network I/O.
-            let source_md5 = source_file.md5.clone();
-            drop(source_file);
-            return self.perform_reused_file_send(
-                account,
-                id,
-                &plan,
-                (&source, &source_md5),
-                |uploaded, state| {
-                    let conf = if uploaded.descriptor.quality == MediaQuality::LargeFile {
-                        self.native_request(account, state, async |request| {
-                            request.large_cdn_config(LargeCdnRoute::Download).await
-                        })?
-                    } else {
-                        self.native_request(account, state, async |request| {
-                            request.cdn_config().await
-                        })?
-                    };
-                    self.save_state(account, state)?;
-                    let cdn = self.native_media_transport(conf)?;
-                    let fence = self.media_authorization_fence(account)?;
-                    // Readback only needs the digest, so nothing is kept.
-                    let downloaded = cdn_transfer(permit, self, account, || {
-                        crate::upstream::media::MediaTransport::download_to(
-                            &cdn,
-                            &uploaded.descriptor,
-                            &|n, t| self.progress_media(account, id, n, t),
-                            &mut std::io::sink(),
-                        )
-                    })?;
-                    *state = self.resume_media_state(account, id, &fence)?;
-                    Ok(downloaded.sha256)
-                },
-                |plan, state| {
-                    self.native_request(account, state, async |request| {
-                        request
-                            .send_file(
-                                &plan.request.thread_id,
-                                &plan.client_id,
-                                plan.created_at,
-                                plan.uploaded_file.as_ref().unwrap(),
-                                plan.reservation.as_ref(),
-                            )
-                            .await
-                    })
-                },
-            );
+            return self.send_reused_upload(job, permit, &plan);
         }
         let mut state = self.account_state(account)?;
         if plan.request.kind == MediaKind::Video {
-            if plan.request.video_quality.is_some() && plan.prepared_video_source_id.is_none() {
-                ensure!(plan.uploaded_video.is_none(), "video_preparation_missing");
-                let fence = self.media_authorization_fence(account)?;
-                let (seconds, normal) = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                    let seconds = video_duration_file(&source_file, || {
-                        self.progress_media(account, id, 0, None)
-                    })?;
-                    let normal = video::prepare_normal_file(&source_file.path, seconds, || {
-                        self.progress_media(account, id, 0, None)
-                    })?;
-                    Ok((seconds, normal))
-                })?;
-                state = self.resume_media_state(account, id, &fence)?;
-                let prepared =
-                    self.upload_source(account, "video-normal.mp4", "video/mp4", &normal)?;
-                plan.request.play_seconds = Some(seconds);
-                plan.prepared_video_source_id = Some(prepared.id);
-                self.save_send_plan(account, id, &plan)?;
-                let mut row = self.store.media_job(account, id)?;
-                row.data["result"]["videoPreparation"] = json!({
-                    "quality": plan.request.video_quality,
-                    "sourceSha256": source.sha256,
-                    "normalSha256": digest(&normal),
-                    "normalBytes": normal.len(),
-                    "originalIncluded": plan.request.video_quality == Some(VideoSendQuality::Original)
-                });
-                self.store.save_media_job(account, &row)?;
-            } else if plan.request.play_seconds.is_none() {
-                plan.request.play_seconds = Some(video_duration_file(&source_file, || {
-                    self.progress_media(account, id, 0, None)
-                })?);
-                self.save_send_plan(account, id, &plan)?;
-            }
+            self.prepare_send_video(job, permit.as_deref_mut(), &mut plan, &mut state)?;
         }
         if plan.request.kind == MediaKind::Voice {
-            if plan.voice.is_empty() {
-                let bytes = source_file.read_bounded(MediaKind::Voice.max_source_bytes())?;
-                let pcm = audio_pcm(&bytes, || self.progress_media(account, id, 0, None))?;
-                ensure!(
-                    !pcm.is_empty() && pcm.len() <= 300 * 16000,
-                    "voice_duration_limit"
-                );
-                for (index, chunk) in pcm.chunks(voice_note_samples(pcm.len())).enumerate() {
-                    let encoded = wechat_protocol::silk::encode(chunk)?;
-                    ensure!(
-                        encoded.len() <= wechat_protocol::silk::MAX_NOTE_BYTES,
-                        "unsupported_voice_chunk"
-                    );
-                    plan.voice.push(VoicePart {
-                        client_id: format!("{}_{}", plan.client_id, index),
-                        encoded,
-                        duration_ms: ((chunk.len() as u64 * 1000) / 16000) as u32,
-                        status: "prepared".into(),
-                        server_id: None,
-                    });
-                }
-                self.save_send_plan(account, id, &plan)?;
-            }
-            for index in 0..plan.voice.len() {
-                if plan.voice[index].status == "accepted" {
-                    continue;
-                }
-                self.progress_media(account, id, index as u64, Some(plan.voice.len() as u64))?;
-                self.phase_media(account, id, "submitting")?;
-                plan.voice[index].status = "submitting".into();
-                self.save_send_plan(account, id, &plan)?;
-                let part = &plan.voice[index];
-                let result = self.account_upstream(account)?.submit_media(
-                    &mut state,
-                    MediaSubmission {
-                        destination: &plan.request.thread_id,
-                        client_id: &part.client_id,
-                        created_at: plan.created_at,
-                        body: MediaBody::Voice {
-                            encoded: &part.encoded,
-                            duration_ms: part.duration_ms,
-                        },
-                    },
-                );
-                let receipt = match result {
-                    Ok(receipt) => receipt,
-                    Err(error) => {
-                        plan.voice[index].status = "needs_review".into();
-                        self.save_send_plan(account, id, &plan)?;
-                        let _ = self.save_state(account, &state);
-                        return Err(error);
-                    }
-                };
-                plan.voice[index].server_id = receipt.server_message_id.clone();
-                plan.voice[index].status = match receipt.status {
-                    wechat_protocol::media_send::SendStatus::ServerAccepted => "accepted",
-                    wechat_protocol::media_send::SendStatus::Rejected => "rejected",
-                    wechat_protocol::media_send::SendStatus::NeedsReview => "needs_review",
-                }
-                .into();
-                // Preserve a known server result before any optional local state
-                // or profile update can fail under a disconnect/logout fence.
-                self.save_send_plan(account, id, &plan)?;
-                self.save_state(account, &state)?;
-                if receipt.status == wechat_protocol::media_send::SendStatus::ServerAccepted {
-                    let _ = self.project_media_send_receipts(account, id);
-                }
-                if receipt.status != wechat_protocol::media_send::SendStatus::ServerAccepted {
-                    return self.finish_media_send(account, id, receipt);
-                }
-                self.phase_media(account, id, "preparing")?;
-            }
-            let last = plan.voice.last().and_then(|p| p.server_id.clone());
-            return self.finish_media_send(
-                account,
-                id,
-                wechat_protocol::media_send::MediaSendResult {
-                    status: wechat_protocol::media_send::SendStatus::ServerAccepted,
-                    service_code: 0,
-                    server_message_id: last,
-                    client_id_matches: Some(true),
-                },
-            );
+            return self.send_voice_notes(job, &mut plan, &mut state);
         }
         if initialize_file_upload_ids(&mut plan, source_len)? {
             ensure!(
                 matches!(row.phase.as_str(), "queued" | "preparing"),
-                "file_reservation_needs_review"
+                codes::FILE_RESERVATION_NEEDS_REVIEW
             );
             self.save_send_plan(account, id, &plan)?;
         }
@@ -4333,7 +2640,7 @@ impl Core {
                         &destination,
                         progress_id
                             .as_deref()
-                            .context("file_reservation_needs_review")?,
+                            .context(codes::FILE_RESERVATION_NEEDS_REVIEW)?,
                         &source.name,
                         source_len,
                         &source_file.md5,
@@ -4343,219 +2650,29 @@ impl Core {
         })? {
             self.save_state(account, &state)?;
         }
-        let material = plan.material.as_ref().unwrap();
-        let callback = |n, t| self.progress_media(account, id, n, t);
         match plan.request.kind {
-            MediaKind::File => {
-                if plan.uploaded_file.is_none() {
-                    let prepared = PreparedAsyncUpload::from_file(
-                        source_file.open()?,
-                        source_file.byte_length,
-                        &source_file.md5,
-                        &source_file.sha256,
-                        file_upload_quality(source_len),
-                        &source.name,
-                        &plan.request.thread_id,
-                        &material.key,
-                        &material.file_key,
-                    )?;
-                    self.phase_media(account, id, "uploading")?;
-                    let fence = permit
-                        .is_some()
-                        .then(|| self.media_authorization_fence(account))
-                        .transpose()?;
-                    let uploaded = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                        if modern_file {
-                            cdn.upload_large_file(&prepared, material.task_id, &callback)
-                        } else {
-                            cdn.upload_file(&prepared, &callback)
-                        }
-                    })?;
-                    if let Some(current) = self.complete_file_cdn_upload(
-                        account,
-                        id,
-                        &mut plan,
-                        uploaded,
-                        fence.as_ref(),
-                    )? {
-                        state = current;
-                    }
-                }
-            }
+            MediaKind::File => self.upload_send_file(
+                job,
+                permit.as_deref_mut(),
+                &mut plan,
+                &*cdn,
+                modern_file,
+                &mut state,
+            )?,
             MediaKind::Image => {
-                if plan.uploaded_image.is_none() {
-                    let standard = plan
-                        .request
-                        .standard_source_id
-                        .as_ref()
-                        .map(|s| self.source_bytes(account, s))
-                        .transpose()?
-                        .map(|v| v.1);
-                    let thumb = plan
-                        .request
-                        .thumbnail_source_id
-                        .as_ref()
-                        .map(|s| self.source_bytes(account, s))
-                        .transpose()?
-                        .map(|v| v.1);
-                    let sizing = ImageVariantSizing::DownscaleOnly;
-                    let quality = plan.request.image_quality.unwrap_or_default();
-                    let bytes = source_file.read_bounded(MediaKind::Image.max_source_bytes())?;
-                    let (original, standard, thumbnail) =
-                        image_variants(&bytes, standard, thumb, sizing, quality)?;
-                    let prepared = PreparedImageUpload::with_material(
-                        &original,
-                        &standard,
-                        &thumbnail,
-                        &source.name,
-                        &plan.request.thread_id,
-                        &material.key,
-                        &material.file_key,
-                    )?;
-                    let mut row = self.store.media_job(account, id)?;
-                    let (main, width, height, hash_field) = if quality == ImageSendQuality::Original
-                    {
-                        (
-                            &original,
-                            prepared.width,
-                            prepared.height,
-                            "sentOriginalSha256",
-                        )
-                    } else {
-                        (
-                            &standard,
-                            prepared.standard.width,
-                            prepared.standard.height,
-                            "sentStandardSha256",
-                        )
-                    };
-                    let mut preparation = json!({"sourceSha256":source.sha256,"sourcePreserved":*main==bytes,"width":width,"height":height,"originalAdvertised":quality == ImageSendQuality::Original});
-                    preparation[hash_field] = digest(main).into();
-                    row.data["result"]["imagePreparation"] = preparation;
-                    self.store.save_media_job(account, &row)?;
-                    self.phase_media(account, id, "uploading")?;
-                    let uploaded = cdn.upload_image(&prepared, &callback)?;
-                    plan.uploaded_image = Some(ImageUploadReceipt::new(uploaded, quality)?);
-                    plan.image_variant_sizing = sizing;
-                    self.save_send_plan(account, id, &plan)?;
-                }
+                self.upload_send_image(job, permit.as_deref_mut(), &mut plan, &*cdn, &mut state)?
             }
             MediaKind::Video => {
-                let normal = if let Some(source_id) = &plan.prepared_video_source_id {
-                    self.source_bytes(account, source_id)?.1
-                } else {
-                    ensure!(
-                        plan.request.video_quality.is_none(),
-                        "video_preparation_missing"
-                    );
-                    // Sent as-is: the source is the normal video and keeps its
-                    // ordinary size limit, checked before it is read.
-                    source_file.read_bounded(MAX_ORDINARY_SOURCE_BYTES)?
-                };
-                ensure!(
-                    normal.len() <= MAX_ORDINARY_SOURCE_BYTES,
-                    "source_size_limit"
-                );
-                if plan.uploaded_video.is_none() {
-                    ensure!(
-                        normal.len() >= 12 && normal[4..8] == *b"ftyp",
-                        "unsupported_video_container"
-                    );
-                    let thumb = if let Some(source_id) = plan
-                        .request
-                        .thumbnail_source_id
-                        .as_ref()
-                        .or(plan.prepared_video_thumbnail_source_id.as_ref())
-                    {
-                        self.source_bytes(account, source_id)?.1
-                    } else {
-                        let thumbnail =
-                            video_thumbnail(&normal, || self.progress_media(account, id, 0, None))?;
-                        let source = self.upload_source(
-                            account,
-                            "video-thumbnail.jpg",
-                            "image/jpeg",
-                            &thumbnail,
-                        )?;
-                        plan.prepared_video_thumbnail_source_id = Some(source.id);
-                        self.save_send_plan(account, id, &plan)?;
-                        thumbnail
-                    };
-                    let prepared = PreparedVideoUpload::with_material(
-                        &normal,
-                        &thumb,
-                        &source.name,
-                        &plan.request.thread_id,
-                        &material.key,
-                        &material.file_key,
-                    )?;
-                    self.phase_media(account, id, "uploading")?;
-                    let fence = self.media_authorization_fence(account)?;
-                    let uploaded = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                        cdn.upload_video(&prepared, &callback)
-                    })?;
-                    plan.uploaded_video = Some(uploaded);
-                    // Retain accepted CDN objects before a late cancellation or logout check.
-                    self.save_send_plan(account, id, &plan)?;
-                    state = self.resume_media_state(account, id, &fence)?;
-                }
-                if plan.request.video_quality == Some(VideoSendQuality::Original)
-                    && plan.uploaded_video.as_ref().unwrap().original.is_none()
-                {
-                    let raw_material = plan
-                        .original_video_material
-                        .as_ref()
-                        .context("video_preparation_missing")?;
-                    let prepared = PreparedAsyncUpload::from_file(
-                        source_file.open()?,
-                        source_file.byte_length,
-                        &source_file.md5,
-                        &source_file.sha256,
-                        MediaQuality::Video,
-                        &source.name,
-                        &plan.request.thread_id,
-                        &raw_material.key,
-                        &raw_material.file_key,
-                    )?;
-                    let route = file_uses_multiphase(source_len).then_some(LargeCdnRoute::Upload);
-                    let raw_cdn = self
-                        .account_upstream(account)?
-                        .media_transport_route(&mut state, route)?;
-                    self.save_state(account, &state)?;
-                    self.phase_media(account, id, "uploading")?;
-                    let fence = self.media_authorization_fence(account)?;
-                    let uploaded = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                        raw_cdn.upload_video_original_file(
-                            &prepared,
-                            raw_material.task_id,
-                            &callback,
-                        )
-                    })?;
-                    plan.uploaded_video.as_mut().unwrap().original = Some(uploaded);
-                    self.save_send_plan(account, id, &plan)?;
-                    state = self.resume_media_state(account, id, &fence)?;
-                    ensure!(
-                        plan.uploaded_video
-                            .as_ref()
-                            .unwrap()
-                            .original
-                            .as_ref()
-                            .unwrap()
-                            .sha256
-                            == source.sha256,
-                        "media_integrity_failed"
-                    );
-                }
+                self.upload_send_video(job, permit.as_deref_mut(), &mut plan, &*cdn, &mut state)?
             }
-            _ => bail!("unsupported_media_send"),
+            _ => bail!(codes::UNSUPPORTED_MEDIA_SEND),
         }
-        drop(source_file);
         self.phase_media(account, id, "readback")?;
         if modern_file {
             let uploaded = plan
                 .uploaded_file
                 .as_ref()
-                .context("missing_uploaded_file")?;
+                .context(codes::MISSING_UPLOADED_FILE)?;
             let download_route = (uploaded.descriptor.quality == MediaQuality::LargeFile)
                 .then_some(LargeCdnRoute::Download);
             cdn = self
@@ -4563,151 +2680,12 @@ impl Core {
                 .media_transport_route(&mut state, download_route)?;
             self.save_state(account, &state)?;
         }
-        let mut verified = vec![];
-        if let Some(u) = &plan.uploaded_file {
-            let fence = permit
-                .is_some()
-                .then(|| self.media_authorization_fence(account))
-                .transpose()?;
-            // Readback only needs the digest, so nothing is kept.
-            let downloaded = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                cdn.download_to(&u.descriptor, &callback, &mut std::io::sink())
-            })?;
-            if let Some(fence) = fence {
-                state = self.resume_media_state(account, id, &fence)?;
-            }
-            ensure!(downloaded.sha256 == u.sha256, "media_integrity_failed");
-            verified.push(downloaded.sha256);
-        }
-        if let Some(receipt) = &plan.uploaded_image {
-            for variant in receipt.variants_for_verification() {
-                let downloaded = cdn.download(&variant.descriptor, &callback)?;
-                ensure!(
-                    downloaded.sha256 == variant.sha256,
-                    "media_integrity_failed"
-                );
-                wechat_protocol::media::inspect_image(&downloaded.bytes)?;
-                verified.push(downloaded.sha256);
-            }
-        }
-        if let Some(u) = &plan.uploaded_video {
-            for variant in [&u.video, &u.thumbnail]
-                .into_iter()
-                .chain(u.original.as_ref())
-            {
-                let route = (variant.descriptor.quality == MediaQuality::Video
-                    && variant
-                        .descriptor
-                        .expected_bytes
-                        .is_some_and(|length| length > 25 * 1024 * 1024))
-                .then_some(LargeCdnRoute::VideoDownload);
-                let download_cdn = self
-                    .account_upstream(account)?
-                    .media_transport_route(&mut state, route)?;
-                self.save_state(account, &state)?;
-                let fence = self.media_authorization_fence(account)?;
-                let downloaded = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                    download_cdn.download_to(&variant.descriptor, &callback, &mut std::io::sink())
-                })?;
-                state = self.resume_media_state(account, id, &fence)?;
-                ensure!(
-                    downloaded.sha256 == variant.sha256,
-                    "media_integrity_failed"
-                );
-                verified.push(downloaded.sha256);
-            }
-        }
-        let mut row = self.store.media_job(account, id)?;
-        row.data["result"]["uploadReadbackVerified"] = true.into();
-        row.data["result"]["verifiedSha256"] = verified.into();
-        self.store.save_media_job(account, &row)?;
-        self.phase_media(account, id, "submitting")?;
-        let body = match plan.request.kind {
-            MediaKind::File => MediaBody::File {
-                upload: plan.uploaded_file.as_ref().unwrap(),
-                reservation: plan.reservation.as_ref(),
-            },
-            MediaKind::Image => MediaBody::Image(&plan.uploaded_image.as_ref().unwrap().uploaded),
-            MediaKind::Video => MediaBody::Video {
-                upload: plan.uploaded_video.as_ref().unwrap(),
-                seconds: plan
-                    .request
-                    .play_seconds
-                    .filter(|s| *s > 0)
-                    .context("video_duration_required")?,
-            },
-            _ => bail!("unsupported_media_send"),
-        };
-        let result = self.account_upstream(account)?.submit_media(
-            &mut state,
-            MediaSubmission {
-                destination: &plan.request.thread_id,
-                client_id: &plan.client_id,
-                created_at: plan.created_at,
-                body,
-            },
-        );
-        match result {
-            Ok(receipt) => {
-                self.finish_media_send(account, id, receipt)?;
-                self.save_state(account, &state)
-            }
-            Err(error) => {
-                let _ = self.save_state(account, &state);
-                Err(error)
-            }
-        }
-    }
-    /// A completed upload can only pass through readback and its first final
-    /// submission. This path has no reservation or upload transport callbacks.
-    fn perform_reused_file_send(
-        &self,
-        account: &str,
-        id: &str,
-        plan: &SendPlan,
-        source: (&OwnedMediaSource, &str),
-        readback: impl FnOnce(&UploadedMedia, &mut wechat_protocol::AccountState) -> Result<String>,
-        submit: impl FnOnce(
-            &SendPlan,
-            &mut wechat_protocol::AccountState,
-        ) -> Result<wechat_protocol::media_send::MediaSendResult>,
-    ) -> Result<()> {
-        let row = self.active_media_job(account, id)?;
-        ensure!(
-            row.kind == "send"
-                && row.state == "running"
-                && row.phase == "readback"
-                && row.attempts <= 3
-                && no_final_media_submission(&row),
-            "completed_upload_retry_not_admitted"
-        );
-        validate_completed_upload_plan(plan, source.0, Some(source.1))?;
-        let mode = plan
-            .reuse_completed_upload
-            .as_ref()
-            .context("completed_upload_retry_not_admitted")?;
-        let mut state = self.resume_media_state(account, id, &mode.authorization)?;
-        let uploaded = plan.uploaded_file.as_ref().unwrap();
-        let verified = readback(uploaded, &mut state)?;
-        ensure!(verified == uploaded.sha256, "media_integrity_failed");
-        // Re-read current accepted cookies and check cancellation/logout before
-        // crossing the journalled first business-submission boundary.
-        state = self.resume_media_state(account, id, &mode.authorization)?;
-        let mut row = self.store.media_job(account, id)?;
-        row.data["result"]["uploadReadbackVerified"] = true.into();
-        row.data["result"]["verifiedSha256"] = json!([verified]);
-        self.store.save_media_job(account, &row)?;
-        self.phase_media(account, id, "submitting")?;
-        match submit(plan, &mut state) {
-            Ok(receipt) => {
-                self.finish_media_send(account, id, receipt)?;
-                self.save_state(account, &state)
-            }
-            Err(error) => {
-                let _ = self.save_state(account, &state);
-                Err(error)
-            }
-        }
+        let (mut verified, first_range_only) =
+            self.read_back_send_file(job, permit.as_deref_mut(), &plan, &*cdn, &mut state)?;
+        drop(source_file);
+        verified
+            .extend(self.verify_uploaded_variants(account, id, permit, &plan, &*cdn, &mut state)?);
+        self.submit_verified_upload(account, id, &plan, state, verified, first_range_only)
     }
     fn finish_media_send(
         &self,
@@ -4745,7 +2723,7 @@ impl Core {
         )?)?;
         let own = self
             .profile_username(account)?
-            .context("profile_identity_unavailable")?;
+            .context(codes::PROFILE_IDENTITY_UNAVAILABLE)?;
         let mut message_ids = vec![];
         let mut official_media_writeback = if plan.request.kind == MediaKind::Voice {
             "complete"
@@ -4754,117 +2732,16 @@ impl Core {
         };
         let mut unknown = row.state == "needs_review";
         if plan.request.kind == MediaKind::Voice {
-            for (index, part) in plan.voice.iter().enumerate() {
-                if matches!(part.status.as_str(), "needs_review" | "submitting") {
-                    unknown = true;
-                }
-                if part.status != "accepted" {
-                    continue;
-                }
-                let server = part
-                    .server_id
-                    .as_deref()
-                    .context("accepted_voice_identity_missing")?;
-                let content = wechat_protocol::media_send::local_voice_xml(
-                    part.encoded.len(),
-                    part.duration_ms,
-                )?;
-                let receipt = format!("media-projection:{id}:{index}");
-                let source = self.project_accepted_media(
-                    account,
-                    &plan.request.thread_id,
-                    34,
-                    &content,
-                    "",
-                    plan.created_at as u64,
-                    server,
-                    &receipt,
-                )?;
-                let options = self.write_options(account, &receipt)?;
-                let (location, keys) = self.profile_location_keys(account)?;
-                wechat_profile::cache_voice_projection(
-                    &location,
-                    &keys,
-                    &source,
-                    &plan.request.thread_id,
-                    &part.encoded,
-                    &options,
-                )?;
-                let message_id = crate::message_id(&source)?;
-                for asset in self.media_assets(account, &message_id)? {
-                    let (bytes, mime) = if asset.variant == MediaVariant::Encoded {
-                        (part.encoded.clone(), "audio/silk")
-                    } else {
-                        (
-                            wechat_protocol::silk::wav(&wechat_protocol::silk::decode(
-                                &part.encoded,
-                            )?)?,
-                            "audio/wav",
-                        )
-                    };
-                    let mut cached = self.cache_asset(
-                        account,
-                        &asset.id,
-                        &bytes,
-                        mime,
-                        Some(asset.variant),
-                        None,
-                    )?;
-                    cached.official_writeback = "complete".into();
-                    self.store.save_media_asset(
-                        account,
-                        &asset.id,
-                        &serde_json::to_value(&cached)?,
-                        None,
-                    )?;
-                    let _ = self.release_to_profile(account, &cached, &bytes);
-                }
-                message_ids.push(message_id);
-            }
+            self.project_voice_receipts(account, id, &plan, &mut unknown, &mut message_ids)?;
         } else if row.state == "accepted" {
             let server = row.data["serverMessageId"]
                 .as_str()
-                .context("accepted_media_identity_missing")?;
+                .context(codes::ACCEPTED_MEDIA_IDENTITY_MISSING)?;
             // Decrypted to a private file: a file or original video is written
             // to the profile and the encrypted cache from it in steps.
             let (source, source_file) = self.source_file(account, &plan.request.source_id)?;
-            let (kind, content, summary) = match plan.request.kind {
-                MediaKind::File => (
-                    49,
-                    wechat_protocol::media_send::local_file_xml_with_reservation(
-                        &own,
-                        plan.uploaded_file
-                            .as_ref()
-                            .context("uploaded_media_missing")?,
-                        plan.reservation.as_ref(),
-                    )?,
-                    source.name.clone(),
-                ),
-                MediaKind::Image => (
-                    3,
-                    wechat_protocol::media_send::local_image_xml(
-                        &plan
-                            .uploaded_image
-                            .as_ref()
-                            .context("uploaded_media_missing")?
-                            .uploaded,
-                    )?,
-                    String::new(),
-                ),
-                MediaKind::Video => (
-                    43,
-                    wechat_protocol::media_send::local_video_xml(
-                        plan.uploaded_video
-                            .as_ref()
-                            .context("uploaded_media_missing")?,
-                        plan.request
-                            .play_seconds
-                            .context("video_duration_required")?,
-                    )?,
-                    String::new(),
-                ),
-                _ => bail!("unsupported_media_projection"),
-            };
+            let (kind, content, summary) =
+                send_projection::accepted_message_content(&own, &plan, &source)?;
             let target = self.project_accepted_media(
                 account,
                 &plan.request.thread_id,
@@ -4876,122 +2753,19 @@ impl Core {
                 &format!("media-projection:{id}"),
             )?;
             let message_id = crate::message_id(&target)?;
-            let image_bytes = if plan.request.kind == MediaKind::Image {
-                let standard = plan
-                    .request
-                    .standard_source_id
-                    .as_ref()
-                    .map(|id| self.source_bytes(account, id).map(|v| v.1))
-                    .transpose()?;
-                let thumbnail = plan
-                    .request
-                    .thumbnail_source_id
-                    .as_ref()
-                    .map(|id| self.source_bytes(account, id).map(|v| v.1))
-                    .transpose()?;
-                // Regenerate the exact bytes recorded by the uploaded image, including older jobs.
-                let bytes = source_file.read_bounded(MediaKind::Image.max_source_bytes())?;
-                Some(image_variants(
-                    &bytes,
-                    standard,
-                    thumbnail,
-                    plan.image_variant_sizing,
-                    plan.request.image_quality.unwrap_or_default(),
-                )?)
-            } else {
-                None
-            };
+            let image_bytes = self.regenerated_image_variants(account, &plan, &source_file)?;
             for asset in self.media_assets(account, &message_id)? {
                 // `None` stands for the source file itself.
-                let (raw, expected, mime): (Option<std::borrow::Cow<'_, [u8]>>, String, &str) =
-                    match plan.request.kind {
-                        MediaKind::Image => {
-                            let variants = image_bytes.as_ref().unwrap();
-                            let uploaded = &plan.uploaded_image.as_ref().unwrap().uploaded;
-                            match asset.variant {
-                                MediaVariant::Original => (
-                                    Some(variants.0.clone().into()),
-                                    uploaded
-                                        .original
-                                        .as_ref()
-                                        .context("uploaded_image_original_missing")?
-                                        .sha256
-                                        .clone(),
-                                    "image/jpeg",
-                                ),
-                                MediaVariant::Standard => (
-                                    Some(variants.1.clone().into()),
-                                    uploaded.standard.sha256.clone(),
-                                    "image/jpeg",
-                                ),
-                                MediaVariant::Thumbnail => (
-                                    Some(variants.2.clone().into()),
-                                    uploaded.thumbnail.sha256.clone(),
-                                    "image/jpeg",
-                                ),
-                                _ => continue,
-                            }
-                        }
-                        MediaKind::File => (
-                            None,
-                            plan.uploaded_file.as_ref().unwrap().sha256.clone(),
-                            "application/octet-stream",
-                        ),
-                        MediaKind::Video => {
-                            let uploaded = plan.uploaded_video.as_ref().unwrap();
-                            if asset.variant == MediaVariant::Thumbnail {
-                                let raw = if let Some(id) = plan
-                                    .request
-                                    .thumbnail_source_id
-                                    .as_ref()
-                                    .or(plan.prepared_video_thumbnail_source_id.as_ref())
-                                {
-                                    self.source_bytes(account, id)?.1
-                                } else {
-                                    // Compatibility for a pre-thumbnail-checkpoint job:
-                                    // accept regenerated bytes only on exact saved SHA.
-                                    video_thumbnail_file(&source_file, || Ok(()))?
-                                };
-                                (
-                                    Some(raw.into()),
-                                    uploaded.thumbnail.sha256.clone(),
-                                    "image/jpeg",
-                                )
-                            } else if asset.variant == MediaVariant::Normal {
-                                (
-                                    if let Some(source_id) = &plan.prepared_video_source_id {
-                                        Some(self.source_bytes(account, source_id)?.1.into())
-                                    } else {
-                                        ensure!(
-                                            plan.request.video_quality.is_none(),
-                                            "video_preparation_missing"
-                                        );
-                                        None
-                                    },
-                                    uploaded.video.sha256.clone(),
-                                    "video/mp4",
-                                )
-                            } else if asset.variant == MediaVariant::Original {
-                                let original = uploaded
-                                    .original
-                                    .as_ref()
-                                    .context("uploaded_media_missing")?;
-                                (
-                                    None,
-                                    original.sha256.clone(),
-                                    source_file.video_container()?,
-                                )
-                            } else {
-                                continue;
-                            }
-                        }
-                        _ => continue,
-                    };
+                let Some((raw, expected, mime)) =
+                    self.expected_projection(account, &plan, &source_file, &image_bytes, &asset)?
+                else {
+                    continue;
+                };
                 let payload = match &raw {
                     Some(bytes) => Payload::Bytes(bytes),
                     None => Payload::File(&source_file),
                 };
-                ensure!(payload.sha256() == expected, "media_integrity_failed");
+                ensure!(payload.sha256() == expected, codes::MEDIA_INTEGRITY_FAILED);
                 let status = match (plan.request.kind, payload.bytes()) {
                     (MediaKind::Image, Some(bytes)) => {
                         self.project_received_image(account, id, &asset, bytes)
@@ -5037,6 +2811,33 @@ impl Core {
         self.store.save_media_job(account, &row)?;
         Ok(())
     }
+
+    pub(crate) fn repair_media_job_projection(
+        &self,
+        account: &str,
+        id: &str,
+    ) -> Result<Option<String>> {
+        let extract = |job: &crate::MediaJob| -> Option<String> {
+            job.result["messageIds"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .or_else(|| job.result["messageId"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let job = self.media_job(account, id)?;
+        if let Some(msg_id) = extract(&job) {
+            return Ok(Some(msg_id));
+        }
+        if job.kind == "sticker_send" {
+            let _ = self.repair_sticker_send(account, id);
+        } else if job.state == "accepted" {
+            let _ = self.project_media_send_receipts(account, id);
+        }
+        let refreshed = self.media_job(account, id)?;
+        Ok(extract(&refreshed))
+    }
 }
 fn hex_string(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -5075,7 +2876,7 @@ fn image_variants(
     let supplied_jpeg = |raw: Vec<u8>| -> Result<Vec<u8>> {
         ensure!(
             raw.len() <= 65520 && image::guess_format(&raw)? == image::ImageFormat::Jpeg,
-            "unsupported_image_variant"
+            codes::UNSUPPORTED_IMAGE_VARIANT
         );
         wechat_protocol::media::inspect_image(&raw)?;
         Ok(raw)
@@ -5108,7 +2909,7 @@ fn original_image_variant(bytes: &[u8], decoded: &image::DynamicImage) -> Result
             return Ok(out);
         }
     }
-    bail!("unsupported_image_size")
+    bail!(codes::UNSUPPORTED_IMAGE_SIZE)
 }
 /// EXIF orientation of the source, or upright when it records none.
 fn source_orientation(bytes: &[u8]) -> image::metadata::Orientation {
@@ -5131,7 +2932,7 @@ fn image_decode_error(error: image::ImageError) -> anyhow::Error {
 fn decode_send_image(bytes: &[u8]) -> Result<image::DynamicImage> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_ORDINARY_SOURCE_BYTES,
-        "source_size_limit"
+        codes::SOURCE_SIZE_LIMIT
     );
     let format = image::guess_format(bytes).map_err(image_decode_error)?;
     let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
@@ -5140,16 +2941,16 @@ fn decode_send_image(bytes: &[u8]) -> Result<image::DynamicImage> {
     let pixels = u64::from(width) * u64::from(height);
     ensure!(
         width > 0 && height > 0 && width <= 8192 && height <= 8192,
-        "image_decode_limit"
+        codes::IMAGE_DECODE_LIMIT
     );
     if format == image::ImageFormat::Jpeg && pixels > 16_777_216 {
         // Bound source/coefficient work separately from the reduced pixel buffer.
         // JPEG IDCT scaling avoids allocating a full 50 MP RGB image just to
         // resize it to the existing 1280-pixel send representation.
-        ensure!(pixels <= 64_000_000, "image_decode_limit");
+        ensure!(pixels <= 64_000_000, codes::IMAGE_DECODE_LIMIT);
         return decode_large_send_jpeg(bytes);
     }
-    ensure!(pixels <= 16_777_216, "image_decode_limit");
+    ensure!(pixels <= 16_777_216, codes::IMAGE_DECODE_LIMIT);
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
@@ -5162,20 +2963,20 @@ fn decode_send_image(bytes: &[u8]) -> Result<image::DynamicImage> {
 fn decode_large_send_jpeg(bytes: &[u8]) -> Result<image::DynamicImage> {
     use jpeg_decoder::PixelFormat;
 
-    let failure = |_| anyhow::anyhow!("image_decode_failed");
+    let failure = |_| anyhow::anyhow!(codes::IMAGE_DECODE_FAILED);
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_max_decoding_buffer_size(128 * 1024 * 1024);
     decoder.read_info().map_err(failure)?;
-    let info = decoder.info().context("image_decode_failed")?;
+    let info = decoder.info().context(codes::IMAGE_DECODE_FAILED)?;
     ensure!(
         matches!(info.pixel_format, PixelFormat::L8 | PixelFormat::RGB24),
-        "unsupported_media"
+        codes::UNSUPPORTED_MEDIA
     );
     let (width, height) = decoder.scale(1280, 1280).map_err(failure)?;
     let (width, height) = (u32::from(width), u32::from(height));
     ensure!(
         u64::from(width) * u64::from(height) <= 16_777_216,
-        "image_decode_limit"
+        codes::IMAGE_DECODE_LIMIT
     );
     let pixels = decoder.decode().map_err(failure)?;
     match info.pixel_format {
@@ -5187,7 +2988,7 @@ fn decode_large_send_jpeg(bytes: &[u8]) -> Result<image::DynamicImage> {
         }
         _ => unreachable!(),
     }
-    .context("image_decode_failed")
+    .context(codes::IMAGE_DECODE_FAILED)
 }
 fn fit_jpeg(
     image: &image::DynamicImage,
@@ -5211,7 +3012,7 @@ fn fit_jpeg(
             }
         }
     }
-    bail!("unsupported_image_size")
+    bail!(codes::UNSUPPORTED_IMAGE_SIZE)
 }
 fn run_ffmpeg(
     input: &[u8],
@@ -5281,7 +3082,7 @@ fn run_ffmpeg_file(
         .stderr(Stdio::null());
     let mut child = command
         .spawn()
-        .map_err(|_| anyhow::anyhow!("media_encoder_unavailable"))?;
+        .map_err(|_| anyhow::anyhow!(codes::MEDIA_ENCODER_UNAVAILABLE))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         if let Err(e) = cancelled() {
@@ -5290,20 +3091,20 @@ fn run_ffmpeg_file(
             return Err(e);
         }
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "media_encoder_failed");
+            ensure!(status.success(), codes::MEDIA_ENCODER_FAILED);
             break;
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("media_encoder_timeout");
+            bail!(codes::MEDIA_ENCODER_TIMEOUT);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     let metadata = std::fs::metadata(&output_path)?;
     ensure!(
         metadata.len() > 0 && metadata.len() <= 32 * 1024 * 1024,
-        "media_encoder_output_limit"
+        codes::MEDIA_ENCODER_OUTPUT_LIMIT
     );
     Ok(std::fs::read(output_path)?)
 }
@@ -5316,7 +3117,7 @@ fn pcm16k_wav(bytes: &[u8]) -> Result<Option<Vec<i16>>> {
     let declared = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
     ensure!(
         declared.checked_add(8) == Some(bytes.len()),
-        "media_audio_invalid"
+        codes::MEDIA_AUDIO_INVALID
     );
     let mut at = 12usize;
     let mut format = None;
@@ -5326,15 +3127,15 @@ fn pcm16k_wav(bytes: &[u8]) -> Result<Option<Vec<i16>>> {
         chunks += 1;
         ensure!(
             chunks <= 1024 && bytes.len() - at >= 8,
-            "media_audio_invalid"
+            codes::MEDIA_AUDIO_INVALID
         );
         let kind = &bytes[at..at + 4];
         let length = u32::from_le_bytes(bytes[at + 4..at + 8].try_into()?) as usize;
         at += 8;
-        let end = at.checked_add(length).context("media_audio_invalid")?;
-        ensure!(end <= bytes.len(), "media_audio_invalid");
+        let end = at.checked_add(length).context(codes::MEDIA_AUDIO_INVALID)?;
+        ensure!(end <= bytes.len(), codes::MEDIA_AUDIO_INVALID);
         if kind == b"fmt " {
-            ensure!(format.is_none() && length >= 16, "media_audio_invalid");
+            ensure!(format.is_none() && length >= 16, codes::MEDIA_AUDIO_INVALID);
             let raw = &bytes[at..end];
             let u16_at = |offset| u16::from_le_bytes([raw[offset], raw[offset + 1]]);
             let u32_at = |offset| u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
@@ -5347,20 +3148,22 @@ fn pcm16k_wav(bytes: &[u8]) -> Result<Option<Vec<i16>>> {
                 && (length == 16 || (length == 18 && u16_at(16) == 0));
             format = Some(supported);
         } else if kind == b"data" {
-            ensure!(data.is_none(), "media_audio_invalid");
+            ensure!(data.is_none(), codes::MEDIA_AUDIO_INVALID);
             data = Some(&bytes[at..end]);
         }
-        at = end.checked_add(length & 1).context("media_audio_invalid")?;
-        ensure!(at <= bytes.len(), "media_audio_invalid");
+        at = end
+            .checked_add(length & 1)
+            .context(codes::MEDIA_AUDIO_INVALID)?;
+        ensure!(at <= bytes.len(), codes::MEDIA_AUDIO_INVALID);
     }
-    let supported = format.context("media_audio_invalid")?;
-    let raw = data.context("media_audio_invalid")?;
+    let supported = format.context(codes::MEDIA_AUDIO_INVALID)?;
+    let raw = data.context(codes::MEDIA_AUDIO_INVALID)?;
     if !supported {
         return Ok(None);
     }
     ensure!(
         !raw.is_empty() && raw.len().is_multiple_of(2) && raw.len() <= 300 * 16000 * 2,
-        "voice_duration_limit"
+        codes::VOICE_DURATION_LIMIT
     );
     Ok(Some(
         raw.chunks_exact(2)
@@ -5393,7 +3196,7 @@ fn audio_pcm(bytes: &[u8], cancelled: impl FnMut() -> Result<()>) -> Result<Vec<
     )?;
     ensure!(
         raw.len() % 2 == 0 && raw.len() <= 300 * 16000 * 2,
-        "voice_duration_limit"
+        codes::VOICE_DURATION_LIMIT
     );
     Ok(raw
         .chunks_exact(2)
@@ -5461,7 +3264,7 @@ fn probe_duration(
         .stdout(Stdio::from(result))
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| anyhow::anyhow!("media_encoder_unavailable"))?;
+        .map_err(|_| anyhow::anyhow!(codes::MEDIA_ENCODER_UNAVAILABLE))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Err(error) = cancelled() {
@@ -5472,11 +3275,11 @@ fn probe_duration(
         if std::fs::metadata(&result_path)?.len() > 65536 {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("media_probe_output_limit");
+            bail!(codes::MEDIA_PROBE_OUTPUT_LIMIT);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                ensure!(status.success(), "media_probe_failed");
+                ensure!(status.success(), codes::MEDIA_PROBE_FAILED);
                 break;
             }
             Ok(None) => {}
@@ -5489,21 +3292,21 @@ fn probe_duration(
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("media_encoder_timeout");
+            bail!(codes::MEDIA_ENCODER_TIMEOUT);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     let bytes = std::fs::read(result_path)?;
-    ensure!(bytes.len() <= 65536, "media_probe_output_limit");
+    ensure!(bytes.len() <= 65536, codes::MEDIA_PROBE_OUTPUT_LIMIT);
     let result: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("media_probe_failed"))?;
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(codes::MEDIA_PROBE_FAILED))?;
     let duration = result["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
-        .context("video_duration_required")?;
+        .context(codes::VIDEO_DURATION_REQUIRED)?;
     ensure!(
         duration.is_finite() && duration > 0.0 && duration <= 3600.0,
-        "video_duration_limit"
+        codes::VIDEO_DURATION_LIMIT
     );
     Ok(duration.ceil() as u32)
 }
@@ -5705,6 +3508,7 @@ mod tests {
         }
     }
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn saved_sticker_and_profile_errors_classify_and_record_safe_diagnostics() {
         for code in [
             "custom_stickers_rejected",
@@ -5766,7 +3570,7 @@ mod tests {
             stage: "custom_stickers",
             code: -1,
         })
-        .context("custom_stickers_rejected")
+        .context(codes::CUSTOM_STICKERS_REJECTED)
         .context(secret);
         let reason = classify_error(&rpc_err);
         assert_eq!(reason, "custom_stickers_rejected");
@@ -5796,7 +3600,7 @@ mod tests {
             stage: "custom_sticker_mutation",
             code: wechat_protocol::ServiceRejected::SESSION_REJECTED,
         })
-        .context("custom_sticker_mutation_rejected");
+        .context(codes::CUSTOM_STICKER_MUTATION_REJECTED);
         let auth_reason = classify_error(&auth_err);
         assert_eq!(auth_reason, "auth_required");
         core.record_media_failure_diagnostics("one", "saved-rejected-auth", &auth_err)
@@ -5867,7 +3671,7 @@ mod tests {
             Some(json!({ "code": "profile_io_failed" }))
         );
         let wrapped = anyhow::Error::new(wechat_profile::ProfileError::Database)
-            .context("sticker_cache_unreadable");
+            .context(codes::STICKER_CACHE_UNREADABLE);
         assert_eq!(classify_error(&wrapped), "sticker_cache_unreadable");
         assert_eq!(
             classified_chain_codes(&wrapped),
@@ -6172,7 +3976,7 @@ mod tests {
                 (&source, &md5),
                 |_, _| {
                     readbacks.set(readbacks.get() + 1);
-                    Ok(source.sha256.clone())
+                    Ok(Readback::Whole(source.sha256.clone()))
                 },
                 |_, _| {
                     submissions.set(submissions.get() + 1);
@@ -6192,7 +3996,7 @@ mod tests {
     fn completed_upload_worker_requires_full_strict_readback_before_first_submission() {
         use std::cell::Cell;
         for case in [
-            "verified", "cookie", "unknown", "checksum", "cancel", "keys",
+            "verified", "range", "cookie", "unknown", "checksum", "cancel", "keys",
         ] {
             let (_dir, core) = test_core();
             let (_plan, source) = completed_retry_fixture(&core, "retry");
@@ -6215,7 +4019,7 @@ mod tests {
                         ));
                     }
                     if case == "checksum" {
-                        return Ok("f".repeat(64));
+                        return Ok(Readback::Whole("f".repeat(64)));
                     }
                     if case == "cookie" {
                         let mut state = core.account_state("one").unwrap();
@@ -6230,7 +4034,10 @@ mod tests {
                         state.request_key[0] ^= 1;
                         core.save_state("one", &state).unwrap();
                     }
-                    Ok(uploaded.sha256.clone())
+                    if case == "range" {
+                        return Ok(Readback::FirstRange);
+                    }
+                    Ok(Readback::Whole(uploaded.sha256.clone()))
                 },
                 |submitted, state| {
                     if case == "cookie" {
@@ -6241,6 +4048,17 @@ mod tests {
                     let row = core.store.media_job("one", "retry").unwrap();
                     assert_eq!(row.phase, "submitting");
                     assert_eq!(row.data["result"]["uploadReadbackVerified"], true);
+                    // A first-range check claims no whole-object digest.
+                    let (digests, scope) = if case == "range" {
+                        (json!([]), json!("first_range"))
+                    } else {
+                        (
+                            json!([submitted.uploaded_file.as_ref().unwrap().sha256]),
+                            json!(null),
+                        )
+                    };
+                    assert_eq!(row.data["result"]["verifiedSha256"], digests);
+                    assert_eq!(row.data["result"]["uploadReadbackScope"], scope);
                     Ok(wechat_protocol::media_send::MediaSendResult {
                         status: wechat_protocol::media_send::SendStatus::Rejected,
                         service_code: -1,
@@ -6252,12 +4070,12 @@ mod tests {
             assert_eq!(readbacks.get(), 1, "{case}");
             assert_eq!(
                 submissions.get(),
-                u32::from(matches!(case, "verified" | "cookie")),
+                u32::from(matches!(case, "verified" | "range" | "cookie")),
                 "{case}"
             );
             assert_eq!(
                 outcome.is_ok(),
-                matches!(case, "verified" | "cookie"),
+                matches!(case, "verified" | "range" | "cookie"),
                 "{case}"
             );
             let saved = saved_plan(&core, "retry");
@@ -6307,7 +4125,7 @@ mod tests {
             short_host: "short.weixin.qq.com".into(),
         }
     }
-    fn completed_test_upload() -> UploadedMedia {
+    pub(super) fn completed_test_upload() -> UploadedMedia {
         UploadedMedia {
             descriptor: MediaDescriptor {
                 file_id: "owned-complete-object".into(),
@@ -6532,7 +4350,7 @@ mod tests {
             .unwrap();
         assert!(core.store.claim_media_job("one", id).unwrap());
     }
-    fn saved_plan(core: &Core, id: &str) -> SendPlan {
+    pub(super) fn saved_plan(core: &Core, id: &str) -> SendPlan {
         let row = core.store.media_job("one", id).unwrap();
         serde_json::from_slice(
             &core
@@ -6877,7 +4695,7 @@ mod tests {
                     MAX_SOURCE_BYTES,
                     || {
                         calls.set(calls.get() + 1);
-                        bail!("transport_unavailable")
+                        bail!(codes::TRANSPORT_UNAVAILABLE)
                     }
                 )
                 .is_err());
@@ -7140,6 +4958,7 @@ mod tests {
             id: "asset_synthetic".into(),
             account_id: "one".into(),
             message_id: None,
+            item_id: None,
             kind: MediaKind::File,
             variant: MediaVariant::Original,
             actual_variant: None,
@@ -8436,6 +6255,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn wecom_tp_download_writes_back_to_official_profile_and_redacts_secrets() {
         use md5::Digest;
         use std::collections::BTreeMap;
@@ -8790,6 +6610,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(clippy::too_many_lines)]
     async fn cdn_transcoded_original_image_downloads_and_writes_back_to_official_profile() {
         use md5::Digest;
         use std::collections::BTreeMap;
@@ -8914,21 +6735,21 @@ mod tests {
                 _prepared: &wechat_protocol::media::PreparedUpload,
                 _progress: crate::upstream::media::Progress<'_>,
             ) -> Result<wechat_protocol::media::UploadedMedia> {
-                bail!("unsupported_simulator_operation")
+                bail!(codes::UNSUPPORTED_SIMULATOR_OPERATION)
             }
             fn upload_image(
                 &self,
                 _prepared: &wechat_protocol::media::PreparedImageUpload,
                 _progress: crate::upstream::media::Progress<'_>,
             ) -> Result<wechat_protocol::media::UploadedImage> {
-                bail!("unsupported_simulator_operation")
+                bail!(codes::UNSUPPORTED_SIMULATOR_OPERATION)
             }
             fn upload_video(
                 &self,
                 _prepared: &wechat_protocol::media::PreparedVideoUpload,
                 _progress: crate::upstream::media::Progress<'_>,
             ) -> Result<wechat_protocol::media::UploadedVideo> {
-                bail!("unsupported_simulator_operation")
+                bail!(codes::UNSUPPORTED_SIMULATOR_OPERATION)
             }
         }
         struct MockCdnUpstream {

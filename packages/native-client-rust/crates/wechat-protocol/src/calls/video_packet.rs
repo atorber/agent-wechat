@@ -809,17 +809,6 @@ pub fn frame_annexb_access_unit(codec: VideoWireCodec, annexb: &[u8]) -> Result<
     })
 }
 
-/// Strip WeChat's 4-byte framing prefix from a reassembled MP/iLink payload,
-/// returning standard Annex-B bytes plus keyframe/codec-config flags.
-pub fn unframe_annexb_access_unit(
-    codec: VideoWireCodec,
-    framed: &[u8],
-    xps_len_hi: u8,
-    slice_len_hi: u8,
-) -> Result<(Vec<u8>, bool, bool)> {
-    unframe_annexb_access_unit_with_count(codec, framed, 0, xps_len_hi, slice_len_hi)
-}
-
 fn unframe_annexb_access_unit_with_count(
     codec: VideoWireCodec,
     framed: &[u8],
@@ -1985,6 +1974,7 @@ impl StreamReassembler {
         self.pending_drops.clear();
     }
 
+    #[expect(clippy::too_many_lines)]
     fn ingest_stream(
         &mut self,
         packet: &[u8],
@@ -3411,6 +3401,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn late_fec_parity_after_newer_frame_does_not_reemit_or_create_zombie() {
         let mut p_frame_10 = vec![0, 0, 0, 1, 0x02, 0x01];
         p_frame_10.extend_from_slice(&[0x10; 40]);
