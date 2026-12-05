@@ -1,12 +1,23 @@
 ---
-title: 更改语言、通知和下载设置
-description: 设置应用语言、桌面通知，以及自动下载的大小上限。
-sourceHash: "a1225bcc78b8"
+title: 设置
+description: 配置桌面端、本地存储与账号附件自动下载策略。
+sourceHash: "586d12c6c066"
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-在应用中打开 **设置**，即可更改语言和通知。自动下载按账号设置，可以在应用中，也可以通过 CLI 或 HTTP API 设置。
+在应用中打开 **设置**。不同的设置项作用范围不同：
+
+| 设置项 | 生效范围 |
+| --- | --- |
+| 外观、语言与临时存储 | 当前设备 |
+| 本地 Hub、网络访问与开机自启 | 桌面端应用 |
+| 消息通知与提示音 | 桌面端应用 |
+| 消息 Webhook | 桌面端应用 |
+| 桌面端连接密钥 | 系统密钥环 |
+| 附件自动下载 | Hub 上所选的微信账号 |
+
+本地/网络连接、证书和 CLI 配置请参考[桌面应用](/start/desktop/)。独立 CLI 客户端维护自身受保护的令牌文件。
 
 ## 语言 \{#language}
 
@@ -25,7 +36,11 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
 **通知提示音** 可以单独开启或关闭。连续的消息在 3 秒内最多播放一次提示音。系统自己的通知和免打扰时段设置依然生效。
 
-## 自动下载 \{#automatic-downloads}
+## 消息 Webhook \{#message-webhook}
+
+桌面端的 **消息 Webhook** 会在应用运行期间，将每条新的实时入站消息 POST 到你设置的 HTTP 或 HTTPS 地址。在桌面设置中先保存 Webhook 地址，再打开开关。投递与系统通知、免打扰会话无关：应用会发送包含 `type: "message.committed"` 与消息正文的 JSON。投递失败会重试几次，并在设置中显示最新状态。成功投递会在本机记录，以避免重复发送。不会发送历史回放或发出的消息。退出应用后 Webhook 停止运行。
+
+## 附件自动下载 \{#automatic-downloads}
 
 Hub 会在没有打开浏览器或 API 客户端的情况下，为每个账号下载新收到的附件。初始上限为 **50 MB（52,428,800 字节）**。缩略图和语音消息始终会下载。其他文件只有在其声明的大小未超过上限时才会下载。更大的文件会在你请求时下载。
 

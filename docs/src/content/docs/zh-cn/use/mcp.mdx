@@ -1,0 +1,135 @@
+---
+title: MCP 服务
+description: 通过独立的 stdio 服务把任意 MCP 客户端（Claude Code、Codex、Cursor、DeepSeek Harness）接入 agent-wechat 守护进程。
+sourceHash: "d1f9d03d1bea"
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`@agent-wechat/mcp-server` npm 包把守护进程的 HTTP API 封装成基于 stdio 的
+[模型上下文协议（MCP）](https://modelcontextprotocol.io)工具。任何 MCP 客户端都能使用——
+Claude Code、Codex、Cursor、DeepSeek Harness 以及其他智能体框架。该包完全独立：
+运行时不依赖本仓库的其他代码，只与守护进程的 [HTTP API](/api/overview/) 和
+[`wx` CLI](/use/read/) 的配置约定耦合。
+
+开始之前，你需要一个正在运行的守护进程（见[连接账号](/start/connect/)）和一个
+API 令牌（见 [API 令牌](/api/tokens/)）。
+
+## 工具
+
+| 工具 | 令牌权限 | 作用 |
+| --- | --- | --- |
+| `wechat_status` | `read` | 守护进程连接状态与账号列表，绝不返回令牌。 |
+| `wechat_push` | `send` | 向会话发送单向文本通知；也可查询先前发送的结果。 |
+
+为 MCP 创建专用的最小权限令牌，不要复用管理员令牌：
+
+```bash
+wx tokens create my-mcp --accounts ACCOUNT_ID --scopes read --scopes send
+```
+
+`wechat_status` 仅需 `read` 权限；`wechat_push` 需要 `send` 权限。连接了多个
+账号时，用 `--account`（或 `AGENT_WECHAT_ACCOUNT`）选择一个——否则
+`wechat_push` 会报 `no_account`，而 `wechat_status` 仍会列出全部账号。
+
+## 配置
+
+配置优先级：命令行 > 环境变量 > `client.toml`，与 `wx` CLI 读的是同一个文件。
+
+| 配置项 | 命令行 | 环境变量 |
+| --- | --- | --- |
+| 守护进程 URL | `--url` | `AGENT_WECHAT_URL` |
+| 服务条目 | `--server <name>` | `AGENT_WECHAT_SERVER` |
+| 令牌 | `--token-file <path>` | `AGENT_WECHAT_TOKEN_FILE`，其次 `AGENT_WECHAT_TOKEN` |
+| 账号 | `--account <id>` | `AGENT_WECHAT_ACCOUNT` |
+| 推送白名单（可选） | `--allow <id>`（可重复） | `AGENT_WECHAT_MCP_ALLOW`（逗号分隔） |
+
+`client.toml` 位于 `$XDG_CONFIG_HOME/agent-wechat/client.toml`（默认
+`~/.config/agent-wechat/client.toml`）；`AGENT_WECHAT_CONFIG` 可指定显式路径。
+纯 HTTP 仅允许环回地址，解析不到令牌时启动直接失败。
+
+<Aside title="令牌安全">
+- 优先用 `--token-file` 或 `AGENT_WECHAT_TOKEN_FILE` 而不是
+  `AGENT_WECHAT_TOKEN`，避免密钥出现在客户端命令行或配置导出中。
+- 服务端不会记录令牌，也不会通过工具结果返回令牌。
+</Aside>
+
+## 运行
+
+先在终端冒烟测试——`--help` 打印全部参数，进程在 stdin/stdout 上讲 MCP
+JSON-RPC：
+
+```bash
+npx -y @agent-wechat/mcp-server --token-file ~/.config/agent-wechat/api-token
+```
+
+把它接入你的 MCP 客户端即可，下面各客户端只是配置格式不同。
+
+### Claude Code
+
+```json
+{
+  "mcpServers": {
+    "agent-wechat": {
+      "command": "npx",
+      "args": ["-y", "@agent-wechat/mcp-server"],
+      "env": { "AGENT_WECHAT_TOKEN_FILE": "/srv/agent-wechat/api-token" }
+    }
+  }
+}
+```
+
+### Codex
+
+在 `~/.codex/config.toml` 中：
+
+```toml
+[mcp_servers.agent-wechat]
+command = "npx"
+args = ["-y", "@agent-wechat/mcp-server"]
+env = { "AGENT_WECHAT_TOKEN_FILE" = "/srv/agent-wechat/api-token" }
+```
+
+### DeepSeek Harness
+
+通过 `dsh-mcp-manager` 插件：
+
+```yaml
+- insert:
+    - id: agent-wechat
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: agent-wechat
+        transport: stdio
+        command: npx
+        args: ["-y", "@agent-wechat/mcp-server"]
+        env:
+          AGENT_WECHAT_TOKEN_FILE: /srv/agent-wechat/api-token
+```
+
+工具会以 `mcp__agent-wechat__wechat_status` 和
+`mcp__agent-wechat__wechat_push` 的形式呈现给模型。
+
+## 推送投递
+
+`wechat_push` 把文本提交给守护进程的发送 API，然后回报结果：
+
+- **白名单（可选）。** 配置了 `--allow`（可重复）或 `AGENT_WECHAT_MCP_ALLOW`
+  时，发送仅限这些目标（精确匹配）。未设置白名单时，可向任意目标发送——
+  在不完全信任 MCP 客户端的环境里请设置一个。
+- **至多一次。** 每条消息带幂等键（默认 `mcp:<uuid>`，可用 `key` 自定义）只
+  提交一次。服务端绝不换新键重试：重复的微信消息比结果未知更糟。
+- **读回。** 提交后按幂等键轮询，直到进入终态（`accepted` / `failed` /
+  `needs_review` / `cancelled`）或读回预算（`--readback-timeout`，默认 20
+  秒）用尽。
+
+尚未落定的发送会以 `pending: true` 连同幂等键一起回报。之后用
+`{ "action": "status", "key": "..." }` 查询——`pending` 时切勿重发。
+
+<Aside title="使用提示">
+- `needs_review` 表示结果未知而非失败：微信可能已接收。先按幂等键查询再做
+  其他事。
+- `wechat_push` 只能发文本。发附件请用 [HTTP API](/api/overview/) 或 CLI。
+- 共用令牌的所有客户端共享同一套微信账号：守护进程每个账号只登录一次，
+  而不是每个客户端各登录一次。
+</Aside>

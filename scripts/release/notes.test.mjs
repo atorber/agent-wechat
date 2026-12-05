@@ -11,12 +11,14 @@ async function fixture(
   pluginNotes = "### Major Changes\n\n- OpenClaw SecretRefs.",
   desktopNotes = "",
   crateNotes = "",
+  deepseekNotes = "",
 ) {
   const root = await mkdtemp(join(tmpdir(), "native-release-notes-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const [directory, name, notes] of [
     ["cli", "@agent-wechat/cli", cliNotes],
     ["openclaw-extension", "@agent-wechat/agent-wechat", pluginNotes],
+    ["deepseek-harness-extension", "@agent-wechat/deepseek-harness-extension", deepseekNotes],
     ["desktop", "@agent-wechat/desktop", desktopNotes],
     ["rust-crates", "@agent-wechat/rust-crates", crateNotes],
   ]) {
