@@ -290,6 +290,33 @@ threadId: string,
  * Stable source selection, revalidated before submission.
  */
 source: StickerSendSource, };
+export type GroupNoteSendRequest = { "kind": "group_note",
+/**
+ * ID of the group.
+ */
+threadId: string,
+/**
+ * Group Note to add your entry to. The newest copy with the same note ID is used.
+ * Leave out to start a new note.
+ */
+joinMessageId?: string,
+/**
+ * Title of a new note. Required when starting one; refused when joining.
+ */
+title?: string,
+/**
+ * Example line for entries of a new note. Refused when joining.
+ */
+format?: string,
+/**
+ * Additional text shown after the entries of a new note. Refused when joining: the
+ * note's existing text is kept.
+ */
+extra?: string,
+/**
+ * Your entry. One line.
+ */
+text: string, };
 export type StickerSyncRequest = {
 /**
  * Collections to reconcile: `saved`, `added` or `all`.
@@ -1396,7 +1423,7 @@ items: Array<ChatHistoryItem>,
  * 256 KiB of item text, and at most 1 MiB of XML per level and 2 MiB in all.
  */
 truncated: boolean, };
-export type ContactCardKind = "personal" | "official_account" | "wecom" | "customer_support" | "photo_account";
+export type ContactCardKind = "personal" | "official_account" | "wecom" | "customer_support" | "photo_account" | "channels";
 export type CallMedia = "video" | "voice" | "unknown";
 export type CallOutcome = "connected" | "not_connected" | "canceled" | "canceled_by_peer" | "declined" | "declined_by_peer" | "busy" | "busy_peer" | "not_answered" | "not_answered_by_peer" | "answered_elsewhere" | "declined_elsewhere" | "ended" | "unsupported_by_peer" | "unknown";
 export type ChannelsLiveStatus = "live" | "ended" | "unknown";
@@ -1404,6 +1431,19 @@ export type TransferStatus = "pending" | "pending_delayed" | "accepted" | "accep
 export type RedPacketScene = "ordinary" | "enterprise" | "other";
 export type RedPacketStatus = "unopened" | "opened" | "all_opened" | "expired" | "unknown";
 export type SplitBillInvolvement = "creator" | "payer" | "not_involved" | "unknown";
+export type GroupNoteEntry = {
+/**
+ * Account ID of the member who added the entry. Omitted when absent.
+ */
+senderId?: string,
+/**
+ * Entry text.
+ */
+text: string,
+/**
+ * When the entry was added, as an RFC 3339 time. Omitted when absent.
+ */
+createdAt?: string, };
 export type MessageSummary = { "kind": "contact_card",
 /**
  * Category of the shared contact card.
@@ -1564,11 +1604,60 @@ title?: string, } | { "kind": "file_upload",
 /**
  * Supplied filename when present.
  */
-filename?: string, } | { "kind": "group_announcement",
+filename?: string,
+/**
+ * Size in bytes of the file being uploaded, from the notice. Omitted when absent.
+ */
+size?: number, } | { "kind": "group_announcement",
 /**
  * Plain-text announcement body.
  */
-text: string, };
+text: string, } | { "kind": "group_note",
+/**
+ * Identity shared by every copy of the same Group Note in this chat.
+ */
+noteId: string,
+/**
+ * Title the author gave the note. Omitted when absent.
+ */
+title?: string,
+/**
+ * Example line for entries, such as `name - note`. Omitted when absent.
+ */
+format?: string,
+/**
+ * Additional text after the entries. Omitted when absent.
+ */
+extra?: string,
+/**
+ * Account ID of the member who started the note. Omitted when absent.
+ */
+authorId?: string,
+/**
+ * Entries in order, at most 200. Empty in a chat's `lastMessage`.
+ */
+entries: Array<GroupNoteEntry>, } | { "kind": "pat",
+/**
+ * Account ID of the member who patted.
+ */
+fromId: string,
+/**
+ * Account ID of the member who was patted.
+ */
+pattedId: string,
+/**
+ * True when this account was patted.
+ */
+targetsSelf: boolean,
+/**
+ * The server's sentence with `${id}` placeholders. `body` holds it
+ * filled in with current names.
+ */
+template: string,
+/**
+ * The patted member's pat suffix, when the server supplies one.
+ */
+suffix?: string, };
 export type NativeRecallInfo = {
 /**
  * When the daemon first saw the recall, as an RFC 3339 time.
@@ -1629,9 +1718,9 @@ link?: LinkCard,
  */
 location?: LocationCard,
 /**
- * Structured read-only summary for supported rich message types. Currently emitted for basic
- * contact cards (`42`) and passive notices (`49/17`, `49/74`, `49/87`); additional variants
- * in `MessageSummary` are reserved for follow-up parsers. Omitted for other messages.
+ * Structured read-only summary for supported rich message types: contact cards (`42`,
+ * `49/50`), passive notices (`49/17`, `49/74`, `49/87`) and group notes (`49/53`). Omitted
+ * for other messages.
  */
 summary?: MessageSummary,
 /**
@@ -2533,6 +2622,20 @@ threadId: string,
  * or a `gh_*` Official Account).
  */
 contactId: string, };
+export type PatSendRequest = { "kind": "pat",
+/**
+ * ID of the chat.
+ */
+threadId: string,
+/**
+ * Account ID of the member to pat. Your own ID pats yourself.
+ */
+userId: string,
+/**
+ * Saved message whose sender you are patting, as when you right-click
+ * its avatar. Defaults to that member's latest message in the chat.
+ */
+referenceMessageId?: string, };
 export type MessageForwardMode = "separate" | "combine";
 export type MessageForwardRequest = {
 /**

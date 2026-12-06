@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { isNativeTombstone, NativeApiError, type NativeEvent, type NativeMessage, type NativeWeChatClient } from "@agent-wechat/shared";
+import {
+  isNativeTombstone,
+  NATIVE_MESSAGE_CHANGE,
+  NativeApiError,
+  WECHAT_MESSAGE_TYPE,
+  type NativeEvent,
+  type NativeMessage,
+  type NativeWeChatClient,
+} from "@agent-wechat/shared";
 import { createChannelMessageReplyPipeline } from "openclaw/plugin-sdk/channel-outbound";
 import { resolveStableChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { toInboundMediaFacts } from "openclaw/plugin-sdk/channel-inbound";
@@ -17,12 +25,10 @@ import { sameNativeSummary } from "./native-summary.ts";
 import { prepareNativeAttachment, sendNativeAttachment } from "./native-media.ts";
 import { buildNativeContext, nativeGroupHistoryLimit, prepareNativeHistory, transcribeNativeAttachment } from "./native-history.ts";
 import { getWeChatRuntime } from "./runtime.ts";
+import { NON_TRIGGER_APP_SUBTYPES, nativeTriggerEligible, nativeWasMentioned } from "./native-trigger.ts";
 import { resolveWeChatAccount, type ResolvedWeChatAccount } from "./types.ts";
 import type { WeChatMonitorOptions } from "./types.js";
-export function nativeWasMentioned(message: NativeMessage): boolean {
-  // Unknown/malformed direct metadata and displayed @names never satisfy a gate.
-  return message.mentions?.state === "known" && (message.mentions.self === true || message.mentions.all === true);
-}
+export { nativeWasMentioned };
 export async function projectNativeRead(client: NativeWeChatClient, accountId: string, state: NativeConsumerState): Promise<void> {
   for (const { threadId, token } of state.pendingReads()) {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -72,19 +78,6 @@ type NativeIntakeOptions = {
   /** False for a message that cannot start a turn, so it is not queued or counted. */
   answerable?: (message: NativeMessage) => boolean | Promise<boolean>;
 };
-/** A message of a kind that can start a turn. */
-function nativeTriggerEligible(message: NativeMessage): boolean {
-  return (
-    message.direction === "incoming" &&
-    !!message.senderId &&
-    [1, 3, 34, 42, 43, 47, 48, 49, 66, 67].includes(message.type) &&
-    !(message.type === 49 && [74, 2000, 2001].includes(message.appMessageType ?? 0)) &&
-    !(message.summary && ["transfer", "red_packet", "split_bill", "file_upload"].includes(message.summary.kind)) &&
-    !(message.type === 1 && !message.body) &&
-    !([42, 66, 67].includes(message.type) && message.summary?.kind !== "contact_card") &&
-    !(message.type === 48 && (!message.location || !message.body))
-  );
-}
 /** The admission decision dispatch makes for a message under the current sender, group and mention policy. */
 async function resolveNativeAdmission(message: NativeMessage, params: { account: ResolvedWeChatAccount; cfg: any; core: any }) {
   const { account, cfg, core } = params;
@@ -142,6 +135,9 @@ function withinWindow(time: string | null | undefined, now: number): boolean {
  * Take in one event. The cursor records every event already seen, and the
  * daemon commits each message once, so only messages that can start a turn
  * are queued: live, incoming and recent. Everything else only moves the cursor.
+ * An upload notice never starts a turn; when its file replaces it, the daemon
+ * reports `message.updated` with `change: "file_upload_completed"` under the
+ * notice's message ID, and that is taken in as a new incoming file.
  */
 export async function acceptNativeEvent(
   client: NativeWeChatClient,
@@ -157,7 +153,8 @@ export async function acceptNativeEvent(
     invalidateNativePreparedInputs(accountId, affected);
     return undefined;
   }
-  if (event.kind !== "message.committed") {
+  const completedUpload = event.kind === "message.updated" && event.data.change === NATIVE_MESSAGE_CHANGE.FILE_UPLOAD_COMPLETED;
+  if (event.kind !== "message.committed" && !completedUpload) {
     state.advance(event.cursor);
     return undefined;
   }
@@ -173,14 +170,25 @@ export async function acceptNativeEvent(
     state.advance(event.cursor);
     return undefined;
   }
-  const message = await client.message(accountId, event.data.messageId);
+  let message: NativeMessage;
+  try {
+    message = await client.message(accountId, event.data.messageId);
+  } catch (error) {
+    // The message is gone, such as a pat recalled before this event was read: nothing to take in.
+    if (error instanceof NativeApiError && error.status === 404) {
+      state.advance(event.cursor);
+      return undefined;
+    }
+    throw error;
+  }
   if (message.id !== event.data.messageId || message.accountId !== accountId || message.threadId !== event.data.threadId)
     throw Error("Native committed message identity mismatch");
   if (message.direction !== "incoming" || (options.answerable && !(await options.answerable(message)))) {
     state.advance(event.cursor);
     return message;
   }
-  if (!withinWindow(message.createdAt, now)) {
+  // A completed upload keeps its notice's time; only the event's time says when the file arrived.
+  if (!completedUpload && !withinWindow(message.createdAt, now)) {
     state.skipped.old++;
     state.advance(event.cursor);
     return message;
@@ -305,8 +313,8 @@ async function dispatchNativeMessageInput(params: NativeDispatchParams, revision
   }
   if (!custody || custody.state !== "received" || !state.isCurrent(params.message, revision)) return "needs_review";
   const message = withoutRecalledQuote(state, params.message);
-  // Upload notices precede a final attachment; they are not another model turn.
-  if (message.type === 49 && message.appMessageType === 74) {
+  // Upload notices precede a final attachment, and payment records and pats are only shown; none is a model turn.
+  if (message.type === WECHAT_MESSAGE_TYPE.APP && NON_TRIGGER_APP_SUBTYPES.has(message.appMessageType ?? 0)) {
     state.finish(message.id, revision);
     return "ignored";
   }

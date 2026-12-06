@@ -53,10 +53,28 @@ test("application text shares reach model input without media access", async (t)
 });
 test("upload progress notices do not start model work before a final attachment", async (t) => {
   const value = fixture(t);
-  Object.assign(value.message, { type: 49, appMessageType: 74, body: "[File upload notice]\nreport.pdf" });
+  Object.assign(value.message, { type: 49, appMessageType: 74, body: "[File uploading] report.pdf" });
   assert.equal(await dispatchNativeMessage(value), "ignored");
   assert.equal(value.runs.length, 0);
   assert.equal(value.state.readPending(value.message.threadId), false);
+});
+test("upload notices, Relative Cards and transfer variants (131, 2002, 2011) never start model work", async (t) => {
+  for (const appMessageType of [131, 2002, 2011]) {
+    const value = fixture(t);
+    Object.assign(value.message, { type: 49, appMessageType, body: null, summary: undefined });
+    assert.equal(await dispatchNativeMessage(value), "ignored", String(appMessageType));
+    assert.equal(value.runs.length, 0, String(appMessageType));
+    assert.equal(value.state.readPending(value.message.threadId), false, String(appMessageType));
+    const params = { account: value.account, cfg: value.cfg, core: value.core };
+    assert.equal(await nativeMayAnswer({ ...value.message, threadId: "u" }, params), false, String(appMessageType));
+  }
+});
+test("pats stay in history and never start model work", async (t) => {
+  const value = fixture(t);
+  const summary = { kind: "pat" as const, fromId: "wxid_alice", pattedId: "self", targetsSelf: true, template: `"\${wxid_alice}" tickled me` };
+  Object.assign(value.message, { type: 49, appMessageType: 62, body: '"Alice" tickled me', summary });
+  assert.equal(await dispatchNativeMessage(value), "ignored");
+  assert.equal(value.runs.length, 0);
 });
 test("transfers and red packets do not auto-start model work, while rich summaries reach the model", async (t) => {
   for (const [appMessageType, summary] of [

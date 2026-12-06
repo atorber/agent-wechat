@@ -140,6 +140,35 @@ The token needs `send` scope. Use `GET /messages/{id}/card-avatar` (with `media`
 </TabItem>
 </Tabs>
 
+## Pat someone
+
+Pat (拍一拍) a member of a chat, as WeChat's "Tickle" does. In the desktop app, right-click a member's avatar and choose **Pat**. The chat shows a centred line such as "I tickled Mei Chen", worded by WeChat in your account's language.
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx messages send CHAT_ID --pat USER_ID
+wx messages send CHAT_ID --pat USER_ID --pat-message MESSAGE_ID
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -H "Idempotency-Key: pat-001" \
+  -d '{"kind": "pat", "threadId": "CHAT_ID", "userId": "USER_ID"}' \
+  "$WX/accounts/$ACCOUNT/sends"
+```
+
+The token needs `send` scope.
+
+</TabItem>
+</Tabs>
+
+WeChat ties a pat to one of the member's messages, as if you clicked that message's avatar. Without `--pat-message` (`referenceMessageId`), their latest message in the chat is used; a member with no saved message there can't be patted. You can recall your own pat for two minutes, like any message.
+
 ## Forward messages
 
 Forward one or more saved messages to another chat either one by one (`separate`) or packaged into a single chat-history card (`combine`). You can also include an optional trailing comment (`--note` / `note`).
@@ -156,7 +185,7 @@ wx messages forward TARGET_CHAT_ID MSG_1 MSG_2 --from SOURCE_CHAT_ID \
   --mode combine --title "Lunch plans"
 ```
 
-The command waits up to 30 seconds for completion (use `--detach` to return immediately, then inspect with `wx operations get OPERATION_ID`).
+The command waits up to 30 seconds for completion (use `--detach` to return immediately, then inspect with `wx account-operations get OPERATION_ID`).
 
 </TabItem>
 <TabItem label="HTTP API">
@@ -170,7 +199,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   "$WX/accounts/$ACCOUNT/forwards"
 ```
 
-The token needs `read` and `send` scope (plus `media` scope when forwarding media attachments or stickers one by one). The request returns `202` with an operation (`kind: "message_forward"`) to poll with `GET /operations/{id}` or stop unstarted items with `DELETE /operations/{id}`. If a response is lost, look it up with `GET /forwards/by-idempotency-key?key=`.
+The token needs `read` and `send` scope (plus `media` scope when forwarding media attachments or stickers one by one). The request returns `202` with an operation (`kind: "message_forward"`) to poll with `GET /account-operations/{id}` or stop unstarted items with `DELETE /account-operations/{id}`. If a response is lost, look it up with `GET /forwards/by-idempotency-key?key=`.
 
 </TabItem>
 </Tabs>

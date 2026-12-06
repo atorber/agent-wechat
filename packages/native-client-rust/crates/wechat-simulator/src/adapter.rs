@@ -443,6 +443,26 @@ impl Upstream for SimulatorUpstream {
             returned_client_id_matches: true,
         })
     }
+    fn send_pat(
+        &self,
+        state: &mut AccountState,
+        chat: &str,
+        patted: &str,
+        client_id: &str,
+    ) -> Result<wechat_protocol::pat::SendPatResponse> {
+        let reply: PatReply = self.rpc(&Request::SendPat {
+            session: self.session(state)?,
+            chat: chat.into(),
+            patted: patted.into(),
+            client_id: client_id.into(),
+        })?;
+        Ok(wechat_protocol::pat::SendPatResponse {
+            service_code: if reply.accepted { 0 } else { -1 },
+            accepted: reply.accepted,
+            sysmsg: reply.sysmsg,
+            server_message_id: reply.server_id,
+        })
+    }
     fn send_location(
         &self,
         state: &mut AccountState,
@@ -490,6 +510,17 @@ impl Upstream for SimulatorUpstream {
             server_message_id: reply.server_id,
             client_id_matches: Some(true),
         })
+    }
+    fn send_app_msg_with_source(
+        &self,
+        state: &mut AccountState,
+        params: &wechat_protocol::forward::AppMsgSendParams,
+        _msg_source: Option<&str>,
+    ) -> Result<(wechat_protocol::media_send::MediaSendResult, Option<u32>)> {
+        // The simulator stores the message at the client's time, so that is its server time.
+        let result = self.send_app_msg(state, params)?;
+        let accepted = result.status == wechat_protocol::media_send::SendStatus::ServerAccepted;
+        Ok((result, accepted.then_some(params.created_at)))
     }
     fn push_connection(&self, state: &AccountState) -> Result<Box<dyn PushConnection>> {
         Ok(Box::new(SimulatorPush {

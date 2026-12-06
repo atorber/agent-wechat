@@ -20,6 +20,8 @@ export function contactCardLabel(cardKind: Extract<MessageSummary, { kind: "cont
       return t("messageSummary.customerSupportCard");
     case "photo_account":
       return t("messageSummary.photoAccountCard");
+    case "channels":
+      return t("messageSummary.channelsContactCard");
     default:
       return t("messageSummary.contactCard");
   }
@@ -141,6 +143,7 @@ const KNOWN_SUMMARY_KINDS = new Set<string>([
   "location_sharing",
   "file_upload",
   "group_announcement",
+  "group_note",
 ]);
 
 export function isKnownSummaryKind(summary: MessageSummary | null | undefined): summary is MessageSummary {
@@ -175,9 +178,12 @@ export function formatSummaryPreview(summary: MessageSummary, direction?: string
     case "location_sharing":
       return bracket(t("messageSummary.locationSharing"), summary.title);
     case "file_upload":
-      return bracket(t("messageSummary.fileUpload"), summary.filename);
+      // As in WeChat, a file still uploading previews like the file it becomes.
+      return bracket(t("threadPreview.labelFile"), summary.filename);
     case "group_announcement":
       return bracket(t("messageSummary.groupAnnouncement"), summary.text);
+    case "group_note":
+      return bracket(t("messageSummary.groupNote"), summary.title);
     default:
       return t("threadPreview.unsupportedMessage");
   }

@@ -1333,6 +1333,11 @@
             "const": "photo_account",
             "description": "Photo Account contact card.",
             "type": "string"
+          },
+          {
+            "const": "channels",
+            "description": "Channels (视频号) account card (type 49, subtype 50).",
+            "type": "string"
           }
         ]
       },
@@ -1916,6 +1921,85 @@
         },
         "required": [
           "key"
+        ],
+        "type": "object"
+      },
+      "GroupNoteEntry": {
+        "description": "One entry of a Group Note.",
+        "properties": {
+          "createdAt": {
+            "description": "When the entry was added, as an RFC 3339 time. Omitted when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "senderId": {
+            "description": "Account ID of the member who added the entry. Omitted when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "Entry text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "GroupNoteSendRequest": {
+        "additionalProperties": false,
+        "description": "Start a Group Note (接龙) or add your entry to one.",
+        "properties": {
+          "extra": {
+            "description": "Additional text shown after the entries of a new note. Refused when joining: the\nnote's existing text is kept.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "description": "Example line for entries of a new note. Refused when joining.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "joinMessageId": {
+            "description": "Group Note to add your entry to. The newest copy with the same note ID is used.\nLeave out to start a new note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "const": "group_note",
+            "type": "string"
+          },
+          "text": {
+            "description": "Your entry. One line.",
+            "type": "string"
+          },
+          "threadId": {
+            "description": "ID of the group.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Title of a new note. Required when starting one; refused when joining.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "threadId",
+          "text"
         ],
         "type": "object"
       },
@@ -3093,7 +3177,7 @@
         "description": "Structured read-only summary for a rich message type.",
         "oneOf": [
           {
-            "description": "Shared contact card (personal, Official Account, WeCom, Customer Support or Photo Account).",
+            "description": "Shared contact card (personal, Official Account, WeCom, Customer Support, Photo Account or Channels).",
             "properties": {
               "alias": {
                 "description": "Public WeChat alias carried on the card. Omitted when absent.",
@@ -3477,7 +3561,7 @@
             "type": "object"
           },
           {
-            "description": "Passive file-upload placeholder notice (type 49, subtype 74).",
+            "description": "Upload notice the sender's client posts while it uploads a file (type 49, subtype 74, or\nits variant 131). The file that follows replaces it: the same message ID becomes the file.",
             "properties": {
               "filename": {
                 "description": "Supplied filename when present.",
@@ -3489,6 +3573,15 @@
               "kind": {
                 "const": "file_upload",
                 "type": "string"
+              },
+              "size": {
+                "description": "Size in bytes of the file being uploaded, from the notice. Omitted when absent.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -3511,6 +3604,100 @@
             "required": [
               "kind",
               "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Group Note (接龙) with its entries (type 49, subtype 53).",
+            "properties": {
+              "authorId": {
+                "description": "Account ID of the member who started the note. Omitted when absent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "entries": {
+                "description": "Entries in order, at most 200. Empty in a chat's `lastMessage`.",
+                "items": {
+                  "$ref": "#/components/schemas/GroupNoteEntry"
+                },
+                "type": "array"
+              },
+              "extra": {
+                "description": "Additional text after the entries. Omitted when absent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "format": {
+                "description": "Example line for entries, such as `name - note`. Omitted when absent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "group_note",
+                "type": "string"
+              },
+              "noteId": {
+                "description": "Identity shared by every copy of the same Group Note in this chat.",
+                "type": "string"
+              },
+              "title": {
+                "description": "Title the author gave the note. Omitted when absent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "noteId",
+              "entries"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Pat line (拍一拍; type 49, subtype 62).",
+            "properties": {
+              "fromId": {
+                "description": "Account ID of the member who patted.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "pat",
+                "type": "string"
+              },
+              "pattedId": {
+                "description": "Account ID of the member who was patted.",
+                "type": "string"
+              },
+              "suffix": {
+                "description": "The patted member's pat suffix, when the server supplies one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "targetsSelf": {
+                "description": "True when this account was patted.",
+                "type": "boolean"
+              },
+              "template": {
+                "description": "The server's sentence with `${id}` placeholders. `body` holds it\nfilled in with current names.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "fromId",
+              "pattedId",
+              "targetsSelf",
+              "template"
             ],
             "type": "object"
           }
@@ -4855,7 +5042,7 @@
                 "type": "null"
               }
             ],
-            "description": "Structured read-only summary for supported rich message types. Currently emitted for basic\ncontact cards (`42`) and passive notices (`49/17`, `49/74`, `49/87`); additional variants\nin `MessageSummary` are reserved for follow-up parsers. Omitted for other messages."
+            "description": "Structured read-only summary for supported rich message types: contact cards (`42`,\n`49/50`), passive notices (`49/17`, `49/74`, `49/87`) and group notes (`49/53`). Omitted\nfor other messages."
           },
           "threadId": {
             "description": "ID of the chat the message is in.",
@@ -5779,6 +5966,37 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "PatSendRequest": {
+        "additionalProperties": false,
+        "description": "Pat a member of a chat (拍一拍).",
+        "properties": {
+          "kind": {
+            "const": "pat",
+            "type": "string"
+          },
+          "referenceMessageId": {
+            "description": "Saved message whose sender you are patting, as when you right-click\nits avatar. Defaults to that member's latest message in the chat.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "description": "ID of the chat.",
+            "type": "string"
+          },
+          "userId": {
+            "description": "Account ID of the member to pat. Your own ID pats yourself.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "threadId",
+          "userId"
+        ],
         "type": "object"
       },
       "PeerApplication": {
@@ -7391,6 +7609,187 @@
         "summary": "Change an account alias or whether it connects automatically when the daemon starts.",
         "tags": [
           "accounts"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/account-operations/{id}": {
+      "delete": {
+        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
+        "operationId": "cancelAccountOperation",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Account operation ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Ask an account operation to stop.",
+        "tags": [
+          "accounts"
+        ],
+        "x-agent-wechat-scope": "depends on the request",
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      },
+      "get": {
+        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
+        "operationId": "getAccountOperation",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Account operation ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Show the state and result of an account operation: a sign-in or sign-out, sync, metadata refresh, recall, forward, contact or group change, or media writeback repair.",
+        "tags": [
+          "accounts"
+        ],
+        "x-agent-wechat-scope": "depends on the request",
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/account-operations/{id}/qr": {
+      "get": {
+        "operationId": "getAccountOperationQr",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Account operation ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "qrQuery",
+            "schema": {
+              "$ref": "#/components/schemas/QrQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "login"
+            ]
+          }
+        ],
+        "summary": "Get the current QR code of a login operation as a PNG image.",
+        "tags": [
+          "auth"
         ]
       }
     },
@@ -10997,6 +11396,7 @@
     },
     "/v1/accounts/{a}/jobs/{id}": {
       "get": {
+        "deprecated": true,
         "description": "Scope: Needs media or send, then the job kind decides: send, sticker_saved and sticker_pack jobs need send; other jobs need media.",
         "operationId": "getJob",
         "parameters": [
@@ -11010,7 +11410,7 @@
             }
           },
           {
-            "description": "Job ID.",
+            "description": "Media job ID, starting with `job_`.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -11023,8 +11423,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {},
-                "x-agent-wechat-untyped": true
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
               }
             },
             "description": "Success."
@@ -11041,7 +11442,7 @@
             "bearer": []
           }
         ],
-        "summary": "Show the state of a media or send job.",
+        "summary": "Deprecated alias of GET /v1/accounts/{a}/media-jobs/{id}. Show the state of a media job: a send with an attachment, an attachment download or sticker work.",
         "tags": [
           "media"
         ],
@@ -11055,6 +11456,7 @@
     },
     "/v1/accounts/{a}/jobs/{id}/cancel": {
       "post": {
+        "deprecated": true,
         "description": "Scope: Needs media or send, then the job kind decides: send, sticker_saved and sticker_pack jobs need send; other jobs need media.",
         "operationId": "cancelJob",
         "parameters": [
@@ -11068,7 +11470,7 @@
             }
           },
           {
-            "description": "Job ID.",
+            "description": "Media job ID, starting with `job_`.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -11081,8 +11483,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {},
-                "x-agent-wechat-untyped": true
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
               }
             },
             "description": "Success."
@@ -11099,7 +11502,7 @@
             "bearer": []
           }
         ],
-        "summary": "Ask a media or send job to stop.",
+        "summary": "Deprecated alias of POST /v1/accounts/{a}/media-jobs/{id}/cancel. Ask a media job to stop.",
         "tags": [
           "media"
         ],
@@ -11113,6 +11516,7 @@
     },
     "/v1/accounts/{a}/jobs/{id}/retry": {
       "post": {
+        "deprecated": true,
         "description": "Scope: Needs media or send, then the job kind decides: send, sticker_saved and sticker_pack jobs need send; other jobs need media.",
         "operationId": "retryJob",
         "parameters": [
@@ -11126,7 +11530,7 @@
             }
           },
           {
-            "description": "Job ID.",
+            "description": "Media job ID, starting with `job_`.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -11149,8 +11553,9 @@
           "202": {
             "content": {
               "application/json": {
-                "schema": {},
-                "x-agent-wechat-untyped": true
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
               }
             },
             "description": "Accepted. The work continues in the background."
@@ -11167,7 +11572,7 @@
             "bearer": []
           }
         ],
-        "summary": "Retry a failed job from the start. The body is optional and cannot ask to reuse a finished upload.",
+        "summary": "Deprecated alias of POST /v1/accounts/{a}/media-jobs/{id}/retry. Retry a failed media job from the start. The body is optional and cannot ask to reuse a finished upload.",
         "tags": [
           "media"
         ],
@@ -11181,6 +11586,7 @@
     },
     "/v1/accounts/{a}/jobs/{id}/retry-completed-upload": {
       "post": {
+        "deprecated": true,
         "operationId": "retryJobCompletedUpload",
         "parameters": [
           {
@@ -11193,7 +11599,7 @@
             }
           },
           {
-            "description": "Job ID.",
+            "description": "Media job ID, starting with `job_`.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -11216,8 +11622,9 @@
           "202": {
             "content": {
               "application/json": {
-                "schema": {},
-                "x-agent-wechat-untyped": true
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
               }
             },
             "description": "Accepted. The work continues in the background."
@@ -11236,7 +11643,7 @@
             ]
           }
         ],
-        "summary": "Retry a send job but reuse the upload that already finished. The body must set reuseCompletedUpload to true.",
+        "summary": "Deprecated alias of POST /v1/accounts/{a}/media-jobs/{id}/retry-completed-upload. Retry a media send job but reuse the upload that already finished. The body must set reuseCompletedUpload to true.",
         "tags": [
           "media"
         ],
@@ -11308,6 +11715,267 @@
         "x-agent-wechat-sdk-response": [
           {
             "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/media-jobs/{id}": {
+      "get": {
+        "description": "Scope: Needs media or send, then the job kind decides: send, sticker_saved and sticker_pack jobs need send; other jobs need media.",
+        "operationId": "getMediaJob",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Media job ID, starting with `job_`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Show the state of a media job: a send with an attachment, an attachment download or sticker work.",
+        "tags": [
+          "media"
+        ],
+        "x-agent-wechat-scope": "depends on the request",
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/MediaJob"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/media-jobs/{id}/cancel": {
+      "post": {
+        "description": "Scope: Needs media or send, then the job kind decides: send, sticker_saved and sticker_pack jobs need send; other jobs need media.",
+        "operationId": "cancelMediaJob",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Media job ID, starting with `job_`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Ask a media job to stop.",
+        "tags": [
+          "media"
+        ],
+        "x-agent-wechat-scope": "depends on the request",
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/MediaJob"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/media-jobs/{id}/retry": {
+      "post": {
+        "description": "Scope: Needs media or send, then the job kind decides: send, sticker_saved and sticker_pack jobs need send; other jobs need media.",
+        "operationId": "retryMediaJob",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Media job ID, starting with `job_`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeMediaJobRetryRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Retry a failed media job from the start. The body is optional and cannot ask to reuse a finished upload.",
+        "tags": [
+          "media"
+        ],
+        "x-agent-wechat-scope": "depends on the request",
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/MediaJob"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/media-jobs/{id}/retry-completed-upload": {
+      "post": {
+        "operationId": "retryMediaJobCompletedUpload",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Media job ID, starting with `job_`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeMediaJobRetryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJob"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Retry a media send job but reuse the upload that already finished. The body must set reuseCompletedUpload to true.",
+        "tags": [
+          "media"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/NativeMediaJobRetryRequest"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/MediaJob"
           }
         ]
       }
@@ -12156,6 +12824,7 @@
     },
     "/v1/accounts/{a}/operations/{id}": {
       "delete": {
+        "deprecated": true,
         "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
         "operationId": "cancelOperation",
         "parameters": [
@@ -12169,7 +12838,7 @@
             }
           },
           {
-            "description": "Operation ID.",
+            "description": "Account operation ID.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -12201,7 +12870,7 @@
             "bearer": []
           }
         ],
-        "summary": "Ask a background operation to stop.",
+        "summary": "Deprecated alias of DELETE /v1/accounts/{a}/account-operations/{id}. Ask an account operation to stop.",
         "tags": [
           "accounts"
         ],
@@ -12213,6 +12882,7 @@
         ]
       },
       "get": {
+        "deprecated": true,
         "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
         "operationId": "getOperation",
         "parameters": [
@@ -12226,7 +12896,7 @@
             }
           },
           {
-            "description": "Operation ID.",
+            "description": "Account operation ID.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -12258,7 +12928,7 @@
             "bearer": []
           }
         ],
-        "summary": "Show the state and result of a background operation.",
+        "summary": "Deprecated alias of GET /v1/accounts/{a}/account-operations/{id}. Show the state and result of an account operation: a sign-in or sign-out, sync, metadata refresh, recall, forward, contact or group change, or media writeback repair.",
         "tags": [
           "accounts"
         ],
@@ -12272,6 +12942,7 @@
     },
     "/v1/accounts/{a}/operations/{id}/qr": {
       "get": {
+        "deprecated": true,
         "operationId": "getOperationQr",
         "parameters": [
           {
@@ -12284,7 +12955,7 @@
             }
           },
           {
-            "description": "Operation ID.",
+            "description": "Account operation ID.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -12329,7 +13000,7 @@
             ]
           }
         ],
-        "summary": "Get the current QR code of a login operation as a PNG image.",
+        "summary": "Deprecated alias of GET /v1/accounts/{a}/account-operations/{id}/qr. Get the current QR code of a login operation as a PNG image.",
         "tags": [
           "auth"
         ]
@@ -12485,7 +13156,7 @@
     },
     "/v1/accounts/{a}/sends": {
       "post": {
-        "description": "Scope: send, plus read when a text send quotes a message.",
+        "description": "Scope: send, plus read when a text send quotes a message or a Group Note is sent.",
         "operationId": "createSend",
         "parameters": [
           {
@@ -12542,7 +13213,7 @@
             ]
           }
         ],
-        "summary": "Send text, a share card, a contact card, staged media or a stable sticker reference. The body shape follows its kind; the same Idempotency-Key returns the original send.",
+        "summary": "Send text, a share card, a contact card, staged media, a stable sticker reference, a Group Note entry or a pat. The body shape follows its kind; the same Idempotency-Key returns the original send.",
         "tags": [
           "messages"
         ],
@@ -12562,6 +13233,12 @@
           },
           {
             "$ref": "#/components/schemas/StickerSendRequest"
+          },
+          {
+            "$ref": "#/components/schemas/GroupNoteSendRequest"
+          },
+          {
+            "$ref": "#/components/schemas/PatSendRequest"
           }
         ],
         "x-agent-wechat-sdk-response": [

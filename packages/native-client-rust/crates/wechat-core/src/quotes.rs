@@ -131,9 +131,15 @@ pub(crate) fn app_message_with_context(
     if subtype <= 0 {
         return None;
     }
+    // A Group Note's title holds its whole list, so it may be much longer than other titles.
+    let title_limit = if subtype == crate::group_notes::SUBTYPE {
+        crate::group_notes::MAX_TITLE_BYTES
+    } else {
+        16384
+    };
     let title = child(app, "title")
         .and_then(leaf)
-        .filter(|s| s.len() <= 16384 && !s.contains('\0'));
+        .filter(|s| s.len() <= title_limit && !s.contains('\0'));
     let summary = crate::message_summary::parse_app_notice_summary(app, subtype, title.as_deref())
         .or_else(|| {
             crate::message_summary::parse_extended_app_summary(
@@ -144,9 +150,11 @@ pub(crate) fn app_message_with_context(
                 outgoing,
                 is_group,
             )
-        });
+        })
+        .or_else(|| crate::pats::summary(app, subtype, own));
     let text = match subtype {
-        1 | 57 => title.clone(),
+        // A Group Note's text is its title, whether or not its note data parses.
+        1 | 57 | crate::group_notes::SUBTYPE | crate::pats::PAT_APP_SUBTYPE => title.clone(),
         19 => forwarded_summary(app),
         _ => summary.as_ref().map(|item| item.fallback_body()),
     };
@@ -291,7 +299,14 @@ pub(crate) fn embedded_quote(app: &AppMessage, own: Option<&str>) -> Option<Valu
         .as_ref()
         .and_then(|card| (card.subtype != 17).then(|| card.summary.clone()).flatten());
     let embedded_summary = non_app_summary.or(app_summary);
-    let text = if let Some(summary) = &embedded_summary {
+    // A quoted Group Note shows its stored text, as the original message does.
+    let note_text = card
+        .as_ref()
+        .filter(|card| card.subtype == crate::group_notes::SUBTYPE)
+        .and_then(|card| card.text.clone());
+    let text = if let Some(text) = note_text {
+        Some(text)
+    } else if let Some(summary) = &embedded_summary {
         Some(summary.fallback_body())
     } else if *kind == 48 {
         embedded_content(app)
@@ -541,7 +556,7 @@ mod tests {
     #[test]
     fn upload_notice_and_announcement_use_plain_fields_and_embedded_quotes() {
         for (subtype, xml, expected) in [
-            (74, "<msg><appmsg><type>74</type><title>report.pdf</title><appattach><status>0</status><fileuploadtoken>private-token</fileuploadtoken></appattach></appmsg></msg>", "[File upload notice]\nreport.pdf"),
+            (74, "<msg><appmsg><type>74</type><title>report.pdf</title><appattach><status>0</status><fileuploadtoken>private-token</fileuploadtoken></appattach></appmsg></msg>", "[File uploading] report.pdf"),
             (87, "<msg><appmsg><type>87</type><announcement><![CDATA[<script>private editor document</script>]]></announcement><textannouncement>Group &amp; announcement</textannouncement><xmlpuretext>1</xmlpuretext></appmsg></msg>", "[Group announcement]\nGroup & announcement"),
         ] {
             let app = app_message(xml).unwrap();

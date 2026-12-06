@@ -3,6 +3,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use wechat_protocol::media::{
     MediaDescriptor, MediaQuality, PreparedUpload, UploadedImage, UploadedMedia, UploadedVideo,
 };
+#[path = "app_message_fixtures.rs"]
+mod app_message_fixtures;
 #[path = "chat_history_fixture.rs"]
 mod chat_history;
 
@@ -222,6 +224,13 @@ fn save_object(
     )?;
     Ok(())
 }
+#[path = "upload_engine.rs"]
+mod upload;
+
+/// The simulator's file fixture, also announced by `file_upload_notice`.
+const FILE_NAME: &str = "simulator-note.txt";
+const FILE_BYTES: &[u8] = b"A file from the local AgentWechat simulator.\n";
+
 pub(super) fn receive(
     db: &mut Connection,
     account: &str,
@@ -231,14 +240,29 @@ pub(super) fn receive(
 ) -> Result<()> {
     validate_destination(db, account, peer)?;
     let envelope = group_envelope(db, account, peer, sender)?;
+    let app_fixture =
+        serde_json::from_value::<app_message_fixtures::Fixture>(Value::String(kind.into())).ok();
     ensure!(
-        ["image", "file", "video", "voice", "sticker", "chat_history"].contains(&kind),
+        [
+            "image",
+            "file",
+            "video",
+            "voice",
+            "sticker",
+            "chat_history",
+            "file_upload_notice",
+            "uploaded_file",
+        ]
+        .contains(&kind)
+            || app_fixture.is_some(),
         "unsupported_simulator_media"
     );
     seed(db, account)?;
     let tx = db.transaction()?;
     let image = image_bytes()?;
-    let (message_type, xml, voice) = if kind == "chat_history" {
+    let (message_type, xml, voice) = if let Some(fixture) = app_fixture {
+        (49, fixture.xml(sender.unwrap_or(peer)), None)
+    } else if kind == "chat_history" {
         (
             49,
             chat_history::message_xml(&tx, account, peer, sender.unwrap_or(peer))?,
@@ -256,6 +280,9 @@ pub(super) fn receive(
             ),
             None,
         )
+    } else if kind == "file_upload_notice" {
+        let xml = upload::notice_xml(sender.unwrap_or(peer), FILE_NAME, FILE_BYTES.len());
+        (49, xml, None)
     } else if kind == "voice" {
         let pcm: Vec<i16> = (0..16000)
             .map(|n| ((n as f32 * 440.0 * std::f32::consts::TAU / 16000.0).sin() * 1800.0) as i16)
@@ -274,11 +301,7 @@ pub(super) fn receive(
                 MediaQuality::Video,
                 "simulator-video.mp4",
             ),
-            _ => (
-                b"A file from the local AgentWechat simulator.\n".to_vec(),
-                MediaQuality::File,
-                "simulator-note.txt",
-            ),
+            _ => (FILE_BYTES.to_vec(), MediaQuality::File, FILE_NAME),
         };
         let material = format!(
             "{:x}",
@@ -320,10 +343,12 @@ pub(super) fn receive(
                 )?,
             )
         } else {
-            (
-                49,
-                wechat_protocol::media_send::local_file_xml(peer, &primary)?,
-            )
+            let xml = wechat_protocol::media_send::local_file_xml(peer, &primary)?;
+            if kind == "uploaded_file" {
+                (49, upload::name_notice(&tx, account, peer, &xml)?)
+            } else {
+                (49, xml)
+            }
         };
         (message_type, xml, None)
     };
@@ -342,6 +367,9 @@ pub(super) fn receive(
             "INSERT INTO voice_objects VALUES(?1,?2,?3)",
             params![account, server, bytes],
         )?;
+    }
+    if kind == "file_upload_notice" {
+        upload::remember_notice(&tx, account, peer, &server)?;
     }
     append(&tx, account, &command)?;
     notify(&tx, account, 1)?;

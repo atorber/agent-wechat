@@ -37,13 +37,17 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("forward_not_found", StatusCode::NOT_FOUND),
     ("forward_payload_too_large", StatusCode::PAYLOAD_TOO_LARGE),
     ("forward_source_thread_mismatch", StatusCode::BAD_REQUEST),
+    ("group_note_send_pending", StatusCode::CONFLICT),
+    ("group_note_unavailable", StatusCode::NOT_FOUND),
     ("invalid_contact_card_request", StatusCode::BAD_REQUEST),
     ("invalid_contact_idempotency_key", StatusCode::BAD_REQUEST),
     ("invalid_contact_input", StatusCode::BAD_REQUEST),
     ("invalid_contact_request_id", StatusCode::BAD_REQUEST),
     ("invalid_contact_snapshot", StatusCode::CONFLICT),
     ("invalid_forward_request", StatusCode::BAD_REQUEST),
+    ("invalid_group_note_request", StatusCode::BAD_REQUEST),
     ("invalid_language", StatusCode::BAD_REQUEST),
+    ("invalid_pat_request", StatusCode::BAD_REQUEST),
     ("invalid_recipient_reference", StatusCode::BAD_REQUEST),
     ("invalid_sticker_download", StatusCode::BAD_REQUEST),
     ("invalid_sticker_id", StatusCode::BAD_REQUEST),
@@ -56,6 +60,7 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     // "no rows" rule below, such as `GET /threads/{id}` for an unknown chat.
     ("not_found", StatusCode::NOT_FOUND),
     ("one_contact_change_per_request", StatusCode::BAD_REQUEST),
+    ("pat_reference_unavailable", StatusCode::CONFLICT),
     ("source_size_limit", StatusCode::PAYLOAD_TOO_LARGE),
     ("stale_contact_privacy", StatusCode::PRECONDITION_FAILED),
     ("stale_contact_request", StatusCode::PRECONDITION_FAILED),
@@ -138,6 +143,8 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
 /// mismatch through the broad fallback.
 const BY_ANY_CAUSE: &[&str] = &[
     "chat_history_item_required",
+    // An upload notice's file is still being uploaded by its sender.
+    "file_upload_pending",
     "unsupported_application_media",
     "unsupported_attachment_encryption",
     "unsupported_attachment_transport",

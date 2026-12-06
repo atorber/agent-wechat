@@ -18,6 +18,7 @@
 // exists to check behavior, such as a retry or a sync, never for one whose point is how
 // a state looks.
 import { ACCOUNT, SPARE } from "./accounts.mjs";
+import { appMessageScenes } from "./app-message-scenes.mjs";
 import { CRASHED_HUB_SETTINGS, LEFTOVER_HUB_SETTINGS, OFFICIAL_CONFLICT_HUB_SETTINGS, STOPPED_HUB_SETTINGS, desktopBridge } from "./desktop.mjs";
 import { readFile } from "node:fs/promises";
 import { callScenes, encodeWxcmJpeg, prepareCallScene } from "./call-scenes.mjs";
@@ -25,7 +26,9 @@ import { chatHistoryScenes } from "./chat-history-scenes.mjs";
 import { contactCardScenes } from "./contact-card-scenes.mjs";
 import { contactScenes } from "./contact-scenes.mjs";
 import { downloadScenes } from "./download-scenes.mjs";
+import { fileUploadScenes } from "./file-upload-scenes.mjs";
 import { FIXED_TIME, row, standardWorld, viewports } from "./shared.mjs";
+import { patScenes } from "./pat-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
 
 export { FIXED_TIME, encodeWxcmJpeg, prepareCallScene, standardWorld, viewports };
@@ -84,7 +87,9 @@ async function holdSends(page, states) {
     sends.push({ media: "kind" in route.request().postDataJSON(), state: states.shift() ?? {} });
     return route.fulfill({ status: 202, json: reply(String(sends.length - 1)) });
   });
-  await page.route(/\/v1\/accounts\/[^/]+\/(jobs|sends)\/\d+$/, (route) =>
+  // The client polls media jobs at `media-jobs`; an unanswered poll would reach the simulator,
+  // which doesn't know these IDs and answers not_found.
+  await page.route(/\/v1\/accounts\/[^/]+\/(media-jobs|sends)\/\d+$/, (route) =>
     route.fulfill({ json: reply(new URL(route.request().url()).pathname.split("/").at(-1)) }),
   );
 }
@@ -942,7 +947,7 @@ export const scenes = [
     name: "message-summaries",
     route: "chat",
     description:
-      "Typed read-only message summary cards (payments, contact cards, call records, Mini Program, note, Channels Live, notices) with localized thread and quote previews.",
+      "Typed read-only message summary cards (payments, contact cards, call records, Mini Program, note, Channels Live, notices, a file still uploading) with localized thread and quote previews.",
     viewports: ["desktop", "narrow"],
     setup: standardWorld,
     target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
@@ -1073,6 +1078,15 @@ export const scenes = [
           },
         },
         {
+          id: "scene-sum-file-upload",
+          type: 49,
+          appMessageType: 74,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[File uploading] site-backup.zip",
+          summary: { kind: "file_upload", filename: "site-backup.zip", size: 222_927_667 },
+        },
+        {
           id: "scene-sum-quote",
           type: 49,
           appMessageType: 57,
@@ -1136,6 +1150,7 @@ export const scenes = [
       await expect(page.locator(".summary-redpacket")).toHaveCount(1);
       await expect(page.locator(".summary-contact-card")).toHaveCount(3);
       await expect(page.locator(".summary-call")).toHaveCount(2);
+      await expect(page.locator(".summary-file-upload")).toHaveText(/site-backup\.zip212\.6 MB · Uploading…/);
       const cardAvatarBox = await page
         .locator(".summary-contact-card .summary-contact-avatar")
         .first()
@@ -1302,5 +1317,8 @@ export const scenes = [
     },
   },
   ...downloadScenes,
+  ...fileUploadScenes,
   ...chatHistoryScenes,
+  ...appMessageScenes,
+  ...patScenes,
 ];

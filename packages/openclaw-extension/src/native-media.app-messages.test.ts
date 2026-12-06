@@ -36,7 +36,7 @@ test("application text shares and their quotes need no media lookup and obey rec
 });
 test("upload notices and plain announcements need no attachment transfer", async () => {
   for (const appMessageType of [74, 87]) {
-    const body = appMessageType === 74 ? "[File upload notice]\nreport.pdf" : "[Group announcement]\nAnnouncement";
+    const body = appMessageType === 74 ? "[File uploading] report.pdf" : "[Group announcement]\nAnnouncement";
     const input = { ...message, type: 49, appMessageType, body };
     const result = await prepareNativeAttachment({ client: {} as NativeWeChatClient, account, message: input, core: {} });
     assert.equal(result.body, body);
@@ -238,6 +238,47 @@ test("forwarded bundles render stored text and unsupported cards never enter the
   assert.equal(empty40.pending, false);
   assert.equal(empty40.attachment, undefined);
   assert.match(empty40.body, /Unsupported WeChat app message subtype 40/);
+});
+
+test("shared stickers (49/8) reach the model as an image, like a sticker message", async () => {
+  const requested: string[] = [];
+  const fake = {
+    mediaAssets: async (_account: string, id: string) => {
+      requested.push(id);
+      return { items: [asset({ kind: "sticker" })] };
+    },
+    mediaContent: async () => ({ bytes, contentType: "image/gif", etag: null, contentRange: null, sourceSha256: null, status: 200 }),
+  } satisfies Partial<Pick<NativeWeChatClient, "mediaAssets" | "mediaContent">>;
+  const client = fake as unknown as NativeWeChatClient;
+  const result = await prepareNativeAttachment({
+    client,
+    account,
+    message: { ...message, type: 49, appMessageType: 8, body: null },
+    core: { channel: { media: { saveMediaBuffer: async () => ({ path: "/managed/shared-sticker.gif" }) } } },
+  });
+  // The daemon reads the sticker from the stored card under the message's own ID.
+  assert.deepEqual(requested, ["m"]);
+  assert.equal(result.pending, false);
+  assert.equal(result.attachment?.kind, "image");
+  assert.equal(result.attachment?.status, "ready");
+  assert.equal(result.suppliedAssets?.[0].role, "model_image");
+  assert.doesNotMatch(result.body, /Unsupported/);
+  // A card whose sticker the daemon can't plan is an unavailable image, not a failed turn.
+  const unplanned = {
+    mediaAssets: async () => {
+      throw new NativeApiError(409, "unsupported_application_media", false);
+    },
+  } satisfies Partial<Pick<NativeWeChatClient, "mediaAssets">>;
+  const unavailable = await prepareNativeAttachment({
+    client: unplanned as unknown as NativeWeChatClient,
+    account,
+    message: { ...message, type: 49, appMessageType: 8, body: null },
+    core: {},
+  });
+  assert.equal(unavailable.pending, false);
+  assert.equal(unavailable.attachment?.kind, "image");
+  assert.equal(unavailable.attachment?.status, "unsupported");
+  assert.equal(unavailable.reason, "unsupported_application_media");
 });
 
 const linkMessage = {

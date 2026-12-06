@@ -1,6 +1,7 @@
 //! Account coordination, durable intents and profile application barriers.
 mod account_lock;
 mod account_network;
+pub mod app_subtypes;
 mod async_bridge;
 mod business_contacts;
 pub mod call_types;
@@ -23,6 +24,9 @@ mod forward_handle;
 pub use forward_handle::ForwardAccount;
 mod forwarded;
 mod group_handle;
+mod group_note_send;
+pub use group_note_send::GroupNoteSendRequest;
+mod group_notes;
 pub use group_handle::GroupAccount;
 mod loop_counts;
 pub use loop_counts::{LoopGuard, LoopKind, LoopSnapshot};
@@ -33,10 +37,12 @@ pub use locations::{LocationCard, LocationCoordinateSystem};
 mod media;
 mod media_handle;
 pub use media_handle::MediaAccount;
+mod message_enrichment;
 mod message_summary;
+mod message_summary_text;
 pub use message_summary::{
-    CallMedia, CallOutcome, ChannelsLiveStatus, ContactCardKind, MessageSummary, RedPacketScene,
-    RedPacketStatus, SplitBillInvolvement, TransferStatus,
+    CallMedia, CallOutcome, ChannelsLiveStatus, ContactCardKind, GroupNoteEntry, MessageSummary,
+    RedPacketScene, RedPacketStatus, SplitBillInvolvement, TransferStatus,
 };
 mod mention_send;
 pub use mention_send::{TextMentionPosition, TextMentions};
@@ -44,6 +50,8 @@ pub mod media_types;
 #[cfg(test)]
 mod native_compat_tests;
 mod pagination;
+mod pats;
+pub use pats::PatSendRequest;
 mod payments;
 mod peer_classification;
 #[cfg(test)]
@@ -72,6 +80,7 @@ pub use sticker_types::*;
 mod recall_evidence;
 mod recalls;
 mod thread_summaries;
+mod upload_notices;
 pub use media_types::*;
 mod runtime;
 pub mod upstream;

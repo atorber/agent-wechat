@@ -26,9 +26,31 @@ export const WECHAT_APP_SUBTYPE = {
   FILE: 6,
   STICKER: 8,
   CHAT_HISTORY: 19,
+  CHANNELS_CARD: 50,
   CHANNELS_VIDEO: 51,
+  GROUP_NOTE: 53,
   QUOTE_REPLY: 57,
+  /** A pat line (拍一拍), shown as a centred system line. */
+  PAT: 62,
+  /** The notice a sender's client posts while it uploads a file. */
+  FILE_UPLOAD_NOTICE: 74,
+  /** The other file form. No sample of it has been seen on the desktop platforms. */
+  FILE_VARIANT: 130,
+  /** The other upload-notice form. No sample of it has been seen on the desktop platforms. */
+  FILE_UPLOAD_NOTICE_VARIANT: 131,
+  TRANSFER: 2000,
+  /** A red packet or a group split bill. */
+  RED_PACKET: 2001,
+  /** A Relative Card (亲属卡) record, which the desktop client doesn't open. */
+  RELATIVE_CARD: 2002,
+  /** Another transfer record form, which the desktop client doesn't open. */
+  TRANSFER_VARIANT: 2011,
 } as const;
+
+/** Whether a stored message is a pat line (type 49, subtype 62). */
+export function isPatMessage(message: Pick<NativeMessage, "type" | "appMessageType">): boolean {
+  return message.type === WECHAT_MESSAGE_TYPE.APP && message.appMessageType === WECHAT_APP_SUBTYPE.PAT;
+}
 
 /** Whether a WeChat message type code represents a system notice (`>= 10000`). */
 export function isSystemMessageType(type: number): boolean {
@@ -44,3 +66,11 @@ export function isDownloadableMessage(message: Pick<NativeMessage, "type" | "rec
   if (message.recall) return false;
   return !isSystemMessageType(message.type);
 }
+
+/** Why a saved message changed, sent as `change` in the data of a `message.updated` event. */
+export const NATIVE_MESSAGE_CHANGE = {
+  /** An upload notice became the file it announced; the message ID stays the same. */
+  FILE_UPLOAD_COMPLETED: "file_upload_completed",
+  /** An upload notice was deleted because its file was already saved or recalled; the message no longer exists. */
+  FILE_UPLOAD_REMOVED: "file_upload_removed",
+} as const;

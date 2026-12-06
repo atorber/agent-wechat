@@ -386,6 +386,37 @@ pub trait Upstream: Send + Sync {
             }
         )
     }
+    /// Send one app message with AppMsg field 12 (msgsource), as a Group Note is sent, and
+    /// return the result with the server create time of an accepted message.
+    fn send_app_msg_with_source(
+        &self,
+        _state: &mut AccountState,
+        _params: &wechat_protocol::forward::AppMsgSendParams,
+        _msg_source: Option<&str>,
+    ) -> Result<(MediaSendResult, Option<u32>)> {
+        bail!(
+            "{}",
+            if self.kind() == UpstreamKind::Simulator {
+                "unsupported_simulator_operation"
+            } else {
+                "account_runtime_required"
+            }
+        )
+    }
+    /// Send one pat (CGI 849). A lost reply is an uncertain outcome.
+    fn send_pat(
+        &self,
+        _state: &mut AccountState,
+        _chat: &str,
+        _patted: &str,
+        _client_id: &str,
+    ) -> Result<wechat_protocol::pat::SendPatResponse> {
+        bail!(if self.kind() == UpstreamKind::Simulator {
+            codes::UNSUPPORTED_SIMULATOR_OPERATION
+        } else {
+            codes::ACCOUNT_RUNTIME_REQUIRED
+        })
+    }
     fn send_app_msg(
         &self,
         _state: &mut AccountState,

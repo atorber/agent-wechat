@@ -3,6 +3,7 @@
 const wechat_profile::MAX_CACHED_FILE_BYTES | usize | MISSING DOC
 const wechat_profile::MAX_CACHED_MEDIA_BYTES | usize | MISSING DOC
 const wechat_profile::MAX_DAT_PLAINTEXT_BYTES | usize | MISSING DOC
+const wechat_profile::PAT_LOCAL_TYPE | u64 | The stored `local_type` of a pat line: `(62 << 32) | 49`.
 const wechat_profile::TRANSFER_EXPIRED | i64 | Stored transfer status that means the transfer expired.
 enum wechat_profile::AppMessageExpansion | enum | Replacement payload or terminal failure status for an unexpanded subtype-40 app message.
 enum wechat_profile::DatabaseState | enum | MISSING DOC
@@ -140,6 +141,12 @@ field wechat_profile::DatabaseKey::salt | [u8; 16] | MISSING DOC
 field wechat_profile::DecodedField::compression_flag | core::option::Option<i64> | MISSING DOC
 field wechat_profile::DecodedField::state | wechat_profile::model::DecodeState | MISSING DOC
 field wechat_profile::DecodedField::text | core::option::Option<alloc::string::String> | MISSING DOC
+field wechat_profile::FileUploadCompletion::content | alloc::string::String | The file's complete `message_content`, starting with `<sender>:\n` in a group.
+field wechat_profile::FileUploadCompletion::file_server_id | alloc::string::String | Server ID of the file.
+field wechat_profile::FileUploadCompletion::file_subtype | u32 | The file's application-message subtype: 6, or 130.
+field wechat_profile::FileUploadCompletion::notice_server_id | alloc::string::String | Server ID of the notice, which the file carries as `overwrite_newmsgid`.
+field wechat_profile::FileUploadCompletion::peer | alloc::string::String | Chat the notice and the file belong to.
+field wechat_profile::FileUploadCompletion::source | alloc::string::String | The file's `msgsource` XML, or an empty string when it carried none.
 field wechat_profile::Group::announcement | core::option::Option<alloc::string::String> | MISSING DOC
 field wechat_profile::Group::label | alloc::string::String | MISSING DOC
 field wechat_profile::Group::local_id | alloc::string::String | MISSING DOC
@@ -519,6 +526,8 @@ fn wechat_profile::apply_contact_pin_patch | fn(location: &wechat_profile::snaps
 fn wechat_profile::apply_contact_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::projection::ContactProjection, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::projection::AppliedContact> | MISSING DOC
 fn wechat_profile::apply_contact_request_deletion | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, username: &str, expected_version: &str, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | Delete the exact local per-peer row/history with a version precondition. No server request, rejection or cancellation occurs. One general.db transaction; caller must retain a durable intent and serialize with all profile writers.
 fn wechat_profile::apply_contact_request_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, stage: &wechat_profile::contact_requests::StagedContactRequest, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | Apply a previously journaled complete row in one general.db transaction. A matching after-version is a replay no-op. Any other change since staging fails closed. No contact/session database is changed; caller serializes writers and retains the stage and intent until this write and its checkpoint complete.
+fn wechat_profile::apply_file_upload_completion | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::file_uploads::FileUploadCompletion, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<core::option::Option<wechat_profile::model::SourceMessageId>> | Overwrite an incoming upload-notice row (49/74 or 49/131) in place with its final file (49/6 or 49/130), as the official client does. Server ID, type, content and source change; position, time and status stay.
+fn wechat_profile::apply_file_upload_notice_removal | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, peer: &str, notice_server_id: &str, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<core::option::Option<wechat_profile::model::SourceMessageId>> | Delete an incoming upload-notice row (49/74 or 49/131), as the official client does when the notice's file is already saved, or was recalled before it arrived.
 fn wechat_profile::apply_group_patch | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::projection::GroupProjection, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | Sparse group updates use the same explicit SQL NULL policy for a new row. Existing owner/opaque buffers are preserved unless specifically supplied.
 fn wechat_profile::apply_group_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::projection::GroupProjection, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<()> | MISSING DOC
 fn wechat_profile::apply_hardlink_projection | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, input: &wechat_profile::media::HardlinkProjection, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<wechat_profile::media::AppliedHardlink> | MISSING DOC
@@ -560,6 +569,7 @@ fn wechat_profile::convert_profile_to_wal | fn(location: &wechat_profile::snapsh
 fn wechat_profile::create_mmkv_v4 | fn(key: &[u8], iv: [u8; 16], capacity: usize) -> wechat_profile::Result<wechat_profile::mmkv::StagedMmkv> | New nonexpiring v4 pair with explicit caller-generated key and IV. Fixed capacity is the total page-aligned data-file size, including its 4-byte reserved header. The metadata occupies one 4096-byte page, matching the inspected native files. Maximum data capacity is 4 MiB.
 fn wechat_profile::decode_dat_v2 | fn(data: &[u8], key: &wechat_profile::keys::ImageDatKey) -> wechat_profile::Result<(alloc::vec::Vec<u8>, wechat_profile::dat::DatLayout)> | Independent V2 framing decode. ECB/XOR is not authenticated encryption; callers must separately validate image format/dimensions before rendering.
 fn wechat_profile::decode_mmkv_records | fn(data: &[u8], metadata: &[u8], key: &[u8]) -> wechat_profile::Result<wechat_profile::mmkv::MmkvRecords> | MISSING DOC
+fn wechat_profile::delete_projected_message | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, source: &wechat_profile::model::SourceMessageId, expected_local_type: u64, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<bool> | Delete one message row whose stored type is `expected_local_type`, as the official client does for a recalled pat. Returns `false` when the row is already gone, so a replay succeeds; a row of another type is refused.
 fn wechat_profile::encode_dat_v2 | fn(plaintext: &[u8], key: &wechat_profile::keys::ImageDatKey, layout: core::option::Option<wechat_profile::dat::DatLayout>) -> wechat_profile::Result<alloc::vec::Vec<u8>> | MISSING DOC
 fn wechat_profile::ensure_managed_layout_version | fn(location: &wechat_profile::snapshot::ProfileLocation, keys: &wechat_profile::keys::KeyFile, options: &wechat_profile::writer::WriteOptions) -> wechat_profile::Result<bool> | Repair only the omitted known v4 marker of this adapter's receipt-bound managed bootstrap. The coordinator must establish that provenance first. No schema migration, UUID generation, stock-scan completion or foreign profile adoption is implied by this helper.
 fn wechat_profile::file_resource_type | fn(extension: &str) -> u32 | Resource categories from the supported Linux build's extension registry. An unknown extension uses its observed generic category; these are file resource types, independently of the file hardlink table's constant type 1. Supported Linux 4.1.13.26 AMD64: registry 0x7554e70, classifier 0x7558600, resource constructors 0x755c1ca/0x755d66f (category << 16 | 3).
@@ -631,6 +641,7 @@ impl core::clone::Clone for wechat_profile::DatabaseKey | impl | -
 impl core::clone::Clone for wechat_profile::DatabaseState | impl | -
 impl core::clone::Clone for wechat_profile::DecodeState | impl | -
 impl core::clone::Clone for wechat_profile::DecodedField | impl | -
+impl core::clone::Clone for wechat_profile::FileUploadCompletion | impl | -
 impl core::clone::Clone for wechat_profile::Group | impl | -
 impl core::clone::Clone for wechat_profile::GroupMember | impl | -
 impl core::clone::Clone for wechat_profile::GroupMentionPermissions | impl | -
@@ -701,6 +712,7 @@ impl core::cmp::Eq for wechat_profile::ContactPinyin | impl | -
 impl core::cmp::Eq for wechat_profile::DatLayout | impl | -
 impl core::cmp::Eq for wechat_profile::DatabaseState | impl | -
 impl core::cmp::Eq for wechat_profile::DecodeState | impl | -
+impl core::cmp::Eq for wechat_profile::FileUploadCompletion | impl | -
 impl core::cmp::Eq for wechat_profile::HardlinkKind | impl | -
 impl core::cmp::Eq for wechat_profile::ImageQuality | impl | -
 impl core::cmp::Eq for wechat_profile::KeyInfoSource | impl | -
@@ -722,6 +734,7 @@ impl core::cmp::PartialEq for wechat_profile::ContactPinyin | impl | -
 impl core::cmp::PartialEq for wechat_profile::DatLayout | impl | -
 impl core::cmp::PartialEq for wechat_profile::DatabaseState | impl | -
 impl core::cmp::PartialEq for wechat_profile::DecodeState | impl | -
+impl core::cmp::PartialEq for wechat_profile::FileUploadCompletion | impl | -
 impl core::cmp::PartialEq for wechat_profile::HardlinkKind | impl | -
 impl core::cmp::PartialEq for wechat_profile::ImageQuality | impl | -
 impl core::cmp::PartialEq for wechat_profile::KeyInfoSource | impl | -
@@ -776,6 +789,7 @@ impl core::fmt::Debug for wechat_profile::DatabaseKey | impl | -
 impl core::fmt::Debug for wechat_profile::DatabaseState | impl | -
 impl core::fmt::Debug for wechat_profile::DecodeState | impl | -
 impl core::fmt::Debug for wechat_profile::DecodedField | impl | -
+impl core::fmt::Debug for wechat_profile::FileUploadCompletion | impl | -
 impl core::fmt::Debug for wechat_profile::Group | impl | -
 impl core::fmt::Debug for wechat_profile::GroupMember | impl | -
 impl core::fmt::Debug for wechat_profile::GroupMentionPermissions | impl | -
@@ -854,6 +868,7 @@ impl core::marker::StructuralPartialEq for wechat_profile::ContactPinyin | impl 
 impl core::marker::StructuralPartialEq for wechat_profile::DatLayout | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::DatabaseState | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::DecodeState | impl | -
+impl core::marker::StructuralPartialEq for wechat_profile::FileUploadCompletion | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::HardlinkKind | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::ImageQuality | impl | -
 impl core::marker::StructuralPartialEq for wechat_profile::KeyInfoSource | impl | -
@@ -998,6 +1013,7 @@ struct wechat_profile::DatLayout | struct { public fields } | MISSING DOC
 struct wechat_profile::DatabaseInventory | struct { public fields } | MISSING DOC
 struct wechat_profile::DatabaseKey | struct { private fields } | MISSING DOC
 struct wechat_profile::DecodedField | struct { public fields } | MISSING DOC
+struct wechat_profile::FileUploadCompletion | struct { public fields } | The final file that replaces an incoming upload notice in place.
 struct wechat_profile::Group | struct { public fields } | MISSING DOC
 struct wechat_profile::GroupMember | struct { public fields } | MISSING DOC
 struct wechat_profile::GroupMentionPermissions | struct { public fields } | Derived from the official room owner, administrator list and SQL membership. Missing profile evidence stays unknown; no separate permission state is saved.

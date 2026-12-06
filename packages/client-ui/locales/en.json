@@ -255,6 +255,20 @@
     "version": "Version {{currentVersion}}",
     "versionReady": "Version {{version}} is ready"
   },
+  "groupNote": {
+    "addEntry": "Add entry",
+    "extra": "Additional text (optional)",
+    "format": "Example (optional)",
+    "formatPlaceholder": "name - note",
+    "join": "Join",
+    "joinTitle": "Join Group Note",
+    "sendFailed": "The Group Note couldn’t be sent.",
+    "sending": "Sending…",
+    "start": "Start",
+    "startTitle": "Group Note",
+    "title": "Title",
+    "yourEntry": "Your entry"
+  },
   "groupSettings": {
     "accepted": "Accepted",
     "add": "Add",
@@ -655,12 +669,16 @@
     "callNotAnswered": "Not answered",
     "callNotConnected": "Not connected",
     "callUnsupportedByPeer": "User can’t accept calls",
+    "channelsContactCard": "Channels contact card",
     "channelsLive": "Channels Live",
     "channelsLiveByHost": "{{host}}’s Live Stream",
     "contactCard": "Contact card",
     "customerSupportCard": "Customer Support contact card",
     "fileUpload": "File upload notice",
     "groupAnnouncement": "Group announcement",
+    "groupNote": "Group Note",
+    "groupNoteEntries_one": "Group Note · {{count}} entry",
+    "groupNoteEntries_other": "Group Note · {{count}} entries",
     "locationSharing": "Location sharing",
     "miniProgram": "Mini Program",
     "miniProgramCard": "Mini Program card",
@@ -688,6 +706,7 @@
     "transferRefunded": "Refunded",
     "transferViewInWechat": "View in WeChat",
     "transferWaitingForPeer": "Waiting for recipient to accept",
+    "uploading": "Uploading…",
     "verified": "Verified",
     "videoCall": "Video call",
     "viewInWechat": "View in WeChat",
@@ -1418,5 +1437,13 @@
     "load": "Load",
     "retry": "Retry",
     "sizeUnknown": "Size unknown"
+  },
+  "pats": {
+    "avatarActions": "Actions for {{name}}",
+    "couldNotPat": "Couldn’t pat: {{error}}",
+    "patLine": "Pat",
+    "patName": "Pat {{name}}",
+    "patYourself": "Pat yourself",
+    "viewContactDetails": "View contact details"
   }
 }

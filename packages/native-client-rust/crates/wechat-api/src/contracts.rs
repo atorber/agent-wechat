@@ -61,9 +61,9 @@ pub struct NativeMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub location: Option<wechat_core::LocationCard>,
-    /// Structured read-only summary for supported rich message types. Currently emitted for basic
-    /// contact cards (`42`) and passive notices (`49/17`, `49/74`, `49/87`); additional variants
-    /// in `MessageSummary` are reserved for follow-up parsers. Omitted for other messages.
+    /// Structured read-only summary for supported rich message types: contact cards (`42`,
+    /// `49/50`), passive notices (`49/17`, `49/74`, `49/87`) and group notes (`49/53`). Omitted
+    /// for other messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub summary: Option<wechat_core::MessageSummary>,
@@ -769,6 +769,7 @@ pub fn typescript() -> String {
         wechat_core::StickerSendKind::decl(),
         wechat_core::StickerSendSource::decl(),
         wechat_core::StickerSendRequest::decl(),
+        wechat_core::GroupNoteSendRequest::decl(),
         wechat_core::StickerSyncRequest::decl(),
         wechat_core::StickerSyncScope::decl(),
         wechat_core::call_types::CallClientHello::decl(),
@@ -828,6 +829,7 @@ pub fn typescript() -> String {
         wechat_core::RedPacketScene::decl(),
         wechat_core::RedPacketStatus::decl(),
         wechat_core::SplitBillInvolvement::decl(),
+        wechat_core::GroupNoteEntry::decl(),
         wechat_core::MessageSummary::decl(),
         NativeRecallInfo::decl(),
         NativeMessage::decl(),
@@ -880,6 +882,7 @@ pub fn typescript() -> String {
         NativeTextSendRequest::decl(),
         wechat_core::ShareSendRequest::decl(),
         wechat_core::ContactCardSendRequest::decl(),
+        wechat_core::PatSendRequest::decl(),
         wechat_core::MessageForwardMode::decl(),
         wechat_core::MessageForwardRequest::decl(),
         wechat_core::MessageForwardItemOutcome::decl(),

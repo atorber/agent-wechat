@@ -406,6 +406,9 @@ impl AsyncAccountRequest {
         /// Recall one sent message.
         recall_message(request: &crate::MessageRecall) -> crate::MessageRecallReply);
     scoped!(
+        /// Send one pat. A lost reply is an uncertain outcome; never retry it.
+        send_pat(chat: &str, patted: &str, client_id: &str) -> crate::pat::SendPatResponse);
+    scoped!(
         /// Tell the server a conversation was read.
         notify_read_session(request: &crate::SessionReadNotification) -> crate::SessionReadReply);
     scoped!(
@@ -414,6 +417,10 @@ impl AsyncAccountRequest {
     scoped!(
         /// Send one shared app message.
         send_share(destination: &str, client_id: &str, created_at: u32, content: &str) -> crate::media_send::MediaSendResult);
+    scoped!(
+        /// Send one app message with AppMsg field 12 (msgsource), as a Group Note is sent, and
+        /// read the server create time from the reply.
+        send_app_msg_with_source(params: &crate::forward::AppMsgSendParams, msg_source: Option<&str>) -> crate::forward::AppMsgSendReply);
     scoped!(
         /// Send one quoted reply.
         send_quote(destination: &str, client_id: &str, created_at: u32, content: &str, source: Option<&str>) -> crate::media_send::MediaSendResult);

@@ -3,7 +3,13 @@
 
 use super::run_startup::Session;
 use super::*;
+
+#[path = "pat_send_cli.rs"]
+mod pat_send_cli;
 use reqwest::Method;
+
+#[path = "group_note_cli.rs"]
+mod group_note_cli;
 
 pub(crate) async fn calls(
     session: Session,
@@ -195,9 +201,7 @@ async fn auth(
     json: bool,
 ) -> Result<Value> {
     Ok(match command {
-        AuthCommand::Attempts { command } => {
-            client_actions::resource(r, "operations", command).await?
-        }
+        AuthCommand::Attempts { command } => job_commands::operation(r, command).await?,
         AuthCommand::Status => r.get(r.path("")?.trim_end_matches('/')).await?,
         AuthCommand::Login {
             official: _,
@@ -230,17 +234,10 @@ async fn auth(
             .await?
         }
         AuthCommand::Operation { id } => {
-            r.get(&r.path(&format!("operations/{}", encode(&id)))?)
-                .await?
+            job_commands::operation(r, OperationAction::Get { id }).await?
         }
         AuthCommand::Cancel { id } => {
-            r.request(
-                Method::DELETE,
-                &r.path(&format!("operations/{}", encode(&id)))?,
-                None,
-                None,
-            )
-            .await?
+            job_commands::operation(r, OperationAction::Cancel { id }).await?
         }
         AuthCommand::Qr { id, output } => login::qr(r, settings, &id, output, json).await?,
         AuthCommand::Disconnect => r.post(&r.path("auth/disconnect")?, json!({})).await?,
@@ -386,6 +383,10 @@ async fn send(
         thumbnail_url,
         contact_card,
         text,
+        group_note_title,
+        group_note_format,
+        group_note_extra,
+        group_note_join,
         quote_message_id,
         quote_server_id,
         mention,
@@ -396,10 +397,32 @@ async fn send(
         video_quality,
         image_quality,
         voice,
+        pat,
+        pat_message,
         detach,
         wait,
         idempotency_key,
     } = args;
+    if group_note_title.is_some() || group_note_join.is_some() {
+        let request = wechat_core::GroupNoteSendRequest::GroupNote {
+            thread_id: thread,
+            join_message_id: group_note_join,
+            title: group_note_title,
+            format: group_note_format,
+            extra: group_note_extra,
+            text: text.unwrap_or_default(),
+        };
+        let wait = if detach { 0 } else { wait };
+        return group_note_cli::send(r, settings, request, idempotency_key, wait).await;
+    }
+    if let Some(user_id) = pat {
+        let request = wechat_core::PatSendRequest::Pat {
+            thread_id: thread,
+            user_id,
+            reference_message_id: pat_message,
+        };
+        return pat_send_cli::send(r, settings, request, idempotency_key, detach, wait).await;
+    }
     client_actions::send_with_replay_status(
         r,
         settings,
@@ -467,7 +490,7 @@ async fn messages(
             };
             media_cli::media(r, target, &quality, output, cached_only, detach, wait).await?
         }
-        MessageCommand::Voice { command } => client_actions::resource(r, "jobs", command).await?,
+        MessageCommand::Voice { command } => job_commands::media_job(r, command).await?,
         MessageCommand::Sends { command } => sends(r, command).await?,
         MessageCommand::List {
             thread,
@@ -664,10 +687,8 @@ pub(crate) async fn dispatch(
             wait_operation(r, op, if detach { 0 } else { wait }).await?
         }
         Command::Chats { command } => chats(r, settings, command).await?,
-        Command::Jobs { command } => client_actions::jobs(r, command).await?,
-        Command::Operations { command } => {
-            client_actions::resource(r, "operations", command).await?
-        }
+        Command::MediaJobs { command } => job_commands::media_jobs(r, command).await?,
+        Command::AccountOperations { command } => job_commands::operation(r, command).await?,
         Command::Messages { command } => {
             return messages(r, settings, command, output, count_send).await
         }

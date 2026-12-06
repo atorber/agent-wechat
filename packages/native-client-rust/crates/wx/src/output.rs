@@ -51,8 +51,13 @@ impl Output {
     }
 
     /// One message. A chat history's items print as a tree with their item IDs instead of as
-    /// nested fields.
+    /// nested fields, and a Group Note's entries as a numbered list under its fields.
     pub(crate) fn message(self, value: &Value) -> Result<()> {
+        if let Some(text) = (!self.json).then(|| group_note_details(value)).flatten() {
+            super::outcome::record(value);
+            print!("{text}");
+            return Ok(());
+        }
         let Some(tree) = value
             .get("chatHistory")
             .filter(|_| !self.json)
@@ -149,9 +154,13 @@ fn message_row(message: &Value) -> [String; 4] {
             Some(34) => "[Voice message]",
             Some(43 | 62) => "[Video]",
             Some(47) => "[Sticker]",
-            Some(49) => "[Shared content]",
+            Some(wechat_core::app_subtypes::MESSAGE_TYPE) => app_message_label(message),
             _ => "[Message text unavailable]",
         });
+    let body = match upload_size(message) {
+        Some(size) => format!("{body} ({})", format_size(size)),
+        None => body.to_owned(),
+    };
     let id = message["id"]
         .as_str()
         .or_else(|| message["observationId"].as_str())
@@ -171,6 +180,33 @@ fn message_row(message: &Value) -> [String; 4] {
     ]
 }
 
+/// The size of the file an upload notice announces, from its summary.
+fn upload_size(message: &Value) -> Option<u64> {
+    match serde_json::from_value(message["summary"].clone()).ok()? {
+        wechat_core::MessageSummary::FileUpload { size, .. } => size,
+        _ => None,
+    }
+}
+
+/// What a type-49 row with no text shows, by its subtype, in the words the daemon's own
+/// bodies use. The subtype comes from the API's `appMessageType`, or from a raw profile row's
+/// `localType`.
+fn app_message_label(message: &Value) -> &'static str {
+    use wechat_core::app_subtypes;
+    let subtype = message["appMessageType"].as_u64().or_else(|| {
+        let local_type = message["localType"].as_str()?.parse::<u64>().ok()?;
+        Some(local_type >> 32)
+    });
+    match subtype.and_then(|value| i32::try_from(value).ok()) {
+        Some(app_subtypes::FILE) => "[File]",
+        Some(app_subtypes::STICKER) => "[Sticker]",
+        Some(app_subtypes::CHAT_HISTORY) => "[Chat History]",
+        Some(app_subtypes::MINI_PROGRAM | app_subtypes::MINI_PROGRAM_ALTERNATE) => "[Mini Program]",
+        Some(app_subtypes::CHANNELS_VIDEO) => "[Channels]",
+        _ => "[Shared content]",
+    }
+}
+
 /// A chat history as indented lines: `[id] sender: summary`, nested items one level deeper. None
 /// when the value is not a chat history this build can read, such as one with a newer item kind.
 pub(crate) fn chat_history_tree(history: &Value) -> Option<String> {
@@ -184,6 +220,45 @@ pub(crate) fn chat_history_tree(history: &Value) -> Option<String> {
     chat_history_items(&mut out, &history.items, 1);
     if history.truncated {
         out.push_str("  Some items were left out because the history is too large.\n");
+    }
+    Some(out)
+}
+
+/// A Group Note's fields, then its entries as a numbered list. `body` always stays: it holds the
+/// note's whole text, and the parsed entries can leave out a part the parser couldn't read.
+fn group_note_details(value: &Value) -> Option<String> {
+    let list = value.get("summary").and_then(group_note_entries)?;
+    let mut rest = value.clone();
+    if let Some(summary) = rest["summary"].as_object_mut() {
+        summary.remove("entries");
+    }
+    Some(format!("{}{list}", details(&rest)))
+}
+
+/// A Group Note's entries as numbered lines with who added each and when. None for any other
+/// summary.
+pub(crate) fn group_note_entries(summary: &Value) -> Option<String> {
+    let wechat_core::MessageSummary::GroupNote { entries, .. } =
+        serde_json::from_value(summary.clone()).ok()?
+    else {
+        return None;
+    };
+    let mut out = String::from("Entries:");
+    if entries.is_empty() {
+        out.push_str(" (none)");
+    }
+    out.push('\n');
+    for (index, entry) in entries.iter().enumerate() {
+        let added: Vec<String> = [entry.sender_id.as_deref(), entry.created_at.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(one_line)
+            .collect();
+        out.push_str(&format!("  {}. {}", index + 1, one_line(&entry.text)));
+        if !added.is_empty() {
+            out.push_str(&format!(" ({})", added.join(", ")));
+        }
+        out.push('\n');
     }
     Some(out)
 }
@@ -404,6 +479,69 @@ fn label(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_messages_without_text_print_their_subtype() {
+        let body = |message: Value| message_row(&message)[1].clone();
+        for (subtype, label) in [
+            (6, "[File]"),
+            (8, "[Sticker]"),
+            (19, "[Chat History]"),
+            (33, "[Mini Program]"),
+            (36, "[Mini Program]"),
+            (51, "[Channels]"),
+            (5, "[Shared content]"),
+        ] {
+            let api = serde_json::json!({"type":49,"appMessageType":subtype,"body":null});
+            assert_eq!(body(api), label, "API subtype {subtype}");
+            let raw = serde_json::json!({"messageType":49,"localType":((subtype as u64) << 32 | 49).to_string()});
+            assert_eq!(body(raw), label, "raw subtype {subtype}");
+        }
+        // Text still wins over the label, and a row with no subtype keeps the generic one.
+        let text = serde_json::json!({"type":49,"appMessageType":6,"body":"[File] q3.pdf"});
+        assert_eq!(body(text), "[File] q3.pdf");
+        assert_eq!(body(serde_json::json!({"type":49})), "[Shared content]");
+    }
+
+    #[test]
+    fn an_upload_notice_prints_its_size_until_the_file_replaces_it() {
+        let notice = serde_json::json!({"type":49,"appMessageType":74,"body":"[File uploading] q3.pdf",
+            "summary":{"kind":"file_upload","filename":"q3.pdf","size":31_457_280}});
+        assert_eq!(
+            message_row(&notice)[1],
+            "[File uploading] q3.pdf (30.0 MiB)"
+        );
+        let unsized_notice = serde_json::json!({"type":49,"appMessageType":74,"body":"[File uploading] q3.pdf",
+            "summary":{"kind":"file_upload","filename":"q3.pdf"}});
+        assert_eq!(message_row(&unsized_notice)[1], "[File uploading] q3.pdf");
+        let file = serde_json::json!({"type":49,"appMessageType":6,"body":null});
+        assert_eq!(message_row(&file)[1], "[File]");
+    }
+
+    #[test]
+    fn group_note_details_keep_the_body_when_an_entry_is_missing() {
+        // The parser skipped the second entry, so only the body still has it.
+        let value = serde_json::json!({"id":"m1","body":"Lunch\n\n1. Daniel ramen\n2. Alex dumplings",
+            "summary":{"kind":"group_note","noteId":"1_2","title":"Lunch","entries":[{"text":"Daniel ramen"}]}});
+        let text = group_note_details(&value).unwrap();
+        assert!(text.contains("Alex dumplings"), "{text}");
+        assert!(text.ends_with("Entries:\n  1. Daniel ramen\n"), "{text}");
+        assert!(group_note_details(&serde_json::json!({"body":"hi"})).is_none());
+    }
+
+    #[test]
+    fn group_note_entries_print_as_a_numbered_list() {
+        let summary = serde_json::json!({"kind":"group_note","noteId":"1_2","title":"Lunch",
+            "entries":[{"senderId":"wxid_a","text":"Daniel ramen","createdAt":"2026-12-05T17:24:27+00:00"},
+                {"text":"Alex\ndumplings"}]});
+        assert_eq!(
+            group_note_entries(&summary).unwrap(),
+            "Entries:\n  1. Daniel ramen (wxid_a, 2026-12-05T17:24:27+00:00)\n  2. Alex\\ndumplings\n"
+        );
+        let preview = serde_json::json!({"kind":"group_note","noteId":"1_2","entries":[]});
+        assert_eq!(group_note_entries(&preview).unwrap(), "Entries: (none)\n");
+        assert!(group_note_entries(&serde_json::json!({"kind":"note"})).is_none());
+    }
 
     #[test]
     fn chat_history_prints_as_a_tree_with_item_ids() {

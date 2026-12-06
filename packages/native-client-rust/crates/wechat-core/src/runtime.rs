@@ -188,6 +188,8 @@ pub struct CoreShared {
     /// Bounded in-memory cache of proxied contact-card avatar images keyed by `(account, url)`.
     pub(crate) card_avatars: Mutex<crate::profile::CardAvatarCache>,
     pub(crate) message_downloads: Mutex<crate::downloads::DownloadRegistry>,
+    /// What the upload-notice rule remembers, in memory only as the official client does.
+    pub(crate) upload_notices: Mutex<crate::upload_notices::UploadNoticeMemory>,
 }
 pub(crate) struct DownloadPermit {
     _account: tokio::sync::OwnedSemaphorePermit,
@@ -292,7 +294,7 @@ impl Default for LoginRequest {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct SendPayload {
     thread_id: String,
     text: String,
@@ -307,6 +309,10 @@ struct SendPayload {
     mentions: Option<crate::mention_send::ResolvedMentions>,
     #[serde(default)]
     contact_card: Option<crate::contact_cards::ResolvedContactCardSend>,
+    #[serde(default)]
+    group_note: Option<crate::group_note_send::ResolvedGroupNoteSend>,
+    #[serde(default)]
+    pat: Option<crate::pats::ResolvedPatSend>,
 }
 #[derive(Default)]
 struct SendOptions {
@@ -314,9 +320,20 @@ struct SendOptions {
     quote: Option<crate::QuoteSendReference>,
     mentions: Option<crate::TextMentions>,
     contact_card: Option<crate::contact_cards::ResolvedContactCardSend>,
+    group_note: Option<crate::group_note_send::ResolvedGroupNoteSend>,
+    pat: Option<crate::pats::ResolvedPatSend>,
 }
+#[path = "group_note_intent.rs"]
+mod group_note_intent;
+#[path = "pat_send.rs"]
+mod pat_send;
+#[cfg(test)]
+#[path = "pat_tests.rs"]
+mod pat_tests;
 #[path = "recall_send_author.rs"]
 mod recall_send_author;
+#[path = "send_submit.rs"]
+mod send_submit;
 struct SendReceipt {
     accepted: bool,
     correlated: bool,
@@ -435,6 +452,7 @@ impl Core {
                 verified_content: Mutex::new(Default::default()),
                 card_avatars: Mutex::new(Default::default()),
                 message_downloads: Mutex::new(Default::default()),
+                upload_notices: Mutex::new(Default::default()),
             }),
         });
         for account in core.store.accounts()? {
@@ -1517,6 +1535,7 @@ impl Core {
                 || old.share.is_some()
                 || old.quote.is_some()
                 || old.mentions.is_some()
+                || old.group_note.is_some()
                 || old.contact_card.as_ref().map(|c| &c.request) != Some(&request)
             {
                 bail!(codes::IDEMPOTENCY_CONFLICT);
@@ -1687,16 +1706,20 @@ impl Core {
             quote,
             mentions,
             contact_card,
+            group_note,
+            pat,
         } = options;
+        let sealed_target = contact_card.is_some() || group_note.is_some() || pat.is_some();
+        let sealed_reference = quote.is_some() || mentions.is_some() || sealed_target;
         let gate = self.gate(account)?;
-        let _guard = if quote.is_some() || mentions.is_some() || contact_card.is_some() {
+        let _guard = if sealed_reference {
             Some(gate.lock().await)
         } else {
             None
         };
         // A replay uses the sealed reference even if the profile row was later
         // removed or changed. It must never create a second submission.
-        if quote.is_some() || mentions.is_some() || contact_card.is_some() {
+        if sealed_reference {
             if let Ok(prior) = self.store.send_by_key(account, key) {
                 let sealed = self.store.send_payload(account, &prior.id)?;
                 let old: SendPayload = serde_json::from_slice(&self.vault.open_record(
@@ -1711,6 +1734,9 @@ impl Core {
                     || old.mentions.as_ref().map(|m| &m.request) != mentions.as_ref()
                     || old.contact_card.as_ref().map(|c| &c.request)
                         != contact_card.as_ref().map(|c| &c.request)
+                    || old.group_note.as_ref().map(|n| &n.request)
+                        != group_note.as_ref().map(|n| &n.request)
+                    || old.pat.as_ref().map(|p| &p.request) != pat.as_ref().map(|p| &p.request)
                 {
                     bail!(codes::IDEMPOTENCY_CONFLICT);
                 }
@@ -1724,7 +1750,7 @@ impl Core {
         if self.account_status(account)?["authenticated"] != true {
             bail!(codes::AUTH_REQUIRED);
         }
-        if (share.is_none() && contact_card.is_none() && text.is_empty())
+        if (share.is_none() && !sealed_target && text.is_empty())
             || text.len() > 64 * 1024
             || destination.is_empty()
             || destination.len() > 256
@@ -1763,30 +1789,10 @@ impl Core {
                 .transpose()?,
             mentions: resolved_mentions,
             contact_card,
+            group_note,
+            pat,
         };
-        let hash = format!(
-            "{:x}",
-            Sha256::digest(match (&payload.share, &payload.contact_card) {
-                (Some(share), _) => serde_json::to_vec(share)?,
-                (_, Some(card)) => serde_json::to_vec(&card.request)?,
-                (None, None) => match &quote {
-                    Some(reference) => {
-                        let mut input =
-                            json!({"threadId":destination,"text":text,"quote":reference});
-                        if let Some(mentions) = &mentions {
-                            input["mentions"] = serde_json::to_value(mentions)?;
-                        }
-                        serde_json::to_vec(&input)?
-                    }
-                    None => match &mentions {
-                        Some(request) => serde_json::to_vec(
-                            &json!({"threadId":destination,"text":text,"mentions":request})
-                        )?,
-                        None => serde_json::to_vec(&json!({"threadId":destination,"text":text}))?,
-                    },
-                },
-            })
-        );
+        let hash = payload.request_hash(quote.as_ref(), mentions.as_ref())?;
         let encrypted = self
             .vault
             .seal(account, "send-payload", &serde_json::to_vec(&payload)?)?;
@@ -1899,6 +1905,8 @@ impl Core {
                 && payload.share.is_none()
                 && payload.mentions.is_none()
                 && payload.contact_card.is_none()
+                && payload.group_note.is_none()
+                && payload.pat.is_none()
                 && native.kind() == crate::upstream::UpstreamKind::Native;
             let plain_authority = if plain_text {
                 Some((
@@ -1920,70 +1928,16 @@ impl Core {
             }
             // Set by the pre-submission guard, which may run on another thread.
             let admission_revoked = Arc::new(AtomicBool::new(false));
-            let result = if let Some(quote) = &payload.quote {
-                native
-                    .send_quote(
-                        &mut state,
-                        &payload.thread_id,
-                        &payload.client_id.to_string(),
-                        payload.created_at,
-                        &quote.xml,
-                        payload.mentions.as_ref().map(|m| m.source.as_str()),
-                    )
-                    .map(|result| SendReceipt {
-                        accepted: result.status
-                            == wechat_protocol::media_send::SendStatus::ServerAccepted,
-                        correlated: result.client_id_matches == Some(true),
-                        server_message_id: result.server_message_id,
-                    })
-            } else if let Some(card) = &payload.contact_card {
-                native
-                    .send_contact_card(
-                        &mut state,
-                        &payload.thread_id,
-                        &card.xml,
-                        card.msg_type,
-                        payload.created_at,
-                        payload.client_id,
-                    )
-                    .map(|result| SendReceipt {
-                        accepted: result.accepted,
-                        correlated: result.returned_destination_matches
-                            && result.returned_client_id_matches,
-                        server_message_id: result.server_message_id,
-                    })
-            } else if let Some(share) = &payload.share {
-                let xml = share.xml(&state.own_username)?;
-                native
-                    .send_share(
-                        &mut state,
-                        &payload.thread_id,
-                        &payload.client_id.to_string(),
-                        payload.created_at,
-                        &xml,
-                    )
-                    .map(|result| SendReceipt {
-                        accepted: result.status
-                            == wechat_protocol::media_send::SendStatus::ServerAccepted,
-                        correlated: result.client_id_matches == Some(true),
-                        server_message_id: result.server_message_id,
-                    })
-            } else if let Some(mentions) = &payload.mentions {
-                native
-                    .send_text_with_source(
-                        &mut state,
-                        &payload.thread_id,
-                        &mentions.text,
-                        payload.created_at,
-                        payload.client_id,
-                        &mentions.source,
-                    )
-                    .map(|result| SendReceipt {
-                        accepted: result.accepted,
-                        correlated: result.returned_destination_matches
-                            && result.returned_client_id_matches,
-                        server_message_id: result.server_message_id,
-                    })
+            let mut server_time = None;
+            let result = if let Some(result) = core.submit_sealed_send(
+                native.as_ref(),
+                &mut state,
+                &payload,
+                &account,
+                &id,
+                &mut server_time,
+            )? {
+                result
             } else if let Some((_, fence)) = &plain_authority {
                 let (guard_core, guard_account, guard_fence, revoked) = (
                     core.clone(),
@@ -2099,13 +2053,22 @@ impl Core {
                 )?,
             };
             if updated.state == "accepted" {
-                let _ = core.project_message_send(&account, &id);
+                let _ = core.project_message_send_at(&account, &id, server_time);
             }
             Ok(())
         })
         .await
     }
     fn project_message_send(&self, account: &str, id: &str) -> Result<()> {
+        self.project_message_send_at(account, id, None)
+    }
+    /// `server_time` is the reply's create time, for a send whose own row comes from its reply.
+    fn project_message_send_at(
+        &self,
+        account: &str,
+        id: &str,
+        server_time: Option<u32>,
+    ) -> Result<()> {
         let intent = self.store.send(account, id)?;
         let server = intent
             .server_id
@@ -2118,7 +2081,11 @@ impl Core {
         let payload: SendPayload =
             serde_json::from_slice(&self.vault.open_record(account, "send-payload", &sealed)?)?;
         let receipt = format!("send-projection:{id}");
-        let source = if let Some(quote) = &payload.quote {
+        let source = if let Some(note) = &payload.group_note {
+            self.project_group_note(account, &payload, note, server, &receipt, server_time)?
+        } else if payload.pat.is_some() {
+            self.project_pat_send(account, id, &payload, server, &receipt)?
+        } else if let Some(quote) = &payload.quote {
             self.project_accepted_media_source(
                 account,
                 &payload.thread_id,
@@ -2271,6 +2238,8 @@ impl Core {
         for (batch_id, encrypted) in pending {
             let batch = self.load_sync_batch(account, &batch_id, &encrypted)?;
             let origin = self.sync_batch_origin(account, &batch_id)?;
+            // A notice is dropped when a file in its own batch names it.
+            self.begin_upload_batch(account, &batch.commands, &state.own_username);
             let mut complete = true;
             let mut blockers = Vec::new();
             let mut blocked_count = 0usize;
@@ -2297,6 +2266,7 @@ impl Core {
                     }
                 }
             }
+            self.end_upload_batch(account);
             if complete {
                 self.store.finish_sync(account, &batch_id)?;
             } else {
