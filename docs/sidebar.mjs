@@ -37,8 +37,8 @@ export const sidebar = [
     ],
   },
   {
-    label: "Agent integrations",
-    translations: { "zh-CN": "智能体集成" },
+    label: "OpenClaw agents",
+    translations: { "zh-CN": "OpenClaw 智能体" },
     items: [
       "openclaw/tools",
       "openclaw/access",
@@ -47,6 +47,12 @@ export const sidebar = [
       "openclaw/stickers",
       "openclaw/calling",
       "openclaw/call-memory",
+    ],
+  },
+  {
+    label: "DeepSeek Harness agents",
+    translations: { "zh-CN": "DeepSeek Harness 智能体" },
+    items: [
       "deepseek-harness/setup",
       "deepseek-harness/modes",
       "deepseek-harness/tools",
