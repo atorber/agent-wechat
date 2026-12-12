@@ -5,7 +5,7 @@ description: Pick the way to run agent-wechat that fits you, and see what each o
 
 import { Aside } from '@astrojs/starlight/components';
 
-agent-wechat runs your WeChat account without the WeChat app. It talks to WeChat directly and keeps your chats in WeChat's own data format. You use it from a desktop app, the `wx` command-line tool, an OpenClaw agent or your own code.
+agent-wechat runs your WeChat account without the WeChat app. It talks to WeChat directly and keeps your chats in WeChat's own data format. You use it from a desktop app, the `wx` command-line tool, an OpenClaw agent, a DeepSeek Harness agent or your own code.
 
 Something has to stay connected to WeChat: a program called the daemon (`wx serve`), also called the hub. Every client talks to it over an HTTP API.
 
@@ -14,17 +14,19 @@ flowchart LR
   App[Desktop app]
   CLI[wx CLI]
   OC[OpenClaw]
+  DSH[DeepSeek Harness]
   Code[Your code]
   D["Daemon (hub)"]
   W[WeChat servers]
   App --> D
   CLI --> D
   OC --> D
+  DSH --> D
   Code --> D
   D <--> W
 ```
 
-## Four ways to run it
+## Ways to run it
 
 Start at the top and stop at the first one that fits.
 
@@ -33,6 +35,7 @@ Start at the top and stop at the first one that fits.
 | **Desktop app** | Trying it, or using chats from a screen | The app and WeChat on your phone. The app runs and manages its own local hub. | [Desktop app](/start/desktop/) |
 | **CLI on one machine** | Scripts and terminal use | `wx` installed on a machine that stays on | [Install](/start/install/), then [Connect your account](/start/connect/) |
 | **OpenClaw plugin** | An AI agent that answers your chats | OpenClaw and a daemon it can reach | [OpenClaw quick setup](/start/openclaw/) |
+| **DeepSeek Harness bundle** | An AI agent that answers your chats in DSH | DeepSeek Harness and a daemon it can reach | [DeepSeek Harness quick setup](/deepseek-harness/setup/) |
 | **Daemon on a server** | Always on, with clients on other machines | A server. Docker is recommended, to keep it isolated. Tailscale is recommended for reaching it. | [Run on a server](/start/run/), then [Reach it from other machines](/start/remote/) |
 
 ## What you need
