@@ -212,6 +212,7 @@
     "reportIssue": "Report issue",
     "restartHub": "Restart hub",
     "restartingHub": "Restarting…",
+    "save": "Save",
     "saveConnectionSystemKeyring": "Save this connection in your system keyring.",
     "saved": "Saved",
     "show": "Show",
@@ -227,6 +228,11 @@
     "useDevice": "Use this device",
     "useDeviceConnectExistingAgent": "Use this device, or connect to an existing agent-wechat hub.",
     "waitingHub": "Waiting for the hub",
+    "webhook": "Webhook",
+    "webhookPush": "Webhook message push",
+    "webhookPushHelp": "When on, AgentWechat POSTs each new live incoming message to your webhook URL while the app is running. It is separate from message notifications and works when they are off.",
+    "webhookUrl": "Webhook URL",
+    "webhookUrlHelp": "Save an http:// or https:// address first, then turn on Webhook message push. The app sends JSON with type message.committed and the message body. History replay and outgoing messages are not sent.",
     "welcomeAgentwechat": "Welcome to AgentWechat"
   },
   "desktopUpdates": {

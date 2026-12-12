@@ -14,6 +14,7 @@ mod notification_sound;
 mod notifications;
 mod transport;
 mod updates;
+mod webhooks;
 #[cfg(any(windows, test))]
 mod windows_notifications;
 
@@ -1641,6 +1642,7 @@ fn main() {
             notifications::notifications_enabled,
             notifications::notifications_account_settings,
             notifications::notifications_sound_enabled,
+            webhooks::webhook_settings,
             calls::call_connect,
             calls::call_disconnect,
             calls::call_devices,

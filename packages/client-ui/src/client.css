@@ -2102,6 +2102,36 @@ input:focus-visible {
   flex: none;
 }
 
+.webhook-settings {
+  padding: 12px 0 16px;
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  gap: 12px;
+}
+.webhook-settings .setting {
+  padding: 4px 0;
+  border-bottom: 0;
+  gap: 12px;
+}
+.webhook-settings-url,
+.webhook-settings-url label {
+  display: grid;
+  gap: 8px;
+}
+.webhook-settings-actions {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.webhook-settings-actions small {
+  flex: 1;
+  color: var(--muted);
+}
+.webhook-settings-actions button {
+  flex: none;
+  margin-left: auto;
+}
+
 .desktop-choices, .desktop-form, .desktop-connection-details { display: grid; gap: 16px; }
 .desktop-choices > button { width: 100%; }
 .desktop-choices small { display: block; margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }

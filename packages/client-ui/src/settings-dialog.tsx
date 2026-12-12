@@ -2,6 +2,7 @@ import { t } from "./i18n.ts";
 import { SupportSettingsLinks } from "./support-prompt.tsx";
 import { desktop, type LocalHubStatus } from "./desktop.ts";
 import { DesktopPreferences } from "./desktop-ui.tsx";
+import { WebhookSettings } from "./webhook-settings.tsx";
 import { LocalCacheSettings } from "./local-cache-settings.tsx";
 import type { Connection } from "./connection.ts";
 import type { Account, HubSession, SessionState } from "./session.ts";
@@ -92,6 +93,7 @@ export function SettingsDialog({
                 focusTroubleshoot={focusTroubleshoot}
                 issueUrl={supportIssueUrl}
               />
+              <WebhookSettings />
               <button className="secondary" onClick={() => disconnect(false)}>
                 {t("main.switchHub")}
               </button>

@@ -31,6 +31,17 @@ Turn **Notification sound** on or off separately. Bursts of messages play at mos
 seconds. Turning **Notification sound** off also silences incoming call alerts while the window is in the
 background. Your system's notification and quiet-hours settings still apply.
 
+## Webhook
+
+In the desktop app, **Settings → Webhook → Webhook message push** POSTs each new
+live incoming message to an HTTP or HTTPS address you set while the app is
+running. Save a webhook URL first, then turn on **Webhook message push**. Delivery
+is independent of message notifications and muted chats: the app sends JSON with
+`type: "message.committed"` and the message body. Failed posts retry a few times
+and show their latest status in Settings. Successful deliveries are recorded on
+this device so duplicates are suppressed. History replay and outgoing messages are
+not sent, and the webhook stops when you quit the app.
+
 ## Automatic downloads
 
 The hub downloads new attachments for each account without a browser or API client

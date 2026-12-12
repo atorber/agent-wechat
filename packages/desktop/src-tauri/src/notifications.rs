@@ -23,6 +23,7 @@ pub struct Notifications {
     pending: Mutex<Option<Target>>,
     pub(crate) pending_call: Mutex<Option<CallActionTarget>>,
     pub(crate) call_alerts: CallAlertStore,
+    pub(crate) webhooks: crate::webhooks::Webhooks,
     status: Mutex<String>,
     last_sound: Mutex<Option<Instant>>,
 }
@@ -54,6 +55,7 @@ impl Notifications {
             pending: Mutex::new(None),
             pending_call: Mutex::new(None),
             call_alerts,
+            webhooks: crate::webhooks::Webhooks::default(),
             status: Mutex::new(String::new()),
             last_sound: Mutex::new(None),
         }
@@ -408,6 +410,7 @@ pub fn start(app: tauri::AppHandle) -> Result<()> {
         };
         open_target(clicked.clone(), target);
     })?;
+    crate::webhooks::start(app.clone());
     tauri::async_runtime::spawn(coordinate(app));
     Ok(())
 }
@@ -518,11 +521,15 @@ async fn coordinate(app: tauri::AppHandle) {
         if desktop.notifications.cancel.is_cancelled() {
             break;
         }
-        let (active, enabled) = {
+        let (active, notify, webhook) = {
             let inner = desktop.inner.lock().await;
-            (inner.active.clone(), inner.config.notifications_enabled)
+            (
+                inner.active.clone(),
+                inner.config.notifications_enabled,
+                inner.config.webhook_active(),
+            )
         };
-        let active = if enabled { active } else { None };
+        let active = if notify || webhook { active } else { None };
         let unchanged = match (&current, &active) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -593,7 +600,7 @@ async fn coordinate(app: tauri::AppHandle) {
                             }),
                         );
                     }
-                    if !call_tasks.contains_key(&account) {
+                    if notify && !call_tasks.contains_key(&account) {
                         let active = active.clone();
                         let app = app.clone();
                         let child = cancel.child_token();
@@ -606,13 +613,17 @@ async fn coordinate(app: tauri::AppHandle) {
                         );
                     }
                 }
-                *desktop.notifications.status.lock().await = listening_status();
+                *desktop.notifications.status.lock().await = if notify {
+                    listening_status()
+                } else {
+                    "Notifications off".into()
+                };
             } else {
                 *desktop.notifications.status.lock().await = "Waiting for the hub".into();
             }
             check_at = tokio::time::Instant::now() + Duration::from_secs(15);
         } else if current.is_none() {
-            *desktop.notifications.status.lock().await = if enabled {
+            *desktop.notifications.status.lock().await = if notify {
                 "Connect to a hub to receive notifications"
             } else {
                 "Notifications off"
@@ -762,6 +773,8 @@ async fn alert(
     if message["id"] != id || message["accountId"] != account || message["threadId"] != thread_id {
         bail!("Notification message identity mismatch");
     }
+    // Webhooks are independent of mute/focus and OS notification preferences.
+    crate::webhooks::enqueue(app, active, account, event, &message).await;
     let language = crate::i18n::language();
     let Some(body) = preview_in(&message, language) else {
         return Ok(());
