@@ -82,7 +82,8 @@ answering of incoming calls does not need it:
 
 ## 3. Add speech provider credentials
 
-Realtime speech uses an OpenAI key. Set `OPENAI_API_KEY` in the **Gateway's
+Realtime speech uses OpenAI (`"provider": "openai"`, the default) or Google
+Gemini Live (`"provider": "google"`). For OpenAI, use an OpenAI key. Set `OPENAI_API_KEY` in the **Gateway's
 environment**, then point the channel at it with a SecretRef:
 
 ```json
@@ -119,6 +120,41 @@ Set `realtime.model` to choose a speech model, or leave it out for the provider'
 | `gpt-live-1` | Talks and listens at once, with the agent's name and persona. | OpenAI API key |
 | `gpt-live-1-codex` | Talks and listens at once. Introduces itself as ChatGPT, without the agent's persona. | ChatGPT sign-in in OpenClaw (2026.10.10 or later), then the API key |
 
+For Gemini Live, set `"provider": "google"` and a model such as `gemini-4-live`. The key
+comes from `realtime.providers.google.apiKey`, or else OpenClaw's Google key
+(`models.providers.google.apiKey`, `GEMINI_API_KEY` or `GOOGLE_API_KEY` in the Gateway
+environment). To use a SecretRef, allow the variable in the secrets provider:
+
+```json
+{
+  "secrets": {
+    "providers": {
+      "voiceenv": { "source": "env", "allowlist": ["GEMINI_API_KEY"] }
+    }
+  },
+  "calls": {
+    "voice": {
+      "realtime": {
+        "provider": "google",
+        "model": "gemini-4-live",
+        "providers": {
+          "google": {
+            "apiKey": { "source": "env", "provider": "voiceenv", "id": "GEMINI_API_KEY" }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Gemini Live takes turns, stops when the caller interrupts, and asks your agent through
+the consult tool, like `gpt-realtime-2.1`. `gemini-4-live` needs OpenClaw 2026.12.4 or
+later. OpenClaw 2026.12.4 doesn't finish `gemini-4-live`'s transcript of the caller until
+the session ends, so `consultPolicy: "always"` adds no consults and the caller's side is
+missing from the call's live transcript. OpenClaw fixed this after 2026.12.4. The
+translation model `gemini-4-live-translate` can't take calls, because it has no tools.
+
 ## Models and behavior
 
 ### Realtime speech (`bidi`, the default)
@@ -142,6 +178,23 @@ Consultations need session persistence:
 ```
 
 `toolPolicy` can be `none`, `safe-read-only` or `owner`. See [Owner consultations](#owner-consultations).
+
+### Hanging up and inviting people
+
+Gemini Live and `gpt-realtime-2.1` hang up and invite people themselves, without asking
+your agent:
+
+- **Hang up.** Anyone on the call can ask the speech model to hang up. It also hangs up
+  once you have both said goodbye. It says goodbye first and hangs up when that finishes
+  playing, or straight away if someone talks over the goodbye. Once it decides to hang
+  up, it doesn't change its mind. In a conference it leaves, and the others stay on the
+  call.
+- **Invite.** In a conference with [owner tools](#owner-tools-in-a-conference), it can ring
+  group members listed in `outboundAllowTo` when someone asks. A read-only conference
+  can't invite anyone.
+
+The `gpt-live` models and `agent` mode do these through the agent's `wechat_call` tool,
+and only for an owner.
 
 ### Agent and text to speech (`agent`)
 

@@ -17,11 +17,20 @@ pub(super) struct MessageIdentity {
     content_hash: String,
     quoted_server_id: Option<String>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct FavoriteIdentity {
+    pub(super) favorite_id: u32,
+    pub(super) data_id: String,
+    pub(super) item_hash: String,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AuthorizedPlan {
     #[serde(default)]
     pub(super) identity: Option<MessageIdentity>,
+    #[serde(default)]
+    pub(super) favorite: Option<FavoriteIdentity>,
     #[serde(flatten)]
     pub(super) plan: DownloadPlan,
 }
@@ -63,25 +72,39 @@ pub(super) fn capture(message: &wechat_profile::Message) -> Result<MessageIdenti
             .and_then(|app| app.reference.map(|reference| reference.0)),
     })
 }
+/// Open and deserialize a sealed `media_assets.plan` record using `vault`.
+pub(super) fn open_asset_plan(
+    vault: &wechat_store::vault::Vault,
+    account: &str,
+    row: &MediaAssetRecord,
+) -> Result<AuthorizedPlan> {
+    let bytes = vault
+        .open_record(account, &format!("plan:{}", row.id), &row.plan)
+        .map_err(|_| anyhow::anyhow!(codes::MEDIA_IDENTITY_UNAVAILABLE))?;
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(codes::MEDIA_IDENTITY_UNAVAILABLE))
+}
+
 impl Core {
     pub(super) fn asset_plan(
         &self,
         account: &str,
         row: &MediaAssetRecord,
     ) -> Result<AuthorizedPlan> {
-        let bytes = self
-            .vault
-            .open_record(account, &format!("plan:{}", row.id), &row.plan)
-            .map_err(|_| anyhow::anyhow!(codes::MEDIA_IDENTITY_UNAVAILABLE))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!(codes::MEDIA_IDENTITY_UNAVAILABLE))
+        open_asset_plan(&self.vault, account, row)
     }
-    pub(super) fn authorize_media_record(
+    pub(crate) fn authorize_media_record(
         &self,
         account: &str,
         row: &MediaAssetRecord,
     ) -> Result<()> {
         let Some(source) = row.message_id.as_deref() else {
+            if row.metadata.get("favoriteId").is_some() {
+                let favorite = self
+                    .asset_plan(account, row)?
+                    .favorite
+                    .context(codes::MEDIA_IDENTITY_UNAVAILABLE)?;
+                self.authorize_favorite_media(account, &favorite)?;
+            }
             return Ok(());
         };
         let binding = self

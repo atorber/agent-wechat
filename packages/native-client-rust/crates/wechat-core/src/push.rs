@@ -1,5 +1,8 @@
+use super::openim_sync::OpenImTrigger;
 use super::*;
 use wechat_error::codes;
+use wechat_protocol::favorites::FavoriteSyncScene;
+use wechat_protocol::openim::{ContactSyncScene, OPENIM_SELECTOR};
 use wechat_protocol::wire::{Heartbeat, SyncBatch};
 
 fn heartbeat_interval(heartbeat: &Heartbeat) -> Duration {
@@ -89,7 +92,7 @@ impl Core {
                         if core.push_allowed(&account).unwrap_or(false) {
                             let _ = core.store.append_event_once(&account,
                                 &format!("push:reconnecting:{}", wechat_store::unix_seconds() / 60),
-                                "account.push", &json!({"state":"reconnecting","fallback":"heartbeat_polling","reason":if authentication_required(&error){"auth_required"}else{"connection_unavailable"}}));
+                                &wechat_store::Diagnostic::new(wechat_store::EventKind::AccountPush, json!({"state":"reconnecting","fallback":"heartbeat_polling","reason":if authentication_required(&error){"auth_required"}else{"connection_unavailable"}})));
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(backoff)).await;
@@ -144,11 +147,29 @@ impl Core {
         .await?;
         // Catch-up uses the same durable staging/projection path as manual sync.
         // Only a fully drained baseline makes later commits live inbound events.
-        connection = self
-            .drain_push_sync(account, connection, &fence, 6, "catchup")
+        connection = self.drain_push_sync(account, connection, &fence, 6).await?;
+        // Linux's post-login order: NewSync, then WeCom 810, the contact
+        // drain, then WeCom 15031 (scene 7).
+        let login = self
+            .run_openim_sync(account, &fence, OpenImTrigger::Login)
+            .await;
+        self.openim_outcome(account, login)?;
+        self.drain_contact_sync(account, &fence, ContactSyncScene::Login, 0)
             .await?;
-        self.drain_contact_sync(account, &fence).await?;
+        let login = self
+            .drain_openim_contact_sync(
+                account,
+                &fence,
+                ContactSyncScene::Login,
+                0,
+                OpenImTrigger::Login,
+            )
+            .await;
+        self.openim_outcome(account, login)?;
         ready.store(true, Ordering::Release);
+        // The push request itself returns only when the connection ends.
+        self.session_accepted(account, &fence, "push");
+        self.start_favorites_sync(account, FavoriteSyncScene::Login);
         // Exit any longer polling sleep so push-connected housekeeping and
         // backed-off background work resume on the shorter push cadence.
         self.wake_account(account);
@@ -164,8 +185,7 @@ impl Core {
         self.sticker_reconnected(account)?;
         self.store.append_event(
             account,
-            "account.push",
-            &json!({"state":"connected","transport":if self.upstream.kind() == crate::upstream::UpstreamKind::Simulator {"simulator"} else {"native_longlink"}}),
+            &wechat_store::Diagnostic::new(wechat_store::EventKind::AccountPush, json!({"state":"connected","transport":if self.upstream.kind() == crate::upstream::UpstreamKind::Simulator {"simulator"} else {"native_longlink"}})),
         )?;
         let mut next_heartbeat = Instant::now() + heartbeat_interval(&heartbeat);
         let _running = self.loop_running(crate::LoopKind::Push);
@@ -195,13 +215,10 @@ impl Core {
                     Ok((connection, beat))
                 })
                 .await?;
-                connection = result.0;
                 next_heartbeat = Instant::now() + heartbeat_interval(&result.1);
-                if result.1.selector & 7 != 0 {
-                    connection = self
-                        .drain_push_sync(account, connection, &fence, 7, "heartbeat")
-                        .await?;
-                }
+                connection = self
+                    .on_push_heartbeat(account, result.0, &fence, &result.1)
+                    .await?;
             }
             let pieces = mailbox.clone();
             let result = blocking(move || {
@@ -215,19 +232,94 @@ impl Core {
             .await?;
             connection = result.0;
             if let Some(notification) = result.1 {
-                // Recheck after waiting; an old socket cannot act after logout,
-                // disconnect or replacement of its authenticated key generation.
-                self.push_state(account, &fence)?;
-                self.store.append_event(account,"account.push",&json!({"state":"notified","command":notification.command,"selector":notification.selector}))?;
-                if notification.command == 356 {
-                    self.drain_contact_sync(account, &fence).await?;
-                } else {
-                    connection = self
-                        .drain_push_sync(account, connection, &fence, 1, "native_push")
-                        .await?;
-                }
+                connection = self
+                    .on_push_notice(account, connection, &fence, notification)
+                    .await?;
             }
         }
+    }
+    /// Act on a push heartbeat's selector. The Moments sync is asked for
+    /// first, so a failed message drain can't drop it; it still waits for the
+    /// last page of a catch-up. Then message work, then WeCom sync.
+    pub(crate) async fn on_push_heartbeat(
+        self: &Arc<Self>,
+        account: &str,
+        mut connection: Box<dyn crate::upstream::PushConnection>,
+        fence: &SessionFence,
+        beat: &wechat_protocol::wire::Heartbeat,
+    ) -> Result<Box<dyn crate::upstream::PushConnection>> {
+        if beat.requests_moments_sync() {
+            self.request_moments_sync(account, true);
+        }
+        if beat.requests_message_sync() {
+            connection = self.drain_push_sync(account, connection, fence, 7).await?;
+        }
+        if beat.selector & OPENIM_SELECTOR != 0 {
+            let run = self
+                .run_openim_sync(account, fence, OpenImTrigger::Heartbeat)
+                .await;
+            self.openim_outcome(account, run)?;
+        }
+        Ok(connection)
+    }
+    /// Act on one push notice: the contact or WeCom contact sync, WeCom
+    /// sync, the Favorites sync, or message work and the Moments sync. A
+    /// notice's Moments bit is taken first, so a failed sync can't drop it.
+    pub(crate) async fn on_push_notice(
+        self: &Arc<Self>,
+        account: &str,
+        mut connection: Box<dyn crate::upstream::PushConnection>,
+        fence: &SessionFence,
+        notification: wechat_protocol::push::Notification,
+    ) -> Result<Box<dyn crate::upstream::PushConnection>> {
+        // Recheck after waiting; an old socket cannot act after logout,
+        // disconnect or replacement of its authenticated key generation.
+        self.push_state(account, fence)?;
+        // Counted, not logged: one event per notice crowded the event log.
+        self.count_sync(crate::SyncWork::PushNotice);
+        if notification.is_contact_notice() {
+            let notify = u64::from(notification.selector);
+            let run = self
+                .drain_contact_sync(account, fence, ContactSyncScene::Notified, notify)
+                .await;
+            self.sync_outcome(crate::SyncWork::ContactSyncFailed, run)?;
+        } else if notification.is_openim_contact_notice() {
+            let notify = u64::from(notification.selector);
+            let run = self
+                .drain_openim_contact_sync(
+                    account,
+                    fence,
+                    ContactSyncScene::Notified,
+                    notify,
+                    OpenImTrigger::Notified,
+                )
+                .await;
+            self.openim_outcome(account, run)?;
+        } else if notification.is_openim_sync_notice() {
+            // The same notice can also carry the Moments bit.
+            if notification.requests_moments_sync() {
+                self.request_moments_sync(account, true);
+            }
+            let run = self
+                .run_openim_sync(account, fence, OpenImTrigger::Push)
+                .await;
+            self.openim_outcome(account, run)?;
+        } else if notification.is_favorites_notice() {
+            // Every notice runs the whole sync, as the official client
+            // does, whatever stream it names.
+            self.start_favorites_sync(account, FavoriteSyncScene::Notified);
+        } else {
+            // A sync notice asks for message work, the Moments sync or both;
+            // a Moments-only notice syncs no messages. The Moments sync waits
+            // for the last page of the message catch-up.
+            if notification.requests_moments_sync() {
+                self.request_moments_sync(account, true);
+            }
+            if notification.requests_message_sync() {
+                connection = self.drain_push_sync(account, connection, fence, 1).await?;
+            }
+        }
+        Ok(connection)
     }
     pub(super) async fn drain_push_sync(
         self: &Arc<Self>,
@@ -235,16 +327,15 @@ impl Core {
         mut connection: Box<dyn crate::upstream::PushConnection>,
         fence: &SessionFence,
         scene: u32,
-        trigger: &str,
     ) -> Result<Box<dyn crate::upstream::PushConnection>> {
+        let mut openim_wanted = false;
         for _ in 0..8 {
             let replay = self.lock_sync_replay(account).await?;
             let guard = self.lock_account(account).await?;
             let core = self.clone();
             let owned = account.to_owned();
             let active = fence.clone();
-            let trigger = trigger.to_owned();
-            let (next, continuation) = blocking(move || {
+            let (next, continuation, openim) = blocking(move || {
                 let _replay = replay;
                 let mut permit = crate::account_network::AccountNetworkPermit {
                     guard: Some(guard),
@@ -261,12 +352,13 @@ impl Core {
                 })?;
                 core.save_push_state(&owned, &state, &expected, &active)?;
                 let continuation = batch.continuation;
+                // Linux runs WeCom sync (CGI 810) when a NewSync continue flag
+                // has its bit.
+                let openim = batch.flags & OPENIM_SELECTOR != 0;
                 let replay_fence = core.session_fence(&owned)?;
                 core.commit_sync_batch_with_yield(
                     &owned,
                     batch,
-                    "longlink",
-                    &trigger,
                     Some(&mut || {
                         permit.transfer(&core, &owned, || Ok(()))?;
                         // A long link also needs validation by the current daemon
@@ -274,11 +366,18 @@ impl Core {
                         core.push_state(&owned, &replay_fence).map(|_| ())
                     }),
                 )?;
-                Ok((connection, continuation))
+                Ok((connection, continuation, openim))
             })
             .await?;
             connection = next;
+            openim_wanted |= openim;
             if !continuation {
+                if openim_wanted {
+                    let run = self
+                        .run_openim_sync(account, fence, OpenImTrigger::NewSyncFlag)
+                        .await;
+                    self.openim_outcome(account, run)?;
+                }
                 return Ok(connection);
             }
         }
@@ -291,19 +390,15 @@ impl Core {
         self: &Arc<Self>,
         account: &str,
         batch: SyncBatch,
-        transport: &str,
-        trigger: &str,
     ) -> Result<Value> {
-        self.commit_sync_batch_with_yield(account, batch, transport, trigger, None)
+        self.commit_sync_batch_with_yield(account, batch, None)
     }
 
     /// Journal the whole response and received cursor before applying it in chunks.
-    pub(super) fn commit_sync_batch_with_yield(
+    pub(crate) fn commit_sync_batch_with_yield(
         self: &Arc<Self>,
         account: &str,
         batch: SyncBatch,
-        transport: &str,
-        trigger: &str,
         yield_writer: Option<&mut dyn FnMut() -> Result<()>>,
     ) -> Result<Value> {
         let caught_up = self.store.runtime(account, "history-caught-up")?.is_some();
@@ -324,17 +419,25 @@ impl Core {
         }
         let continuation = batch.continuation;
         let command_count = batch.commands.len();
+        // The reply's continue flag can ask for a Moments sync, as in the
+        // official client after every NewSync reply.
+        let moments = batch.requests_moments_sync();
         drop(batch);
+        // Noted before projection, so a failed projection can't drop it.
+        self.defer_moments_sync(account, moments);
         let projection = self.project_pending_with_yield(account, true, yield_writer)?;
         let _ = self.schedule_sticker_reconciliation(account);
         // Only a worker start clears it, so a batch that found it set has
         // nothing to write.
         if !continuation && !caught_up {
             self.store.put_runtime(account, "history-caught-up", b"1")?;
+            self.queue_contact_profile_backfill(account)?;
         }
-        self.store.append_event(account,"sync.received",&json!({"batchId":id,"commandCount":command_count,"profileProjection":"pending","continuation":continuation,"transport":transport,"trigger":trigger}))?;
+        self.count_sync(crate::SyncWork::SyncBatch);
+        let pending = self.store.pending_sync_count(account)?;
+        self.after_newsync_page(account, continuation, moments, pending)?;
         Ok(
-            json!({"batchId":id,"commandCount":command_count,"continuation":continuation,"projection":projection,"profileProjection":if self.store.pending_sync_count(account)?==0{"complete"}else{"pending"},"checkpointProjection":if self.store.pending_cursor_projection(account)?{"pending"}else{"complete"}}),
+            json!({"batchId":id,"commandCount":command_count,"continuation":continuation,"projection":projection,"profileProjection":if pending==0{"complete"}else{"pending"},"checkpointProjection":if self.store.pending_cursor_projection(account)?{"pending"}else{"complete"}}),
         )
     }
 }

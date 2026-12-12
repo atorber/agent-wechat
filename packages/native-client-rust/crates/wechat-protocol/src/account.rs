@@ -937,13 +937,23 @@ pub(crate) use scoped::RequestScope;
 mod push;
 pub use push::AsyncPushConnection;
 
+#[path = "account_groups.rs"]
+mod groups;
 #[path = "account_operations.rs"]
 mod operations;
 
 #[path = "account_app_msg.rs"]
 mod app_msg;
+#[path = "account_favorites.rs"]
+mod favorites_operations;
+#[path = "account_moments.rs"]
+mod moments_operations;
 #[path = "account_pat.rs"]
 mod pat_operations;
+#[path = "account_payments.rs"]
+mod payment_operations;
+#[path = "account_webview.rs"]
+mod webview_operations;
 
 async fn wait_for_poll<R, C, S>(reply: R, cancellation: C, stopped: S) -> Result<Vec<u8>>
 where

@@ -57,8 +57,12 @@ fn action_name(action: &GroupMutation) -> &'static str {
         GroupMutation::RemoveMembers { .. } => "remove_members",
         GroupMutation::MyName { .. } => "my_name",
         GroupMutation::ClearAnnouncement { .. } => "clear_announcement",
+        GroupMutation::SetAnnouncement { .. } => "set_announcement",
         GroupMutation::Mute { .. } => "mute",
         GroupMutation::Pin { .. } => "pin",
+        GroupMutation::Fold { .. } => "fold",
+        GroupMutation::Remark { .. } => "remark",
+        GroupMutation::SaveToContacts { .. } => "save_to_contacts",
     }
 }
 fn integer(fields: &RawFields, name: &str) -> Option<i64> {
@@ -106,6 +110,7 @@ impl Core {
             }
         ));
         value["minimized"] = json!(flag.map(|f| f & 0x10000000 != 0));
+        value["savedToContacts"] = json!(flag.map(|f| f & 1 != 0));
         value["isInGroup"] = json!(
             integer(&contact.raw_fields, "is_in_chat_room").and_then(|n| match n {
                 1 => Some(true),
@@ -165,6 +170,11 @@ impl Core {
     ) -> Result<Operation> {
         if self.stopping.load(Ordering::Acquire) {
             bail!(codes::SERVICE_STOPPING);
+        }
+        // A WeCom chat is pinned and muted with CGI 806, a contact request,
+        // as the official client does.
+        if let Some(action) = super::contact_requests::wecom_chat_setting(&action) {
+            return self.mutate_contact(account, action, key).await;
         }
         let operation_guard = self.lock_operation(account, "group_recall").await?;
         let (op, created, guard) = self.admit_group_guarded(account, action, key).await?;
@@ -227,7 +237,6 @@ impl Core {
         })
         .await
     }
-    #[expect(clippy::too_many_lines)]
     fn admit_group(
         &self,
         account: &str,
@@ -243,54 +252,7 @@ impl Core {
         }
         let mut state = self.account_state(account)?;
         action.validate(&state.own_username)?;
-        let mut minimized = false;
-        if let Some(target) = action.target() {
-            let contact = self.group_contact(account, target)?;
-            if matches!(
-                action,
-                GroupMutation::Mute { .. } | GroupMutation::Pin { .. }
-            ) && !target.ends_with("@chatroom")
-            {
-                ensure!(
-                    !contact.is_group
-                        && contact.local_type == Some(1)
-                        && contact_not_deleted(&contact.raw_fields)
-                        && integer(&contact.raw_fields, "flag").is_some_and(|flag| u32::try_from(
-                            flag
-                        )
-                        .is_ok()
-                            && flag & 1 != 0),
-                    codes::ORDINARY_CONTACT_REQUIRED
-                );
-            } else {
-                ensure!(
-                    contact.is_group
-                        && contact.local_type == Some(2)
-                        && contact_not_deleted(&contact.raw_fields)
-                        && integer(&contact.raw_fields, "is_in_chat_room") == Some(1),
-                    codes::ORDINARY_GROUP_REQUIRED
-                );
-                let flag =
-                    integer(&contact.raw_fields, "flag").context(codes::GROUP_STATE_INCOMPLETE)?;
-                minimized = flag & 0x10000000 != 0;
-            }
-            if matches!(action, GroupMutation::Pin { .. }) {
-                let reader = self.profile_reader_owned(account)?;
-                ensure!(
-                    reader
-                        .thread_pinned(&[target.to_owned()])?
-                        .get(target)
-                        .copied()
-                        .flatten()
-                        .is_some(),
-                    codes::ORDINARY_THREAD_REQUIRED
-                );
-                ensure!(
-                    reader.thread_exists(target)?,
-                    codes::THREAD_SESSION_UNAVAILABLE
-                );
-            }
-        }
+        let minimized = self.check_group_target(account, &action)?;
         if matches!(
             action,
             GroupMutation::Create { .. } | GroupMutation::AddMembers { .. }
@@ -307,46 +269,15 @@ impl Core {
             }
         }
         let mut pin_clear_folded_primary = false;
-        let requests = if let GroupMutation::Pin { thread_id, pinned } = &action {
-            let reply = self.metadata_contact_reply(account, std::slice::from_ref(thread_id))?;
-            ensure!(
-                reply.value.contacts.len() == 1
-                    && reply.value.results.iter().all(|result| *result == 0),
-                codes::CONTACT_SNAPSHOT_UNAVAILABLE
-            );
-            let record = &reply.value.contacts[0];
-            let requests = wechat_protocol::contact_pinning_requests(record, *pinned)
-                .context(codes::THREAD_PINNING_UNAVAILABLE)?;
-            let fields = wechat_protocol::protobuf::decode(&record.raw)?;
-            pin_clear_folded_primary = *pinned
-                && if thread_id.ends_with("@chatroom") {
-                    wechat_protocol::protobuf::scalar(&fields, 8)? & 0x10000000 != 0
-                } else {
-                    wechat_protocol::protobuf::scalar(&fields, 83)? & 0x80 != 0
-                };
-            state = self.account_state(account)?;
-            requests
-        } else if let GroupMutation::Mute { thread_id, muted } = &action {
-            if !thread_id.ends_with("@chatroom") {
-                let reply =
-                    self.metadata_contact_reply(account, std::slice::from_ref(thread_id))?;
-                ensure!(
-                    reply.value.contacts.len() == 1
-                        && reply.value.results.iter().all(|result| *result == 0),
-                    codes::CONTACT_SNAPSHOT_UNAVAILABLE
-                );
-                let request = wechat_protocol::contact_notification_request(
-                    &reply.value.contacts[0],
-                    *muted,
-                )?;
-                state = self.account_state(account)?;
-                vec![request]
-            } else {
-                group_mutation_requests(&state, &action, minimized)?
-            }
-        } else {
-            group_mutation_requests(&state, &action, minimized)?
-        };
+        let requests =
+            match self.snapshot_group_requests(account, &action, &mut pin_clear_folded_primary)? {
+                Some(requests) => {
+                    // The exact lookup may have renewed the session.
+                    state = self.account_state(account)?;
+                    requests
+                }
+                None => group_mutation_requests(&state, &action, minimized)?,
+            };
         let cipher = self
             .store
             .runtime(account, "account-state")?
@@ -368,20 +299,8 @@ impl Core {
             "local_notices_and_search_indexes_not_reconstructed",
             "unreturned_member_state_unconfirmed"
         ]);
-        // Thread notification operations share the guarded one-attempt journal.
-        if let GroupMutation::Mute { thread_id, .. } | GroupMutation::Pin { thread_id, .. } =
-            &action
-        {
-            result["threadId"] = json!(thread_id);
-            if !thread_id.ends_with("@chatroom") {
-                result["groupId"] = Value::Null;
-            }
-        }
-        if let GroupMutation::Pin { pinned, .. } = &action {
-            result["pinned"] = json!(pinned);
-            result["projectionGaps"] = json!([]);
-            result["crossDatabaseAtomic"] = json!(false);
-        }
+        // Chat settings share the guarded one-attempt journal.
+        threads::thread_result(&action, &mut result);
         let stamp = now();
         let op = Operation {
             id: uuid::Uuid::new_v4().to_string(),
@@ -483,9 +402,7 @@ impl Core {
                 Err(_) => return self.hold_group(account, id),
             };
             receipts.replies.push(raw);
-            if matches!(attempt.action, GroupMutation::Pin { .. }) && rpc.opcode == Some(2) {
-                receipts.pin_projection_time = Some(u32::try_from(wechat_store::unix_seconds())?);
-            }
+            threads::stamp_thread_receipt(&attempt.action, rpc, &mut receipts)?;
             self.store.receive_group_step(
                 account,
                 id,
@@ -558,7 +475,7 @@ impl Core {
                 .project_group_receipts(&op, &attempt, &receipts)
                 .is_ok();
             op.result["profileProjection"] = json!(if projected
-                && matches!(attempt.action, GroupMutation::Pin { .. })
+                && snapshots::projects_completely(&attempt.action)
                 && reply.accepted
                 && !keep_going
             {
@@ -618,15 +535,23 @@ impl Core {
         step: usize,
         code: &str,
     ) -> Result<Operation> {
-        op.state = "needs_review".into();
+        // A settings change whose reply never arrived can simply be sent
+        // again, so it ends as a retryable failure instead of waiting for
+        // review; the attempt itself is still never sent twice. A reply that
+        // arrived but couldn't be verified stays for review, so repair can
+        // still confirm it from the kept bytes.
+        let repeatable =
+            crate::group_change_is_repeatable(&attempt.action) && receipts.replies.len() <= step;
+        op.state = if repeatable { "failed" } else { "needs_review" }.into();
+        op.result["retryable"] = json!(repeatable);
         op.updated_at = now();
         op.result["remoteOutcome"] = json!("unknown");
         op.result["code"] = json!(code);
         if self.project_group_receipts(&op, attempt, receipts).is_ok() {
             op.result["profileProjection"] = json!("partial");
         }
-        self.store
-            .advance_group_mutation(&op, "needs_review", step)?;
+        let phase = if repeatable { "failed" } else { "needs_review" };
+        self.store.advance_group_mutation(&op, phase, step)?;
         Ok(op)
     }
     fn hold_group(&self, account: &str, id: &str) -> Result<Operation> {
@@ -672,80 +597,15 @@ impl Core {
                 .as_deref()
                 .or(attempt.action.target())
                 .context(codes::GROUP_REPLY_IDENTITY_MISSING)?;
-            if let GroupMutation::Pin { thread_id, pinned } = &attempt.action {
-                if rpc.opcode == Some(74) {
-                    wechat_profile::apply_native_group_edit(
-                        &location,
-                        &keys,
-                        thread_id,
-                        NativeGroupEdit::Unfold {
-                            own: attempt.own.clone(),
-                        },
-                        &options,
-                    )?;
-                } else if rpc.opcode == Some(2) {
-                    ensure!(
-                        wechat_profile::apply_contact_pin_patch(
-                            &location,
-                            &keys,
-                            thread_id,
-                            *pinned,
-                            attempt.pin_clear_folded_primary,
-                            receipts
-                                .pin_projection_time
-                                .context(codes::PIN_PROJECTION_TIMESTAMP_MISSING)?,
-                            &options
-                        )?
-                        .is_some(),
-                        codes::CONTACT_STATE_INCOMPLETE
-                    );
-                    // Oplog2 accepted the complete primary flag baseline from
-                    // the refreshed contact, including unrelated preferences.
-                    // Match that accepted record rather than restoring stale
-                    // bits from the pre-refresh local cache.
-                    let outer = p::decode(&rpc.body)?;
-                    let list = p::decode(p::data(&outer, 1)?)?;
-                    let item = p::decode(p::data(&list, 2)?)?;
-                    ensure!(p::scalar(&item, 1)? == 2, codes::INVALID_PIN_RECEIPT);
-                    let contact = p::decode(&p::unbuffer(p::data(&item, 2)?)?)?;
-                    let flag = u32::try_from(p::scalar(&contact, 8)?)?;
-                    wechat_profile::apply_contact_patch(
-                        &location,
-                        &keys,
-                        &ContactProjection {
-                            username: thread_id.clone(),
-                            fields: [("flag".into(), SqlValue::Integer(flag.to_string()))]
-                                .into_iter()
-                                .collect(),
-                        },
-                        &options,
-                    )?;
-                    self.store.clear_runtime(
-                        account,
-                        &format!("contact-pinning-unresolved:{thread_id}"),
-                    )?;
-                } else {
-                    bail!(codes::INVALID_PIN_RECEIPT);
-                }
+            if self.project_snapshot_step(
+                account,
+                (&location, &keys, &options),
+                attempt,
+                receipts,
+                rpc,
+            )? {
                 changed = true;
                 continue;
-            }
-            if let GroupMutation::Mute { thread_id, muted } = &attempt.action {
-                if !thread_id.ends_with("@chatroom") {
-                    ensure!(
-                        wechat_profile::apply_contact_mute_patch(
-                            &location, &keys, thread_id, *muted, &options
-                        )?
-                        .is_some(),
-                        codes::CONTACT_STATE_INCOMPLETE
-                    );
-                    self.store.clear_runtime(
-                        account,
-                        &format!("contact-notifications-unresolved:{thread_id}"),
-                    )?;
-                    changed = true;
-                    continue;
-                }
             }
             if rpc.cgi == 119 {
                 let mut contact = RawFields::new();
@@ -976,8 +836,18 @@ impl Core {
         attempt: &Attempt,
         receipt_count: usize,
     ) -> Result<()> {
-        if let GroupMutation::Pin { thread_id, .. } = &attempt.action {
-            self.store.append_event_once(&op.account_id, &format!("thread-pin:{}:{receipt_count}", op.id), "thread.updated", &json!({"operationId":op.id,"threadId":thread_id,"origin":"native_mutation","refetchRequired":true}))?;
+        if let GroupMutation::Pin { thread_id, .. } | GroupMutation::Fold { thread_id, .. } =
+            &attempt.action
+        {
+            let setting = action_name(&attempt.action);
+            let key = format!("thread-{setting}:{}:{receipt_count}", op.id);
+            let event = crate::ThreadUpdatedEvent {
+                operation_id: Some(op.id.clone()),
+                origin: Some("native_mutation".into()),
+                refetch_required: Some(true),
+                ..crate::ThreadUpdatedEvent::of(thread_id)
+            };
+            self.store.append_event_once(&op.account_id, &key, &event)?;
             return Ok(());
         }
         if let GroupMutation::Mute { thread_id, .. } = &attempt.action {
@@ -985,13 +855,31 @@ impl Core {
                 self.store.append_event_once(
                     &op.account_id,
                     &format!("contact-mutation:{}:{receipt_count}", op.id),
-                    "contacts.updated",
-                    &json!({"operationId":op.id,"contactId":thread_id,"origin":"native_mutation"}),
+                    &crate::ContactUpdatedEvent {
+                        action: Some(action_name(&attempt.action).to_owned()),
+                        operation_id: Some(op.id.clone()),
+                        origin: Some("native_mutation".into()),
+                        ..crate::ContactUpdatedEvent::of(thread_id)
+                    },
                 )?;
                 return Ok(());
             }
         }
-        self.store.append_event_once(&op.account_id, &format!("group-mutation:{}:{receipt_count}", op.id), "group.updated", &json!({"operationId":op.id,"action":action_name(&attempt.action),"groupId":op.result["groupId"],"source":"native_mutation","remoteOutcome":"accepted_steps","receiptCount":receipt_count,"profileProjection":"partial"}))?;
+        let projection = if snapshots::projects_completely(&attempt.action) {
+            wechat_store::ProfileProjection::Complete
+        } else {
+            wechat_store::ProfileProjection::Partial
+        };
+        let event = crate::GroupUpdatedEvent {
+            action: Some(action_name(&attempt.action).to_owned()),
+            group_id: op.result["groupId"].as_str().map(str::to_owned),
+            operation_id: Some(op.id.clone()),
+            receipt_count: Some(receipt_count),
+            remote_outcome: Some("accepted_steps".into()),
+            ..crate::GroupUpdatedEvent::of("", "native_mutation", projection)
+        };
+        let key = format!("group-mutation:{}:{receipt_count}", op.id);
+        self.store.append_event_once(&op.account_id, &key, &event)?;
         Ok(())
     }
     pub(crate) fn repair_group_mutations(&self, account: &str) -> Result<usize> {
@@ -1038,7 +926,7 @@ impl Core {
                 .is_ok()
             {
                 op.result["profileProjection"] = json!(if fully_accepted
-                    && matches!(attempt.action, GroupMutation::Pin { .. })
+                    && snapshots::projects_completely(&attempt.action)
                 {
                     "complete"
                 } else {
@@ -1076,6 +964,12 @@ impl Core {
     }
 }
 
+#[path = "group_qr.rs"]
+mod qr;
+#[path = "group_snapshots.rs"]
+mod snapshots;
 #[cfg(test)]
 #[path = "groups_tests.rs"]
 pub(super) mod tests;
+#[path = "group_threads.rs"]
+mod threads;

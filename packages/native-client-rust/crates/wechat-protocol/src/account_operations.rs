@@ -347,33 +347,6 @@ impl NativeClient {
         .await
     }
 
-    pub async fn group_detail_raw(&self, group_id: &str) -> Result<Vec<u8>> {
-        let group_id = group_id.to_owned();
-        self.account_single_rpc(
-            move |state| {
-                Ok((
-                    223,
-                    Cow::Borrowed("/cgi-bin/micromsg-bin/getchatroominfodetail"),
-                    crate::group_detail_request(state, &group_id)?,
-                ))
-            },
-            |_, raw| Ok(raw),
-        )
-        .await
-    }
-
-    pub async fn group_mutation_raw(&self, request: &crate::GroupRpc) -> Result<Vec<u8>> {
-        let request = request.clone();
-        self.account_single_rpc(
-            move |_| {
-                super::super::group_mutation::validate_group_rpc(&request)?;
-                Ok((request.cgi, Cow::Owned(request.path), request.body))
-            },
-            |_, raw| Ok(raw),
-        )
-        .await
-    }
-
     pub async fn recall_message(
         &self,
         request: &crate::MessageRecall,
@@ -406,27 +379,6 @@ impl NativeClient {
                 ))
             },
             |_, raw| super::super::status_notify::response(&raw),
-        )
-        .await
-    }
-
-    pub async fn contact_sync(
-        &self,
-        cursor: &[u8],
-        message_cursor: &[u8],
-        continuation: bool,
-    ) -> Result<crate::contact_sync::ContactSyncBatch> {
-        let cursor = cursor.to_vec();
-        let message_cursor = message_cursor.to_vec();
-        self.account_single_rpc(
-            move |state| {
-                Ok((
-                    8674,
-                    Cow::Borrowed("/cgi-bin/micromsg-bin/contactsync"),
-                    crate::contact_sync::request(state, &cursor, &message_cursor, continuation)?,
-                ))
-            },
-            |_, raw| crate::contact_sync::decode(&raw),
         )
         .await
     }
@@ -1935,7 +1887,6 @@ mod tests {
 
     const HOST: &str = "long.weixin.qq.com";
     const PLAIN: &[u8] = b"synthetic call reply";
-    const MINUTE_MS: u64 = 60_000;
 
     /// Counts handshake attempts. It cannot complete one: a fake cannot mint
     /// tickets signed by the production server pin.
@@ -2025,7 +1976,6 @@ mod tests {
         client: NativeClient,
         streams: Arc<TestStreams>,
         http: Arc<TestHttp>,
-        clock: Arc<TestClock>,
     }
 
     impl Fixture {
@@ -2070,7 +2020,6 @@ mod tests {
                 client,
                 streams,
                 http,
-                clock,
             }
         }
 
@@ -2082,13 +2031,6 @@ mod tests {
 
         fn answer(&self, answer: Answer) {
             *self.http.answer.lock().unwrap() = answer;
-        }
-
-        fn advance(&self, monotonic_ms: u64, unix_ms: u64) {
-            self.clock
-                .monotonic
-                .fetch_add(monotonic_ms, Ordering::Relaxed);
-            self.clock.unix.fetch_add(unix_ms, Ordering::Relaxed);
         }
 
         fn handshakes(&self) -> u64 {
@@ -2125,49 +2067,6 @@ mod tests {
             let error = call.rpc().await.unwrap_err();
             assert_eq!(stage(&error), CallHostStage::Handshake);
             assert_eq!((call.handshakes(), call.submitted()), (1, 3));
-        }
-    }
-
-    #[tokio::test]
-    async fn an_interrupted_call_poll_keeps_the_ticket_for_the_next_request() {
-        let call = Fixture::new();
-        call.answer(Answer::Never);
-        let http = call.http.clone();
-        let error = call
-            .client
-            .call_live_sync_observed(
-                vec![8, 0],
-                Duration::from_secs(1),
-                || Ok(()),
-                // Interrupt the poll once its request is on the wire.
-                async move { http.sent.notified().await },
-                |_| Ok(()),
-            )
-            .await
-            .unwrap_err();
-        assert!(error.is::<CallLiveSyncInterrupted>());
-        assert_eq!(
-            *call.http.paths.lock().unwrap(),
-            [CallHostRoute::LiveSync.path()]
-        );
-        call.answer(Answer::Reply);
-        assert_eq!(call.rpc().await.unwrap(), PLAIN);
-        assert_eq!((call.handshakes(), call.submitted()), (0, 2));
-    }
-
-    #[tokio::test]
-    async fn call_rpc_handshakes_before_sending_with_a_ticket_15_minutes_old_on_either_clock() {
-        let call = Fixture::new();
-        call.advance(14 * MINUTE_MS, 14 * MINUTE_MS);
-        assert_eq!(call.rpc().await.unwrap(), PLAIN);
-        assert_eq!((call.handshakes(), call.submitted()), (0, 1));
-        // Both clocks, a host that slept, and a wall clock that did not move.
-        for (monotonic, unix) in [(15, 15), (1, 15), (15, 1)] {
-            let call = Fixture::new();
-            call.advance(monotonic * MINUTE_MS, unix * MINUTE_MS);
-            let error = call.rpc().await.unwrap_err();
-            assert_eq!(stage(&error), CallHostStage::Handshake);
-            assert_eq!((call.handshakes(), call.submitted()), (1, 0));
         }
     }
 

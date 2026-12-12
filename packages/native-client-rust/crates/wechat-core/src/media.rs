@@ -23,7 +23,7 @@ use wechat_store::{MediaAssetRecord, MediaJobRecord, OwnedMediaSource};
 #[path = "media_auto.rs"]
 mod automatic;
 #[path = "media_plain.rs"]
-mod plain;
+pub(crate) mod plain;
 #[path = "media_readback.rs"]
 mod readback;
 use plain::{OwnedPayload, Payload, PlainFile};
@@ -32,18 +32,28 @@ use readback::{read_back_uploaded_file, Readback};
 mod chat_history_items;
 #[path = "media_content.rs"]
 mod content;
+#[path = "media_favorites.rs"]
+pub(crate) mod favorites;
 pub(crate) use content::VerifiedContent;
 #[path = "media_discovery.rs"]
 mod discovery;
 use discovery::discover;
 #[path = "media_download.rs"]
 mod download;
+#[path = "media_image.rs"]
+pub(crate) mod images;
+#[cfg(test)]
+use images::{decode_send_image, image_decode_error};
+pub(crate) use images::{fit_jpeg, image_variants};
 #[path = "media_identity.rs"]
 mod identity;
 #[path = "media_listing.rs"]
 mod listing;
 #[path = "media_plan_compaction.rs"]
 mod plan_compaction;
+pub(crate) use plan_compaction::plan_bytes;
+#[path = "media_offline_trim.rs"]
+mod offline_trim;
 #[path = "media_send.rs"]
 mod send;
 #[path = "media_send_projection.rs"]
@@ -68,10 +78,11 @@ mod sticker_projection;
 mod sticker_send;
 #[path = "sticker_sync.rs"]
 mod sticker_sync;
+pub use offline_trim::{preview_account_trim_offline, trim_account_store_offline};
 #[path = "media_storage.rs"]
 mod storage;
 #[path = "media_video.rs"]
-mod video;
+pub(crate) mod video;
 #[path = "media_voice.rs"]
 pub(crate) mod voice;
 
@@ -151,6 +162,14 @@ enum DownloadPlan {
     ChatHistoryCdn {
         descriptor: MediaDescriptor,
         retry: Option<MediaQuality>,
+    },
+    /// One copy of a Favorites item attachment (`/downloadstorage` or `/downloadstoragev4`).
+    FavoriteCdn {
+        descriptor: wechat_protocol::favorites::FavoriteDownloadDescriptor,
+        #[serde(default)]
+        note_body: bool,
+        #[serde(default)]
+        markdown: bool,
     },
     /// Enterprise WeChat (WeCom) encrypted HTTP media (`tpurl`/`tphdurl`/`tpthumburl`/`tpvideourl`).
     TpHttp {
@@ -297,7 +316,7 @@ struct SendPlan {
     reuse_completed_upload: Option<CompletedUploadReuse>,
 }
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
-enum ImageVariantSizing {
+pub(crate) enum ImageVariantSizing {
     #[default]
     Legacy,
     DownscaleOnly,
@@ -661,7 +680,7 @@ impl Core {
             asset.reason = Some("sticker_preparation_expired".into());
             asset.content_url = None;
         }
-        if row.message_id.is_some() {
+        if row.message_id.is_some() || asset.favorite_id.is_some() {
             asset.advertised_byte_length =
                 automatic::advertised_length(&self.asset_plan(account, &row)?.plan);
         }
@@ -898,7 +917,7 @@ impl Core {
         }
         Ok(n)
     }
-    fn spawn_media_worker(self: &Arc<Self>, account: &str, id: &str) {
+    pub(crate) fn spawn_media_worker(self: &Arc<Self>, account: &str, id: &str) {
         let core = self.clone();
         let account = account.to_string();
         let id = id.to_string();
@@ -1024,13 +1043,22 @@ impl Core {
     }
     pub fn media_assets(&self, account: &str, message_id: &str) -> Result<Vec<MediaAsset>> {
         let reader = self.profile_reader_owned(account)?;
-        self.media_assets_with_reader(account, message_id, &reader)
+        self.media_assets_with_options(account, message_id, &reader, true)
     }
-    fn media_assets_with_reader(
+    pub(super) fn media_assets_for_auto_queue(
+        &self,
+        account: &str,
+        message_id: &str,
+    ) -> Result<Vec<MediaAsset>> {
+        let reader = self.profile_reader_owned(account)?;
+        self.media_assets_with_options(account, message_id, &reader, false)
+    }
+    fn media_assets_with_options(
         &self,
         account: &str,
         message_id: &str,
         reader: &wechat_profile::ProfileReader,
+        restore_profile_voice: bool,
     ) -> Result<Vec<MediaAsset>> {
         self.ensure_message_not_recalled_with_reader(account, message_id, reader)?;
         let own = self.profile_username(account)?;
@@ -1072,6 +1100,7 @@ impl Core {
             item: None,
             sidecar_only,
             limit,
+            restore_profile_voice,
         };
         let mut out = vec![];
         for (kind, variant, plan, filename) in plans {
@@ -1362,7 +1391,7 @@ impl Core {
         }
         Ok(public_job(account, &row))
     }
-    fn cache_asset(
+    pub(crate) fn cache_asset(
         &self,
         account: &str,
         id: &str,
@@ -1391,7 +1420,7 @@ impl Core {
                 codes::UNSUPPORTED_MEDIA
             );
             let bytes = payload.bytes().context(codes::UNSUPPORTED_MEDIA)?;
-            Some(self.cache_wxgf_preview(account, id, bytes)?)
+            self.cache_wxgf_preview(account, id, bytes).ok()
         } else {
             None
         };
@@ -1691,20 +1720,27 @@ impl Core {
             "failed"
         }
         .into();
+        let favorite_download = row.kind == "download" && row.data.get("favoriteId").is_some();
         row.retryable = !uncertain
             && row.phase != "rejected"
             && row.attempts < 3
-            && matches!(
-                code,
-                "transport_unavailable"
-                    | "media_worker_stopping"
-                    | "worker_interrupted"
-                    | "media_cancelled"
-                    | "media_disconnected"
-                    | "auth_required"
-                    | "channels_download_failed"
-                    | "channels_integrity_failed"
-            );
+            && if favorite_download {
+                matches!(row.state.as_str(), "failed" | "cancelled")
+                    && (code == "media_cancelled"
+                        || favorites::favorite_failure_retryable(Some(code)))
+            } else {
+                matches!(
+                    code,
+                    "transport_unavailable"
+                        | "media_worker_stopping"
+                        | "worker_interrupted"
+                        | "media_cancelled"
+                        | "media_disconnected"
+                        | "auth_required"
+                        | "channels_download_failed"
+                        | "channels_integrity_failed"
+                )
+            };
         row.error_code = Some(code.into());
         if matches!(
             row.kind.as_str(),
@@ -1786,6 +1822,11 @@ impl Core {
             DownloadPlan::ChatHistoryCdn { descriptor, retry } => {
                 self.download_chat_history_item(job, permit, descriptor, retry)?
             }
+            DownloadPlan::FavoriteCdn {
+                descriptor,
+                note_body,
+                markdown,
+            } => self.download_favorite_media(job, permit, descriptor, note_body, markdown)?,
             DownloadPlan::TpHttp { descriptor } => {
                 self.download_tp_http_media(job, permit, descriptor)?
             }
@@ -1861,7 +1902,8 @@ impl Core {
             };
             let complete = result.unwrap_or(false);
             self.store
-                .record_media_writeback_scan(account, family, id, complete)?;
+                .record_media_writeback_scan(account, family, id)?;
+            self.count_sync(crate::SyncWork::MediaWritebackExamined);
             if complete {
                 repaired += 1;
             } else {
@@ -1873,6 +1915,9 @@ impl Core {
         )
     }
     fn repair_cached_asset(&self, account: &str, mut asset: MediaAsset) -> Result<MediaAsset> {
+        if asset.favorite_id.is_some() {
+            return self.repair_favorite_cached_asset(account, asset);
+        }
         self.authorize_media_record(account, &self.store.media_asset(account, &asset.id)?)?;
         if asset.state != "available"
             || ["complete", "unsupported"].contains(&asset.official_writeback.as_str())
@@ -2399,7 +2444,12 @@ fn renews_failed_download(kind: MediaKind) -> bool {
 /// The stored asset mirrors its job's retryability. A new request can still renew a failed
 /// download of a renewable kind, so the API reports it as retryable.
 fn report_renewal(asset: &mut MediaAsset) {
-    if asset.state == "failed" && renews_failed_download(asset.kind) {
+    if asset.state != "failed" {
+        return;
+    }
+    if asset.favorite_id.is_some() {
+        asset.retryable = favorites::favorite_failure_retryable(asset.reason.as_deref());
+    } else if renews_failed_download(asset.kind) {
         asset.retryable = true;
     }
 }
@@ -2839,180 +2889,8 @@ impl Core {
         Ok(extract(&refreshed))
     }
 }
-fn hex_string(bytes: &[u8]) -> String {
+pub(crate) fn hex_string(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-fn image_variants(
-    bytes: &[u8],
-    standard: Option<Vec<u8>>,
-    thumbnail: Option<Vec<u8>>,
-    sizing: ImageVariantSizing,
-    quality: ImageSendQuality,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let decoded = decode_send_image(bytes)?;
-    let (original, original_image) = match quality {
-        ImageSendQuality::Original => {
-            let original = original_image_variant(bytes, &decoded)?;
-            // The previews come from the decoded source, which a large photo has
-            // already reduced, and are drawn upright because the unchanged
-            // original keeps its EXIF orientation.
-            let mut upright = decoded;
-            upright.apply_orientation(source_orientation(bytes));
-            (original, upright)
-        }
-        ImageSendQuality::Standard => {
-            let original = if bytes.len() <= 65520
-                && image::guess_format(bytes)? == image::ImageFormat::Jpeg
-                && wechat_protocol::media::inspect_image(bytes).is_ok()
-            {
-                bytes.to_vec()
-            } else {
-                fit_jpeg(&decoded, 1280, 65520, sizing)?
-            };
-            let original_image = image::load_from_memory(&original)?;
-            (original, original_image)
-        }
-    };
-    let supplied_jpeg = |raw: Vec<u8>| -> Result<Vec<u8>> {
-        ensure!(
-            raw.len() <= 65520 && image::guess_format(&raw)? == image::ImageFormat::Jpeg,
-            codes::UNSUPPORTED_IMAGE_VARIANT
-        );
-        wechat_protocol::media::inspect_image(&raw)?;
-        Ok(raw)
-    };
-    let standard = match standard {
-        Some(s) => supplied_jpeg(s)?,
-        None => fit_jpeg(&original_image, 640, 65520, sizing)?,
-    };
-    let standard_image = image::load_from_memory(&standard)?;
-    let thumbnail = match thumbnail {
-        Some(s) => supplied_jpeg(s)?,
-        None => fit_jpeg(&standard_image, 160, 65520, sizing)?,
-    };
-    Ok((original, standard, thumbnail))
-}
-
-/// The original copy of an `original` image send. A JPEG source is sent
-/// unchanged, whatever its resolution. Another format has no JPEG to keep, so
-/// it is converted once at its full resolution.
-fn original_image_variant(bytes: &[u8], decoded: &image::DynamicImage) -> Result<Vec<u8>> {
-    if image::guess_format(bytes)? == image::ImageFormat::Jpeg {
-        return Ok(bytes.to_vec());
-    }
-    let pixels = decoded.to_rgb8();
-    for quality in [95, 90, 85, 75] {
-        let mut out = vec![];
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-            .encode_image(&pixels)?;
-        if out.len() <= wechat_protocol::media::MAX_NATIVE_UPLOAD_BYTES {
-            return Ok(out);
-        }
-    }
-    bail!(codes::UNSUPPORTED_IMAGE_SIZE)
-}
-/// EXIF orientation of the source, or upright when it records none.
-fn source_orientation(bytes: &[u8]) -> image::metadata::Orientation {
-    use image::ImageDecoder;
-    image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_decoder().ok())
-        .and_then(|mut decoder| decoder.orientation().ok())
-        .unwrap_or(image::metadata::Orientation::NoTransforms)
-}
-fn image_decode_error(error: image::ImageError) -> anyhow::Error {
-    anyhow::anyhow!(match error {
-        image::ImageError::Limits(_) => "image_decode_limit",
-        image::ImageError::Unsupported(_) => "unsupported_media",
-        _ => "image_decode_failed",
-    })
-}
-
-fn decode_send_image(bytes: &[u8]) -> Result<image::DynamicImage> {
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= MAX_ORDINARY_SOURCE_BYTES,
-        codes::SOURCE_SIZE_LIMIT
-    );
-    let format = image::guess_format(bytes).map_err(image_decode_error)?;
-    let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
-        .into_dimensions()
-        .map_err(image_decode_error)?;
-    let pixels = u64::from(width) * u64::from(height);
-    ensure!(
-        width > 0 && height > 0 && width <= 8192 && height <= 8192,
-        codes::IMAGE_DECODE_LIMIT
-    );
-    if format == image::ImageFormat::Jpeg && pixels > 16_777_216 {
-        // Bound source/coefficient work separately from the reduced pixel buffer.
-        // JPEG IDCT scaling avoids allocating a full 50 MP RGB image just to
-        // resize it to the existing 1280-pixel send representation.
-        ensure!(pixels <= 64_000_000, codes::IMAGE_DECODE_LIMIT);
-        return decode_large_send_jpeg(bytes);
-    }
-    ensure!(pixels <= 16_777_216, codes::IMAGE_DECODE_LIMIT);
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().map_err(image_decode_error)
-}
-
-fn decode_large_send_jpeg(bytes: &[u8]) -> Result<image::DynamicImage> {
-    use jpeg_decoder::PixelFormat;
-
-    let failure = |_| anyhow::anyhow!(codes::IMAGE_DECODE_FAILED);
-    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_max_decoding_buffer_size(128 * 1024 * 1024);
-    decoder.read_info().map_err(failure)?;
-    let info = decoder.info().context(codes::IMAGE_DECODE_FAILED)?;
-    ensure!(
-        matches!(info.pixel_format, PixelFormat::L8 | PixelFormat::RGB24),
-        codes::UNSUPPORTED_MEDIA
-    );
-    let (width, height) = decoder.scale(1280, 1280).map_err(failure)?;
-    let (width, height) = (u32::from(width), u32::from(height));
-    ensure!(
-        u64::from(width) * u64::from(height) <= 16_777_216,
-        codes::IMAGE_DECODE_LIMIT
-    );
-    let pixels = decoder.decode().map_err(failure)?;
-    match info.pixel_format {
-        PixelFormat::L8 => {
-            image::GrayImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageLuma8)
-        }
-        PixelFormat::RGB24 => {
-            image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8)
-        }
-        _ => unreachable!(),
-    }
-    .context(codes::IMAGE_DECODE_FAILED)
-}
-fn fit_jpeg(
-    image: &image::DynamicImage,
-    max_edge: u32,
-    max_bytes: usize,
-    sizing: ImageVariantSizing,
-) -> Result<Vec<u8>> {
-    let input_edge = match sizing {
-        ImageVariantSizing::Legacy => u32::MAX,
-        ImageVariantSizing::DownscaleOnly => image.width().max(image.height()),
-    };
-    for edge in [max_edge, max_edge / 2, max_edge / 4, max_edge / 8] {
-        let edge = edge.max(1).min(input_edge);
-        let resized = image.thumbnail(edge, edge).to_rgb8();
-        for quality in [85, 70, 55, 40] {
-            let mut bytes = vec![];
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
-                .encode_image(&resized)?;
-            if bytes.len() <= max_bytes {
-                return Ok(bytes);
-            }
-        }
-    }
-    bail!(codes::UNSUPPORTED_IMAGE_SIZE)
 }
 fn run_ffmpeg(
     input: &[u8],
@@ -3203,24 +3081,8 @@ fn audio_pcm(bytes: &[u8], cancelled: impl FnMut() -> Result<()>) -> Result<Vec<
         .map(|s| i16::from_le_bytes([s[0], s[1]]))
         .collect())
 }
-#[cfg(test)]
-fn video_duration(input: &[u8], mut cancelled: impl FnMut() -> Result<()>) -> Result<u32> {
-    use std::io::Write;
-    cancelled()?;
-    wechat_media::inspect_video_container(input)?;
-    let dir = wechat_platform::private_tempdir("wechat-media-")?;
-    let input_path = dir.path().join("input.bin");
-    let mut source = wechat_platform::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&input_path)?;
-    source.write_all(input)?;
-    drop(source);
-    probe_duration(&input_path, cancelled)
-}
 /// The duration of a video in a private file, which FFprobe reads directly.
-fn video_duration_file(
+pub(crate) fn video_duration_file(
     source: &PlainFile,
     mut cancelled: impl FnMut() -> Result<()>,
 ) -> Result<u32> {
@@ -3318,20 +3180,14 @@ const VIDEO_THUMBNAIL_OPTIONS: &[&str] = &[
     "-q:v",
     "5",
 ];
-fn video_thumbnail(bytes: &[u8], cancelled: impl FnMut() -> Result<()>) -> Result<Vec<u8>> {
+pub(crate) fn video_thumbnail(bytes: &[u8], stop: impl FnMut() -> Result<()>) -> Result<Vec<u8>> {
     wechat_media::inspect_video_container(bytes)?;
-    let jpeg = run_ffmpeg(
-        bytes,
-        "thumb.jpg",
-        "mov",
-        VIDEO_THUMBNAIL_OPTIONS,
-        cancelled,
-    )?;
+    let jpeg = run_ffmpeg(bytes, "thumb.jpg", "mov", VIDEO_THUMBNAIL_OPTIONS, stop)?;
     wechat_protocol::media::inspect_image(&jpeg)?;
     Ok(jpeg)
 }
 /// [`video_thumbnail`] for a video in a private file.
-fn video_thumbnail_file(
+pub(crate) fn video_thumbnail_file(
     source: &PlainFile,
     cancelled: impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
@@ -3491,21 +3347,6 @@ mod tests {
             classify_error(&anyhow::anyhow!("Inconsistent CDN range response")),
             "media_processing_failed"
         );
-    }
-    #[test]
-    fn sticker_upload_validation_keeps_safe_diagnostic_codes() {
-        for code in [
-            "sticker_upload_rejected",
-            "sticker_upload_item_rejected",
-            "sticker_upload_reply_invalid",
-            "sticker_upload_identity_mismatch",
-            "sticker_upload_progress_invalid",
-        ] {
-            assert_eq!(
-                classify_error(&anyhow::anyhow!(code).context("upload failed")),
-                code
-            );
-        }
     }
     #[test]
     #[expect(clippy::too_many_lines)]
@@ -4958,6 +4799,7 @@ mod tests {
             id: "asset_synthetic".into(),
             account_id: "one".into(),
             message_id: None,
+            favorite_id: None,
             item_id: None,
             kind: MediaKind::File,
             variant: MediaVariant::Original,
@@ -5685,7 +5527,7 @@ mod tests {
         )
         .unwrap();
         let marker = source.windows(2).position(|b| b == [0xff, 0xc0]).unwrap();
-        for (width, height) in [(8192u16, 8192u16), (8193, 100)] {
+        for (width, height) in [(8192u16, 8192u16), (32_769, 100)] {
             let mut oversized = source.clone();
             oversized[marker + 5..marker + 7].copy_from_slice(&height.to_be_bytes());
             oversized[marker + 7..marker + 9].copy_from_slice(&width.to_be_bytes());
@@ -6011,26 +5853,6 @@ mod tests {
         let nested = anyhow::anyhow!("connection closed before message completed")
             .context("opaque request wrapper");
         assert_eq!(classify_error(&nested), "transport_unavailable");
-    }
-    #[test]
-    fn image_validation_errors_expose_only_exact_fixed_codes() {
-        for code in [
-            "image_decode_failed",
-            "image_decode_limit",
-            "jpeg_trailer_missing",
-            "png_trailer_missing",
-            "gif_trailer_missing",
-            "webp_length_invalid",
-        ] {
-            let error = anyhow::anyhow!("{code}").context("opaque validation wrapper");
-            assert_eq!(classify_error(&error), code);
-        }
-        assert_eq!(
-            classify_error(&anyhow::anyhow!(
-                "image_decode_failed https://private.invalid/image"
-            )),
-            "media_processing_failed"
-        );
     }
     #[test]
     fn voice_notes_split_only_beyond_sixty_seconds() {

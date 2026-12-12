@@ -95,6 +95,9 @@ fn failed_account_migration_rolls_back_without_replacing_prior_state() {
     // makes that migration fail after its first statement has executed.
     db.execute_batch("DROP INDEX pagination_expiry; DROP TABLE pagination_views; CREATE INDEX pagination_expiry ON copy_receipts(manifest_json); PRAGMA user_version=3;").unwrap();
     drop(db);
+    // This edit keeps the length, and on tmpfs it can land in the same
+    // timestamp tick as the store's last write. The store still notices it by
+    // the database header, whose change counter every commit advances (#1118).
     let before = family(&path);
     for _ in 0..2 {
         assert!(store.runtime("one", "preserved").is_err());
@@ -1137,7 +1140,13 @@ fn active_writes_and_snapshots_do_not_falsely_evict_or_copy_validate() {
             .put_runtime("one", "counter", value.as_bytes())
             .unwrap();
         store
-            .append_event("one", "test.write", &serde_json::json!({ "round": round }))
+            .append_event(
+                "one",
+                &wechat_store::Diagnostic::new(
+                    wechat_store::EventKind::AccountPush,
+                    serde_json::json!({ "round": round }),
+                ),
+            )
             .unwrap();
 
         let snap = store.read_snapshot("one").unwrap();

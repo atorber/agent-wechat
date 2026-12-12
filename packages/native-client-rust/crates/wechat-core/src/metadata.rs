@@ -1,12 +1,17 @@
 //! Durable remote metadata refresh with sparse official-file projection.
+use super::contact_hydration::{
+    catalog_hydration, contact_catalog_result, contact_hydration, unreadable_catalog_result,
+    unresolved_catalog_result, AppliedReceipt, CatalogRejection, ContactHydration,
+};
+use super::contact_record::RecordPath;
 use super::*;
 use anyhow::ensure;
 use wechat_error::codes;
 use wechat_profile::{ContactProjection, RawFields, SqlValue};
 use wechat_protocol::{
-    protobuf as p, ContactLookup, ContactRecord, GroupMetadataPage, InitContactPage, MetadataReply,
-    RoomRoster,
+    ContactLookup, ContactRecord, GroupMetadataPage, InitContactPage, MetadataReply, RoomRoster,
 };
+use wechat_store::{MetadataChangedEvent, MetadataKind, ProfileProjection};
 #[derive(Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(
     tag = "kind",
@@ -36,6 +41,8 @@ pub enum MetadataAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
     },
+    /// Fetch the account's contact labels and rewrite the profile's list.
+    ContactLabels {},
 }
 #[derive(Serialize, Deserialize)]
 enum ReceiptBody {
@@ -72,268 +79,18 @@ struct MetadataReceipt {
 #[derive(Serialize, Deserialize)]
 struct ContactWireReceipt {
     requested: Vec<String>,
+    #[serde(with = "crate::media::plan_bytes::bytes")]
     raw: Vec<u8>,
 }
 #[derive(Serialize, Deserialize)]
 struct PinInvalidation {
     previous_revision: Option<Vec<u8>>,
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CatalogRejection {
-    username: String,
-    service_code: i32,
-}
-#[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CatalogHydration {
-    schema: u32,
-    settled: Vec<String>,
-    rejections: Vec<CatalogRejection>,
-}
-struct ContactHydration {
-    applied: usize,
-    failed: usize,
-    unresolved: usize,
-    settled: Vec<String>,
-    rejections: Vec<CatalogRejection>,
-}
-fn contact_hydration(
-    requested: &[String],
-    reply: &ContactLookup,
-    applied: usize,
-) -> ContactHydration {
-    let mut out = ContactHydration {
-        applied,
-        failed: 0,
-        unresolved: 0,
-        settled: vec![],
-        rejections: vec![],
-    };
-    for (index, username) in requested.iter().enumerate() {
-        let present = reply
-            .contacts
-            .iter()
-            .any(|record| &record.username == username);
-        match reply.results.get(index).copied() {
-            Some(0) | None if present => out.settled.push(username.clone()),
-            Some(1) => {
-                out.failed += 1;
-                out.settled.push(username.clone());
-                out.rejections.push(CatalogRejection {
-                    username: username.clone(),
-                    service_code: 1,
-                });
-            }
-            _ => {
-                out.failed += 1;
-                out.unresolved += 1;
-            }
-        }
-    }
-    out
-}
-fn catalog_hydration(bytes: Option<&[u8]>, catalog: &[String]) -> Result<CatalogHydration> {
-    let mut out = match bytes {
-        Some(bytes) => match serde_json::from_slice::<Vec<String>>(bytes) {
-            Ok(settled) => CatalogHydration {
-                schema: 1,
-                settled,
-                rejections: vec![],
-            },
-            Err(_) => serde_json::from_slice(bytes)?,
-        },
-        None => CatalogHydration {
-            schema: 1,
-            ..Default::default()
-        },
-    };
-    ensure!(
-        out.schema == 1 && out.settled.len() <= catalog.len(),
-        codes::INVALID_METADATA_HYDRATION_CHECKPOINT
-    );
-    let mut settled = std::collections::HashSet::new();
-    ensure!(
-        out.settled
-            .iter()
-            .all(|name| catalog.contains(name) && settled.insert(name.clone())),
-        codes::INVALID_METADATA_HYDRATION_CHECKPOINT
-    );
-    let mut rejected = std::collections::HashSet::new();
-    ensure!(
-        out.rejections.iter().all(|r| r.service_code == 1
-            && settled.contains(&r.username)
-            && rejected.insert(r.username.clone())),
-        codes::INVALID_METADATA_HYDRATION_CHECKPOINT
-    );
-    // Keep stable serialization and the existing catalog order on replay.
-    out.settled
-        .sort_by_key(|name| catalog.iter().position(|candidate| candidate == name));
-    Ok(out)
-}
 fn valid_name(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
         bail!(codes::INVALID_METADATA_IDENTITY)
     };
     Ok(())
-}
-/// Only understood direct mute/pin masks are handled here. Other partial masks
-/// and version-controlled flag updates retain their sync receipt.
-pub(super) fn contact_mute_patch(record: &ContactRecord) -> Result<Option<bool>> {
-    if record.username.ends_with("@chatroom")
-        || wechat_protocol::controlled_contact_fields(&record.raw)?.contains(&8)
-    {
-        return Ok(None);
-    }
-    let fields = p::decode(&record.raw)?;
-    if !matches!(
-        p::optional(&fields, 7)?,
-        Some(p::Value::Varint(0x200 | 0xa00))
-    ) {
-        return Ok(None);
-    }
-    Ok(match p::optional(&fields, 8)? {
-        Some(p::Value::Varint(value)) => u32::try_from(*value).ok().map(|value| value & 0x200 != 0),
-        _ => None,
-    })
-}
-pub(super) fn contact_pin_patch(record: &ContactRecord) -> Result<Option<bool>> {
-    if wechat_protocol::controlled_contact_fields(&record.raw)?.contains(&8) {
-        return Ok(None);
-    }
-    let fields = p::decode(&record.raw)?;
-    let mask = match p::optional(&fields, 7)? {
-        Some(p::Value::Varint(mask)) => u32::try_from(*mask)?,
-        _ => return Ok(None),
-    };
-    match mask {
-        u32::MAX | 0x800 => {}
-        0xa00 if !record.username.ends_with("@chatroom") => {}
-        _ => return Ok(None),
-    }
-    Ok(match p::optional(&fields, 8)? {
-        Some(p::Value::Varint(value)) => Some(u32::try_from(*value)? & 0x800 != 0),
-        _ => None,
-    })
-}
-fn contact_pin_relevant(record: &ContactRecord) -> Result<bool> {
-    let fields = p::decode(&record.raw)?;
-    Ok(match p::optional(&fields, 7)? {
-        Some(p::Value::Varint(mask)) => mask & 0x800 != 0,
-        Some(_) => true,
-        None => p::optional(&fields, 8)?.is_some(),
-    })
-}
-pub(crate) fn contact_patch(record: &ContactRecord) -> Result<ContactProjection> {
-    let fields = p::decode(&record.raw)?;
-    let controlled = wechat_protocol::controlled_contact_fields(&record.raw)?;
-    let mut out = RawFields::new();
-    let sk = |number| -> Result<Option<String>> {
-        p::optional_data(&fields, number)?
-            .map(|v| {
-                let f = p::decode(v)?;
-                Ok(std::str::from_utf8(p::optional_data(&f, 1)?.unwrap_or_default())?.to_string())
-            })
-            .transpose()
-    };
-    for (n, name) in [
-        (2, "nick_name"),
-        (3, "pin_yin_initial"),
-        (4, "quan_pin"),
-        (10, "remark"),
-        (11, "remark_pin_yin_initial"),
-        (12, "remark_quan_pin"),
-    ] {
-        if controlled.contains(&n) {
-            continue;
-        }
-        if let Some(v) = sk(n)? {
-            out.insert(name.into(), SqlValue::Text(v));
-        }
-    }
-    for (n, name) in [
-        (30, "alias"),
-        (39, "big_head_url"),
-        (40, "small_head_url"),
-        (45, "encrypt_username"),
-    ] {
-        if let Some(v) = p::optional_data(&fields, n)? {
-            out.insert(
-                name.into(),
-                SqlValue::Text(std::str::from_utf8(v)?.to_string()),
-            );
-        }
-    }
-    if let Some(p::Value::Varint(v)) = p::optional(&fields, 24)? {
-        out.insert(
-            "verify_flag".into(),
-            SqlValue::Integer(u32::try_from(*v)?.to_string()),
-        );
-    }
-    if let (Some(p::Value::Varint(mask)), Some(p::Value::Varint(value))) =
-        (p::optional(&fields, 7)?, p::optional(&fields, 8)?)
-    {
-        let mask = u32::try_from(*mask)?;
-        if mask == u32::MAX && !controlled.contains(&8) {
-            let flag = mask & u32::try_from(*value)?;
-            out.insert("flag".into(), SqlValue::Integer(flag.to_string()));
-            if flag & 1 != 0 {
-                out.insert("local_type".into(), SqlValue::Integer("1".into()));
-            } else if flag & 2 != 0 && record.username.ends_with("@chatroom") {
-                out.insert("local_type".into(), SqlValue::Integer("2".into()));
-            }
-        }
-    }
-    for (field, name) in [(17, "chat_room_notify"), (85, "is_in_chat_room")] {
-        if let Some(value) = p::optional(&fields, field)? {
-            let p::Value::Varint(value) = value else {
-                bail!(codes::INVALID_GROUP_METADATA);
-            };
-            out.insert(
-                name.into(),
-                SqlValue::Integer(u32::try_from(*value)?.to_string()),
-            );
-        }
-    }
-    valid_name(&record.username)?;
-    Ok(ContactProjection {
-        username: record.username.clone(),
-        fields: out,
-    })
-}
-/// Personal remark fields that WeChat versions with field controls (field 89).
-pub(crate) const REMARK_FIELDS: [(u32, &str); 3] = [
-    (10, "remark"),
-    (11, "remark_pin_yin_initial"),
-    (12, "remark_quan_pin"),
-];
-/// The controlled remark fields of a contact record, as `contact_patch` would
-/// write them without the control. Only an exact lookup reply may supply these:
-/// it is the service's current value, so no version ordering is needed. Pushed
-/// updates queue such a lookup instead (see `contact_remarks`).
-pub(crate) fn controlled_remark_fields(record: &ContactRecord) -> Result<RawFields> {
-    let controlled = wechat_protocol::controlled_contact_fields(&record.raw)?;
-    let fields = p::decode(&record.raw)?;
-    let mut out = RawFields::new();
-    for (n, name) in REMARK_FIELDS {
-        if !controlled.contains(&n) {
-            continue;
-        }
-        if let Some(v) = p::optional_data(&fields, n)? {
-            let f = p::decode(v)?;
-            let text = std::str::from_utf8(p::optional_data(&f, 1)?.unwrap_or_default())?;
-            out.insert(name.into(), SqlValue::Text(text.to_string()));
-        }
-    }
-    Ok(out)
-}
-fn contact_catalog_result(
-    count: usize,
-    pages: u32,
-    catalog_complete: bool,
-    unavailable: usize,
-) -> Value {
-    json!({"recordCount":count,"failedItems":unavailable,"pages":pages,"complete":catalog_complete&&unavailable==0,"catalogComplete":catalog_complete,"unavailableCount":unavailable,"reason":if !catalog_complete{json!("page_bound")}else if unavailable>0{json!("contact_lookup_unavailable")}else{Value::Null},"resumeAvailable":!catalog_complete||unavailable>0,"coverage":"contact_inventory","profileProjection":if unavailable==0{"complete"}else{"partial"}})
 }
 fn bounded_catalog_result(count: usize, pages: u32, coverage: &str) -> Value {
     json!({"recordCount":count,"pages":pages,"complete":false,"reason":"time_bound","coverage":coverage,"resumeAvailable":true,"profileProjection":"pending"})
@@ -348,9 +105,6 @@ impl Core {
     ) -> Result<()> {
         valid_name(&record.username)?;
         let phase = format!("contact-pinning:{receipt}:{}", record.username);
-        if !contact_pin_relevant(record)? {
-            return Ok(());
-        }
         let current = self.group_revision(account, &record.username)?;
         let invalidation = if let Some(bytes) = self.store.runtime(account, &phase)? {
             serde_json::from_slice::<PinInvalidation>(&bytes)?
@@ -382,9 +136,7 @@ impl Core {
         record: &ContactRecord,
         receipt: &str,
     ) -> Result<bool> {
-        Ok(contact_pin_relevant(record)?
-            && self.group_revision(account, &record.username)?.as_deref()
-                != Some(receipt.as_bytes()))
+        Ok(self.group_revision(account, &record.username)?.as_deref() != Some(receipt.as_bytes()))
     }
     pub(super) fn contact_pin_time(
         &self,
@@ -406,24 +158,26 @@ impl Core {
             .put_runtime(account, &key, &serde_json::to_vec(&value)?)?;
         Ok(value)
     }
+    /// Every record replaces the flag column, which holds the pin bit, or
+    /// keeps the saved one: either way the saved row is current once written.
+    /// Returns whether the mark was cleared.
     pub(super) fn settle_contact_pinning(
         &self,
         account: &str,
-        record: &ContactRecord,
-        patch: &ContactProjection,
-        pin_applied: bool,
+        username: &str,
         receipt: &str,
-    ) -> Result<()> {
-        let key = format!("contact-pinning-unresolved:{}", record.username);
-        if (patch.fields.contains_key("flag") || pin_applied)
-            && self.store.runtime(account, &key)?.as_deref() == Some(receipt.as_bytes())
-        {
-            self.store.clear_runtime(account, &key)?;
+    ) -> Result<bool> {
+        let key = format!("contact-pinning-unresolved:{username}");
+        if self.store.runtime(account, &key)?.as_deref() != Some(receipt.as_bytes()) {
+            return Ok(false);
         }
-        Ok(())
+        self.store.clear_runtime(account, &key)?;
+        Ok(true)
     }
     /// This is an unresolved-work marker, never a second stored preference.
     /// Receipt phases keep an old retained update from invalidating a newer read.
+    /// Every record replaces the flag column (a direct chat's mute bit) and
+    /// `chat_room_notify` (a group's), so every record marks it.
     pub(super) fn invalidate_contact_notifications(
         &self,
         account: &str,
@@ -435,49 +189,29 @@ impl Core {
         if self.store.runtime(account, &phase)?.is_some() {
             return Ok(());
         }
-        let fields = p::decode(&record.raw)?;
-        let relevant = if record.username.ends_with("@chatroom") {
-            p::optional(&fields, 17)?.is_some()
-        } else {
-            match p::optional(&fields, 7)? {
-                Some(p::Value::Varint(mask)) => mask & 0x200 != 0,
-                Some(_) => true,
-                None => p::optional(&fields, 8)?.is_some(),
-            }
-        };
-        if relevant {
-            self.mark_group_revision(account, &record.username, receipt)?;
-            self.store.put_runtime(
-                account,
-                &format!("contact-notifications-unresolved:{}", record.username),
-                receipt.as_bytes(),
-            )?;
-        }
+        self.mark_group_revision(account, &record.username, receipt)?;
+        self.store.put_runtime(
+            account,
+            &format!("contact-notifications-unresolved:{}", record.username),
+            receipt.as_bytes(),
+        )?;
         self.store.put_runtime(account, &phase, b"1")?;
         Ok(())
     }
+    /// Returns whether the mark was cleared.
     pub(super) fn settle_contact_notifications(
         &self,
         account: &str,
-        record: &ContactRecord,
-        patch: &ContactProjection,
-        mute_applied: bool,
+        username: &str,
         receipt: &str,
-    ) -> Result<()> {
-        let known = patch
-            .fields
-            .contains_key(if record.username.ends_with("@chatroom") {
-                "chat_room_notify"
-            } else {
-                "flag"
-            })
-            || mute_applied;
-        let key = format!("contact-notifications-unresolved:{}", record.username);
+    ) -> Result<bool> {
+        let key = format!("contact-notifications-unresolved:{username}");
         // Do not clear uncertainty introduced by a later contact receipt.
-        if known && self.store.runtime(account, &key)?.as_deref() == Some(receipt.as_bytes()) {
-            self.store.clear_runtime(account, &key)?;
+        if self.store.runtime(account, &key)?.as_deref() != Some(receipt.as_bytes()) {
+            return Ok(false);
         }
-        Ok(())
+        self.store.clear_runtime(account, &key)?;
+        Ok(true)
     }
     pub(crate) fn start_metadata(
         self: &Arc<Self>,
@@ -510,14 +244,19 @@ impl Core {
                     bail!(codes::METADATA_PAGE_LIMIT)
                 }
             }
+            MetadataAction::ContactLabels {} => {}
         }
         self.account_state(account)?;
         let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-        let op = self.start_operation(account, "metadata", move |core, account| async move {
-            let operation = rx.await.context(codes::METADATA_OPERATION_INTERRUPTED)?;
-            let _guard = core.lock_account(&account).await?;
-            blocking(move || core.run_metadata(&account, &operation, action)).await
-        })?;
+        let op = self.start_operation(
+            account,
+            wechat_store::OperationKind::Metadata,
+            move |core, account| async move {
+                let operation = rx.await.context(codes::METADATA_OPERATION_INTERRUPTED)?;
+                let _guard = core.lock_account(&account).await?;
+                blocking(move || core.run_metadata(&account, &operation, action)).await
+            },
+        )?;
         let _ = tx.send(op.id.clone());
         Ok(op)
     }
@@ -570,17 +309,38 @@ impl Core {
         account: &str,
         id: &str,
         finish_catalog: bool,
-    ) -> Result<usize> {
+    ) -> Result<AppliedReceipt> {
         let receipt = self.metadata_receipt(account, id)?;
         if !finish_catalog && matches!(receipt.body, ReceiptBody::ContactCatalog(_)) {
-            return Ok(0);
+            return Ok(AppliedReceipt {
+                count: 0,
+                unreadable: vec![],
+            });
         }
         let options = self.write_options(account, id)?;
         let (location, keys) = self.profile_location_keys(account)?;
         let mut cursor: Option<(&str, Vec<u8>)> = None;
         let mut count = 0;
         let mut rejected_slots = 0;
-        let mut apply = |record: &ContactRecord, exact_lookup: bool| -> Result<()> {
+        let mut unreadable = Vec::new();
+        let mut apply = |record: &ContactRecord, path: RecordPath| -> Result<()> {
+            // Read the record before marking anything uncertain. One the
+            // official parser couldn't read either is reported and left
+            // out, the contact's state untouched; the rest of the reply is
+            // still saved.
+            let target = (&location, &keys, &options);
+            let projection = match self.contact_record_projection(account, target, record, path) {
+                Ok(projection) => projection,
+                Err(error) if codes::INVALID_CONTACT_RECORD.is_in(&error) => {
+                    self.count_sync(crate::SyncWork::ControlObserved {
+                        projection: crate::ControlProjection::Unreadable,
+                        classification: "contact_record_unreadable",
+                    });
+                    unreadable.push(record.username.clone());
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
             self.invalidate_contact_pinning(account, record, id)?;
             if self.contact_pin_superseded(account, record, id)? {
                 self.store.discard_metadata(account, id)?;
@@ -588,12 +348,9 @@ impl Core {
             }
             self.invalidate_contact_privacy(account, record, id)?;
             self.invalidate_contact_notifications(account, record, id)?;
-            let mut patch = self.upstream.contact_patch(record)?;
-            if exact_lookup {
-                patch.fields.extend(controlled_remark_fields(record)?);
-            }
-            let pin = contact_pin_patch(record)?;
-            // Inspect the previous flag and update ordering before a full flag
+            let pin =
+                super::contact_record::written_flag(&projection).map(|flag| flag & 0x800 != 0);
+            // Inspect the previous flag and update ordering before the row's
             // replacement can erase evidence that pin state transitioned.
             let pin_projection = if let Some(pinned) = pin {
                 wechat_profile::apply_contact_pin_patch(
@@ -608,22 +365,19 @@ impl Core {
             } else {
                 None
             };
-            if let Some(business) = crate::business_contacts::business_contact_patch(record)? {
-                wechat_profile::apply_contact_business_patch(
-                    &location, &keys, &patch, &business, &options,
-                )?;
-            } else {
-                wechat_profile::apply_contact_patch(&location, &keys, &patch, &options)?;
-            }
-            self.settle_contact_privacy_projection(account, record, &patch, id)?;
-            self.settle_contact_notifications(account, record, &patch, false, id)?;
-            self.settle_contact_pinning(account, record, &patch, pin_projection.is_some(), id)?;
+            self.save_contact_record(account, target, record, &projection)?;
+            self.settle_contact_privacy_projection(account, &record.username, id)?;
+            self.settle_contact_notifications(account, &record.username, id)?;
+            self.settle_contact_pinning(account, &record.username, id)?;
             if pin_projection.is_some_and(|projection| projection.changed) {
                 self.store.append_event_once(
                     account,
                     &format!("contact-pin:{id}:{}", record.username),
-                    "thread.updated",
-                    &json!({"threadId":record.username,"pinned":pin,"source":"metadata_refresh"}),
+                    &crate::ThreadUpdatedEvent {
+                        pinned: pin,
+                        source: Some("metadata_refresh".into()),
+                        ..crate::ThreadUpdatedEvent::of(&record.username)
+                    },
                 )?;
             }
             if record.username.ends_with("@chatroom") {
@@ -657,14 +411,14 @@ impl Core {
                     };
                     if reply.value.results.is_empty() || reply.value.results.get(index) == Some(&0)
                     {
-                        apply(record, true)?;
+                        apply(record, RecordPath::Contacts)?;
                     }
                 }
-                "contacts"
+                MetadataKind::Contacts
             }
             ReceiptBody::GroupCatalog(page) => {
                 for record in &page.contacts {
-                    apply(record, false)?;
+                    apply(record, RecordPath::GroupMetadata)?;
                 }
                 if let Some(next) = page.next_cursor {
                     cursor = Some((
@@ -672,7 +426,7 @@ impl Core {
                         self.vault.seal(account, "metadata-groups-cursor", &next)?,
                     ));
                 }
-                "group_catalog"
+                MetadataKind::GroupCatalog
             }
             ReceiptBody::ContactCatalog(reply) => {
                 let hydration_key = format!("metadata-hydrated:{id}");
@@ -704,7 +458,7 @@ impl Core {
                         ))?,
                     )?,
                 ));
-                "contact_catalog"
+                MetadataKind::ContactCatalog
             }
             ReceiptBody::Roster {
                 reply,
@@ -718,9 +472,20 @@ impl Core {
                 }
                 self.project_metadata_roster(&location, &keys, &reply, &options, complete)?;
                 self.mark_group_revision(account, &reply.value.room_id, id)?;
-                self.store.append_event_once(account,&format!("group-members:{id}"),"group.updated",&json!({"groupId":reply.value.room_id,"source":"metadata_refresh","membersRefreshed":true,"profileProjection":"partial"}))?;
+                self.store.append_event_once(
+                    account,
+                    &format!("group-members:{id}"),
+                    &crate::GroupUpdatedEvent {
+                        members_refreshed: Some(true),
+                        ..crate::GroupUpdatedEvent::of(
+                            &reply.value.room_id,
+                            "metadata_refresh",
+                            wechat_store::ProfileProjection::Partial,
+                        )
+                    },
+                )?;
                 count = reply.value.members.len();
-                "members"
+                MetadataKind::Members
             }
             ReceiptBody::GroupDetail {
                 group_id,
@@ -734,9 +499,17 @@ impl Core {
                 }
                 self.project_group_detail(account, &group_id, &raw, 0, id)?;
                 self.mark_group_revision(account, &group_id, id)?;
-                self.store.append_event_once(account,&format!("group-detail:{id}"),"group.updated",&json!({"groupId":group_id,"source":"metadata_refresh","profileProjection":"partial"}))?;
+                self.store.append_event_once(
+                    account,
+                    &format!("group-detail:{id}"),
+                    &crate::GroupUpdatedEvent::of(
+                        &group_id,
+                        "metadata_refresh",
+                        wechat_store::ProfileProjection::Partial,
+                    ),
+                )?;
                 count = 1;
-                "group_detail"
+                MetadataKind::GroupDetail
             }
             ReceiptBody::Avatar {
                 username,
@@ -759,16 +532,26 @@ impl Core {
                     &options,
                 )?;
                 count = 1;
-                "avatar"
+                MetadataKind::Avatar
             }
         };
         self.store.finish_metadata(
             account,
             id,
             cursor.as_ref().map(|(k, v)| (*k, v.as_slice())),
-            &json!({"receiptId":id,"kind":kind,"recordCount":count,"failedItems":rejected_slots,"profileProjection":if rejected_slots==0{"complete"}else{"partial"}}),
+            &MetadataChangedEvent {
+                failed_items: rejected_slots,
+                kind,
+                profile_projection: if rejected_slots == 0 {
+                    ProfileProjection::Complete
+                } else {
+                    ProfileProjection::Partial
+                },
+                receipt_id: id.to_owned(),
+                record_count: count,
+            },
         )?;
-        Ok(count)
+        Ok(AppliedReceipt { count, unreadable })
     }
     pub fn recover_metadata(&self, account: &str) -> Result<usize> {
         let recovered_stickers = self.recover_saved_sticker_projections(account)?
@@ -889,8 +672,13 @@ impl Core {
         const KEY: &str = "metadata-contacts-unavailable";
         let mut ledger = self.contact_unavailable(account)?;
         // A successful explicit refresh clears an earlier rejection. Still
-        // unavailable entries rotate behind other entries for the next pass.
+        // unavailable entries, and those whose answer couldn't be read, rotate
+        // behind other entries for the next pass.
         ledger.retain(|r| !outcome.settled.contains(&r.username));
+        let (unreadable, mut ledger): (Vec<_>, Vec<_>) = ledger
+            .into_iter()
+            .partition(|r| outcome.unreadable.contains(&r.username));
+        ledger.extend(unreadable);
         ledger.extend(outcome.rejections.clone());
         ensure!(
             ledger.len() <= 10000,
@@ -915,16 +703,23 @@ impl Core {
                 reply,
             },
         )?;
-        hydration.applied = self.apply_metadata_receipt(account, &id, false)?;
+        let applied = self.apply_metadata_receipt(account, &id, false)?;
+        hydration.applied = applied.count;
+        hydration.take_unreadable(applied.unreadable);
         self.record_contact_hydration(account, &hydration)?;
         Ok(hydration)
     }
-    /// Exact lookup of one known contact for a queued remark refresh. Returns
-    /// whether the service gave a settled answer (applied or rejected).
-    pub(super) fn refresh_contact_snapshot(&self, account: &str, username: &str) -> Result<bool> {
-        valid_name(username)?;
-        let outcome = self.metadata_contact_lookup(account, &[username.to_owned()])?;
-        Ok(outcome.unresolved == 0)
+    /// Exact lookup of known contacts for a queued refresh: which ones the
+    /// service answered for, and which of those answers couldn't be read.
+    pub(super) fn refresh_contact_snapshot(
+        &self,
+        account: &str,
+        usernames: &[String],
+    ) -> Result<ContactHydration> {
+        for username in usernames {
+            valid_name(username)?;
+        }
+        self.metadata_contact_lookup(account, usernames)
     }
     fn run_metadata(
         &self,
@@ -981,7 +776,7 @@ impl Core {
                         profile_revision,
                     },
                 )?;
-                let count = self.apply_metadata_receipt(account, &id, false)?;
+                let count = self.apply_metadata_receipt(account, &id, false)?.count;
                 Ok(
                     json!({"memberCount":count,"profileProjection":"complete","completeRoster":complete}),
                 )
@@ -1036,6 +831,10 @@ impl Core {
             MetadataAction::GroupSync { max_pages } => {
                 self.sync_metadata_groups(account, operation, max_pages, deadline)
             }
+            MetadataAction::ContactLabels {} => {
+                let fetched = self.fetch_contact_labels(account, None)?;
+                Ok(json!({"labelCount":fetched.len(),"profileProjection":"complete"}))
+            }
         }
     }
     fn sync_metadata_contacts(
@@ -1073,11 +872,13 @@ impl Core {
             }
         }
         let mut rejected_count = self.contact_unavailable(account)?.len();
+        let mut unreadable = 0;
         for page_index in 0..max_pages {
             if Instant::now() >= deadline {
                 let mut result = bounded_catalog_result(count, page_index, "contact_inventory");
-                result["failedItems"] = rejected_count.into();
+                result["failedItems"] = (rejected_count + unreadable).into();
                 result["unavailableCount"] = rejected_count.into();
+                result["unreadableCount"] = unreadable.into();
                 result["catalogComplete"] = false.into();
                 return Ok(result);
             }
@@ -1126,8 +927,9 @@ impl Core {
                 if Instant::now() >= deadline {
                     let mut result =
                         bounded_catalog_result(count, page_index + 1, "contact_inventory");
-                    result["failedItems"] = rejected_count.into();
+                    result["failedItems"] = (rejected_count + unreadable).into();
                     result["unavailableCount"] = rejected_count.into();
+                    result["unreadableCount"] = unreadable.into();
                     result["catalogComplete"] = false.into();
                     return Ok(result);
                 }
@@ -1135,8 +937,8 @@ impl Core {
                 let outcome = self.metadata_contact_lookup(account, names)?;
                 count += outcome.applied;
                 rejected_count = self.contact_unavailable(account)?.len();
-                progress.settled.extend(outcome.settled);
-                progress.rejections.extend(outcome.rejections);
+                let page = (id.as_str(), reply.value.usernames.as_slice());
+                unreadable += self.record_catalog_lookup(account, page, &mut progress, &outcome)?;
                 self.store.put_runtime(
                     account,
                     &checkpoint_key,
@@ -1145,10 +947,25 @@ impl Core {
                         .seal(account, &checkpoint_key, &serde_json::to_vec(&progress)?)?,
                 )?;
                 if outcome.unresolved > 0 {
-                    return Ok(
-                        json!({"recordCount":count,"failedItems":rejected_count+outcome.unresolved,"pages":page_index+1,"complete":false,"reason":"unresolved_contact_results","catalogComplete":false,"unavailableCount":rejected_count,"resumeAvailable":true,"profileProjection":"partial"}),
-                    );
+                    return Ok(unresolved_catalog_result(
+                        count,
+                        page_index + 1,
+                        rejected_count,
+                        (outcome.unresolved, unreadable),
+                    ));
                 }
+            }
+            // A record that couldn't be read is asked again on the next pass,
+            // up to the bound, before the page is finished.
+            let page = (id.as_str(), reply.value.usernames.as_slice());
+            let waiting = self.catalog_unreadable_waiting(account, page, &progress)?;
+            if waiting > 0 {
+                return Ok(unreadable_catalog_result(
+                    count,
+                    page_index + 1,
+                    rejected_count,
+                    (waiting, unreadable),
+                ));
             }
             self.apply_metadata_receipt(account, &id, true)?;
             self.store.clear_runtime(account, &checkpoint_key)?;
@@ -1159,6 +976,7 @@ impl Core {
                     page_index + 1,
                     true,
                     rejected_count,
+                    unreadable,
                 ));
             }
         }
@@ -1167,6 +985,7 @@ impl Core {
             max_pages,
             false,
             rejected_count,
+            unreadable,
         ))
     }
     fn sync_metadata_groups(
@@ -1202,7 +1021,7 @@ impl Core {
             let wait = page.wait_seconds;
             let next = page.next_cursor.clone();
             let id = self.stage_metadata_body(account, ReceiptBody::GroupCatalog(page))?;
-            count += self.apply_metadata_receipt(account, &id, false)?;
+            count += self.apply_metadata_receipt(account, &id, false)?.count;
             if !more {
                 return Ok(
                     json!({"recordCount":count,"pages":index+1,"complete":true,"coverage":"group_metadata_partial","profileProjection":"complete","absentGroupsRemoved":false}),

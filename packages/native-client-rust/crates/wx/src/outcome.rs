@@ -139,6 +139,24 @@ pub fn describe(error: &anyhow::Error) -> ClassifiedError {
     }
 }
 
+/// The exit status of a daemon error response. A change whose outcome is
+/// unknown exits like a `needs_review` result (8) and one the server refused
+/// like a failed result (9); neither is retryable, since only exit 3 is.
+pub fn daemon_failure_exit(status: u16, code: &str) -> i32 {
+    match code {
+        _ if status == 401 || status == 403 => 4,
+        "auth_required"
+        | "needs_login"
+        | "not_authenticated"
+        | "saved_device_unavailable"
+        | "upstream_unavailable" => 5,
+        "favorite_change_uncertain" => 8,
+        "favorite_change_rejected" => 9,
+        _ if (400..500).contains(&status) => 9,
+        _ => 3,
+    }
+}
+
 pub fn result_exit(value: &Value) -> i32 {
     if value["clientWaitExpired"] == true {
         return 7;
@@ -152,7 +170,7 @@ pub fn result_exit(value: &Value) -> i32 {
         Some("approval_required" | "challenge_required") => 6,
         Some(
             "failed" | "rejected" | "cancelled" | "expired" | "unavailable" | "unsupported"
-            | "not_found" | "not_cached",
+            | "not_found" | "not_cached" | "partial",
         ) => 9,
         _ => 0,
     }
@@ -198,6 +216,22 @@ mod tests {
         assert_eq!(result_exit(&json!({"state":"needs_review"})), 8);
         assert_eq!(result_exit(&json!({"state":"needs_login"})), 5);
         assert_eq!(result_exit(&json!({"state":"expired"})), 9);
+        assert_eq!(result_exit(&json!({"state":"partial"})), 9);
+    }
+    #[test]
+    fn unknown_and_refused_changes_are_not_retryable() {
+        for (code, exit) in [
+            ("favorite_change_uncertain", 8),
+            ("favorite_change_rejected", 9),
+        ] {
+            assert_eq!(daemon_failure_exit(502, code), exit);
+            let described = describe(&failure(exit, code, "daemon request failed"));
+            assert!(!described.retryable, "{code}");
+        }
+        assert_eq!(daemon_failure_exit(502, "operation_failed"), 3);
+        assert_eq!(daemon_failure_exit(404, "favorite_not_found"), 9);
+        assert_eq!(daemon_failure_exit(409, "auth_required"), 5);
+        assert_eq!(daemon_failure_exit(403, "forbidden"), 4);
     }
     #[test]
     fn access_and_endpoint_errors_are_separate() {
@@ -210,21 +244,6 @@ mod tests {
             classify(&anyhow::anyhow!("account_not_configured: none")).1,
             "account_not_configured"
         );
-    }
-    #[test]
-    fn structured_errors_preserve_retryable_and_next_steps() {
-        let error = failure_with_next(
-            3,
-            "daemon_not_running",
-            "No wx daemon is listening on 127.0.0.1:6174.",
-            true,
-            vec!["wx daemon start".into()],
-        );
-        let described = describe(&error);
-        assert_eq!(described.exit, 3);
-        assert_eq!(described.code, "daemon_not_running");
-        assert!(described.retryable);
-        assert_eq!(described.next, vec!["wx daemon start"]);
     }
     #[test]
     fn unexpected_operation_failed_errors_include_feedback_report_guidance() {

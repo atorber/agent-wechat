@@ -113,25 +113,9 @@ pub(crate) fn read_asset(db: &Connection, id: &str) -> Result<MediaAssetRecord> 
         payload: None,
     })
 }
-fn media_event(tx: &Connection, kind: &str, data: &Value) -> Result<i64> {
-    let seq = insert_event(tx, kind, data)?;
+fn media_event(tx: &Connection, data: &impl EventData) -> Result<i64> {
+    let seq = crate::insert_event_now(tx, data)?;
     crate::trim_events(tx)?;
-    Ok(seq)
-}
-/// Append one event without trimming the log; returns its sequence number.
-fn insert_event(tx: &Connection, kind: &str, data: &Value) -> Result<i64> {
-    let seq: i64 = tx.query_row("SELECT COALESCE(MAX(sequence),0)+1 FROM events", [], |r| {
-        r.get(0)
-    })?;
-    tx.execute(
-        "INSERT INTO events VALUES(?1,?2,?3,?4)",
-        params![
-            seq,
-            kind,
-            serde_json::to_string(data)?,
-            chrono::Utc::now().to_rfc3339()
-        ],
-    )?;
     Ok(seq)
 }
 /// Fields of a `job.updated` event that only report transfer progress.
@@ -142,7 +126,9 @@ const PROGRESS_FIELDS: [&str; 3] = ["completedBytes", "totalBytes", "updatedAt"]
 /// chunk. Sequence numbers are never reused, state changes are never
 /// merged, and the oldest event is never deleted (that would make a cursor
 /// just before it look expired).
-fn job_updated_event(tx: &Connection, job: &str, data: &Value) -> Result<()> {
+fn job_updated_event(tx: &Connection, event: &JobUpdatedEvent) -> Result<()> {
+    let job = &event.id;
+    let data = &serde_json::to_value(event)?;
     let key = format!("job-event:{job}");
     let previous: Option<i64> = tx
         .query_row(
@@ -151,7 +137,7 @@ fn job_updated_event(tx: &Connection, job: &str, data: &Value) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    let seq = insert_event(tx, "job.updated", data)?;
+    let seq = crate::insert_event_now(tx, event)?;
     if let Some(previous) = previous {
         let row: Option<(String, String)> = tx
             .query_row(
@@ -173,7 +159,7 @@ fn job_updated_event(tx: &Connection, job: &str, data: &Value) -> Result<()> {
             strip(old) == strip(data)
         };
         if let Some((kind, raw)) = row {
-            if kind == "job.updated"
+            if kind == EventKind::JobUpdated.as_str()
                 && serde_json::from_str::<Value>(&raw).is_ok_and(|old| progress_only(&old))
             {
                 tx.execute("DELETE FROM events WHERE sequence=?1", [previous])?;
@@ -200,7 +186,7 @@ fn job_changed(old: &MediaJobRecord, new: &MediaJobRecord) -> bool {
 /// Copy a WAL sidecar's log back into the database and truncate it, so a
 /// rewrite does not leave a log as large as the database. An open read
 /// snapshot can keep the log in use; the next pass tries again.
-fn checkpoint(db: &Connection) -> Result<()> {
+pub(crate) fn checkpoint(db: &Connection) -> Result<()> {
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     if mode.eq_ignore_ascii_case("wal") {
         db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
@@ -239,15 +225,15 @@ pub(crate) fn job_event(tx: &Connection, account: &str, row: &MediaJobRecord) ->
             }
         }
     }
-    let data = json!({"id":row.id,"jobId":row.id,"accountId":account,"kind":row.kind,"state":row.state,"phase":row.phase,"attempts":row.attempts,"cancelRequested":row.cancel_requested,"retryable":row.retryable,"reason":row.error_code,"assetId":row.data["assetId"],"sourceId":row.data["sourceId"],"threadId":row.data["threadId"],"serverMessageId":row.data["serverMessageId"],"completedBytes":row.data["completedBytes"],"totalBytes":row.data["totalBytes"],"result":row.data["result"],"createdAt":row.created_at,"updatedAt":row.updated_at});
-    job_updated_event(tx, &row.id, &data)?;
+    let event = JobUpdatedEvent::of(account, row);
+    job_updated_event(tx, &event)?;
     if row.kind == "send"
         && matches!(
             row.state.as_str(),
             "accepted" | "failed" | "cancelled" | "needs_review" | "unsupported"
         )
     {
-        media_event(tx, "send.updated", &data)?;
+        media_event(tx, &SendUpdatedEvent::Media(event))?;
     }
     Ok(())
 }
@@ -264,7 +250,7 @@ pub(crate) fn cancel_queued_media_for_logout(tx: &Connection, account: &str) -> 
     Ok(ids.len())
 }
 impl Store {
-    fn media_directory(&self, account: &str) -> Result<PathBuf> {
+    pub(crate) fn media_directory(&self, account: &str) -> Result<PathBuf> {
         Ok(media_files::directory(&self.account_dir(account)?))
     }
     #[allow(clippy::too_many_arguments)]
@@ -467,11 +453,15 @@ impl Store {
             codes::INVALID_LIMIT
         );
         self.control(account, |db| {
-            let mut q = db.prepare(
-                "SELECT id FROM media_sources WHERE substr(id,1,length(?1))=?1 ORDER BY id LIMIT ?2",
-            )?;
-            let rows = q.query_map(params![prefix, limit], |r| r.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            if let Some(end) = crate::prefix_upper_bound(prefix) {
+                let mut q = db.prepare(crate::prefix_sql::MEDIA_SOURCE_IDS_BOUNDED)?;
+                let rows = q.query_map(params![prefix, end, limit as i64], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            } else {
+                let mut q = db.prepare(crate::prefix_sql::MEDIA_SOURCE_IDS_UNBOUNDED)?;
+                let rows = q.query_map(params![prefix, limit as i64], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            }
         })
     }
     pub fn media_source_metadata(&self, account: &str, id: &str) -> Result<OwnedMediaSource> {
@@ -623,15 +613,8 @@ impl Store {
         })
     }
     /// Move the bounded scan beyond an attempted item, including persistent
-    /// conflicts. A crash before this checkpoint repeats only a local replay;
-    /// the checkpoint and its audit event either both commit or both roll back.
-    pub fn record_media_writeback_scan(
-        &self,
-        account: &str,
-        family: &str,
-        id: &str,
-        repaired: bool,
-    ) -> Result<()> {
+    /// conflicts. A crash before this checkpoint repeats only a local replay.
+    pub fn record_media_writeback_scan(&self, account: &str, family: &str, id: &str) -> Result<()> {
         anyhow::ensure!(
             matches!(family, "asset" | "job")
                 && !id.is_empty()
@@ -643,7 +626,6 @@ impl Store {
         self.control(account,|db|{
             let tx=db.transaction()?;
             tx.execute("INSERT INTO runtime(key,value)VALUES('media-writeback-cursor',?1)ON CONFLICT(key)DO UPDATE SET value=excluded.value",[bytes])?;
-            media_event(&tx,"media.writeback_examined",&json!({"accountId":account,"family":family,"id":id,"repaired":repaired}))?;
             tx.commit()?;
             Ok(())
         })
@@ -934,11 +916,7 @@ impl Store {
             )?;
             let row = read_asset(&tx, id)?;
             if old.metadata["state"] != "available" && metadata["state"] == "available" {
-                media_event(
-                    &tx,
-                    "media.ready",
-                    &json!({"assetId":id,"jobId":metadata["jobId"],"accountId":account}),
-                )?;
+                media_event(&tx, &MediaReadyEvent::of(account, id, metadata))?;
             }
             tx.commit()?;
             if let Some(file) = file {
@@ -1033,11 +1011,7 @@ impl Store {
                 }
                 let row = read_asset(&tx, id)?;
                 if old.metadata["state"] != "available" && metadata["state"] == "available" {
-                    media_event(
-                        &tx,
-                        "media.ready",
-                        &json!({"assetId":id,"jobId":metadata["jobId"],"accountId":account}),
-                    )?;
+                    media_event(&tx, &MediaReadyEvent::of(account, id, metadata))?;
                 }
                 Ok(row)
             })();
@@ -1105,12 +1079,7 @@ impl Store {
     pub fn sweep_media_files(&self, account: &str) -> Result<usize> {
         let files = self.media_directory(account)?;
         self.control(account, |db| {
-            let mut q = db.prepare(
-                "SELECT payload_file FROM media_assets WHERE payload_file IS NOT NULL UNION ALL SELECT payload_file FROM media_sources WHERE payload_file IS NOT NULL",
-            )?;
-            let referenced = q
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            let referenced = referenced_media_files(db)?;
             media_files::sweep(&files, &referenced)
         })
     }
@@ -1175,9 +1144,7 @@ impl Store {
         anyhow::ensure!(settled_seconds >= 0, codes::INVALID_LIMIT);
         let before = (chrono::Utc::now() - chrono::Duration::seconds(settled_seconds)).to_rfc3339();
         self.control(account, |db| {
-            let mut q = db.prepare(
-                "SELECT id,finished FROM (SELECT j.id AS id,(j.retryable=0 AND j.updated_at<=?1 AND (j.state IN ('failed','cancelled') OR (j.state='needs_review' AND coalesce(j.error_code,'')='review_expired') OR (j.state='accepted' AND coalesce(json_extract(j.data_json,'$.result.profileProjection'),'') IN ('complete','not_applicable') AND coalesce(json_extract(j.data_json,'$.result.officialMediaWriteback'),'') IN ('complete','not_applicable')))) AS finished,json_extract(j.data_json,'$.sourceId') AS source FROM media_jobs j WHERE j.kind='send') WHERE finished=0 OR EXISTS(SELECT 1 FROM media_sources s WHERE s.id=source) ORDER BY id",
-            )?;
+            let mut q = db.prepare(crate::queries::SEND_JOBS_FOR_SOURCE_RELEASE)?;
             let rows = q.query_map([before], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
@@ -1193,9 +1160,9 @@ impl Store {
         anyhow::ensure!(settled_seconds >= 0, codes::INVALID_LIMIT);
         let before = (chrono::Utc::now() - chrono::Duration::seconds(settled_seconds)).to_rfc3339();
         self.control(account, |db| {
-            let mut query = db.prepare("SELECT json_extract(data_json,'$.sourceId'), (retryable=0 AND updated_at<=?1 AND (((state IN ('failed','cancelled','unsupported','expired') OR (state='available' AND (kind='sticker_prepare' OR json_extract(data_json,'$.profileWriteback')='complete'))) AND (coalesce(json_extract(data_json,'$.serverAcceptance'),'')!='accepted' OR coalesce(json_extract(data_json,'$.profileWriteback'),'')='complete')) OR (state='needs_review' AND coalesce(error_code,'')='review_expired'))) FROM media_jobs WHERE kind IN ('sticker_prepare','sticker_send') AND json_type(data_json,'$.sourceId')='text'")?;
-            let rows = query.query_map([before], |r| Ok((r.get(0)?,r.get(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let mut query = db.prepare(crate::queries::STICKER_PREP_SOURCES_FOR_RELEASE)?;
+            let rows = query.query_map([before], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
     /// Release expired local preparation outputs, retaining job/idempotency
@@ -1212,7 +1179,7 @@ impl Store {
         self.control(account, |db| {
             let tx = db.transaction()?;
             let expired = {
-                let mut query = tx.prepare("SELECT a.id,a.payload_file,a.metadata_json FROM media_assets a WHERE json_extract(a.metadata_json,'$.preparationExpiresAt')<=?1 AND json_extract(a.metadata_json,'$.state')='available' AND NOT EXISTS(SELECT 1 FROM media_jobs j WHERE json_extract(j.data_json,'$.preparationId')=json_extract(a.metadata_json,'$.jobId') AND (j.state IN ('queued','running') OR (j.state='needs_review' AND coalesce(j.error_code,'')!='review_expired') OR j.retryable=1 OR (j.kind IN ('sticker_saved','sticker_acquire') AND length(j.payload)>0 AND json_extract(j.data_json,'$.serverAcceptance')='accepted' AND coalesce(json_extract(j.data_json,'$.profileWriteback'),'')!='complete'))) LIMIT ?2")?;
+                let mut query = tx.prepare(crate::queries::EXPIRE_STICKER_PREP_ASSETS)?;
                 let rows = query.query_map(params![now,limit], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?)))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
@@ -1234,6 +1201,16 @@ impl Store {
     }
 }
 
+pub(crate) fn referenced_media_files(db: &Connection) -> Result<BTreeSet<String>> {
+    let mut q = db.prepare(
+        "SELECT payload_file FROM media_assets WHERE payload_file IS NOT NULL UNION ALL SELECT payload_file FROM media_sources WHERE payload_file IS NOT NULL",
+    )?;
+    let rows = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1247,8 +1224,12 @@ mod tests {
     fn progress_updates_replace_the_previous_progress_event_without_reusing_sequences() {
         let (_dir, s) = setup();
         // An unrelated first event, so the job's events are never the oldest.
-        s.append_event_once("test", "first", "account.push", &json!({}))
-            .unwrap();
+        s.append_event_once(
+            "test",
+            "first",
+            &Diagnostic::new(EventKind::AccountPush, json!({})),
+        )
+        .unwrap();
         let (mut row, _) = s
             .create_media_job(
                 "test",
@@ -1332,10 +1313,8 @@ mod tests {
             s.control("test", |db| {
                 let tx = db.transaction()?;
                 for n in 0..count {
-                    tx.execute(
-                        "INSERT INTO events VALUES((SELECT MAX(sequence)+1 FROM events),'account.push',?1,'2026-01-01T00:00:00+00:00')",
-                        [format!("{{\"n\":{n}}}")],
-                    )?;
+                    let data = Diagnostic::new(EventKind::AccountPush, json!({"n":n}));
+                    crate::insert_event(&tx, &data, "2026-01-01T00:00:00+00:00")?;
                 }
                 tx.commit()?;
                 Ok(())
@@ -1642,36 +1621,34 @@ mod tests {
         }
         let next = |s: &Store| s.media_writeback_candidates("test", 1).unwrap()[0].clone();
         assert_eq!(next(&s), ("asset".into(), "a".into()));
-        s.record_media_writeback_scan("test", "asset", "a", false)
-            .unwrap();
+        s.record_media_writeback_scan("test", "asset", "a").unwrap();
         assert_eq!(next(&s), ("asset".into(), "b".into()));
         drop(s);
         let s = Store::open_existing(&dir.path().join("data")).unwrap();
         assert_eq!(next(&s), ("asset".into(), "b".into()));
-        s.control("test",|db|{db.execute_batch("CREATE TRIGGER refuse_repair_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;")?;Ok(())}).unwrap();
-        assert!(s
-            .record_media_writeback_scan("test", "asset", "b", false)
-            .is_err());
+        s.control("test", |db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_repair_cursor \
+                 BEFORE UPDATE ON runtime \
+                 WHEN NEW.key='media-writeback-cursor' \
+                 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.record_media_writeback_scan("test", "asset", "b").is_err());
         assert_eq!(next(&s), ("asset".into(), "b".into()));
         s.control("test", |db| {
-            db.execute_batch("DROP TRIGGER refuse_repair_event")?;
+            db.execute_batch("DROP TRIGGER refuse_repair_cursor")?;
             Ok(())
         })
         .unwrap();
         for id in ["b", "c"] {
-            s.record_media_writeback_scan("test", "asset", id, false)
-                .unwrap();
+            s.record_media_writeback_scan("test", "asset", id).unwrap();
         }
         assert_eq!(next(&s), ("asset".into(), "a".into()));
         assert!(s.incomplete_media_writeback("test").unwrap());
-        assert_eq!(
-            s.events("test", 0, 100)
-                .unwrap()
-                .iter()
-                .filter(|event| event.kind == "media.writeback_examined")
-                .count(),
-            3
-        );
+        assert!(s.events("test", 0, 100).unwrap().is_empty());
     }
     #[test]
     fn job_and_media_events_rollback_together_and_retries_do_not_duplicate() {

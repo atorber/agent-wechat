@@ -140,9 +140,11 @@ test("calling schemas agree across runtime and installed plugin manifests", asyn
   assert.deepEqual(manifest.channelConfigs["agent-wechat"].schema.properties.calls, callsConfigSchema);
   assert.deepEqual(pkg.openclaw.channelConfigs["agent-wechat"].schema.properties.calls, callsConfigSchema);
   assert.equal(manifest.toolMetadata.wechat_call.optional, true);
-  const credentialPath = "calls.voice.realtime.providers.openai.apiKey";
-  assert.ok(manifest.configContracts.secretInputs.paths.some((item: any) => item.path === credentialPath && item.expected === "string"));
-  assert.equal(manifest.uiHints[credentialPath].sensitive, true);
+  for (const provider of ["openai", "google"]) {
+    const credentialPath = `calls.voice.realtime.providers.${provider}.apiKey`;
+    assert.ok(manifest.configContracts.secretInputs.paths.some((item: any) => item.path === credentialPath && item.expected === "string"));
+    assert.equal(manifest.uiHints[credentialPath].sensitive, true);
+  }
 });
 
 test("installed host bridge and streaming resampler work with an account-free fake provider", async () => {
@@ -448,6 +450,7 @@ test("a continuous model streams without the consult tool and delegates through 
 
   const prepared = await prepareOpenClawCallVoice(config(true), {}, runtime, dependencies);
   assert.equal(prepared.continuous, true);
+  assert.equal(prepared.callControl, false, "a continuous model gets no call-control tools");
   assert.equal(selection.surface, "gateway-relay");
   const heard: Array<string | undefined> = [];
   let clears = 0;

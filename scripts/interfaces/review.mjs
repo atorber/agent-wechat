@@ -17,6 +17,8 @@ const DIFF_LIMIT = 120;
 /** Which interface a listing file describes, and the package whose changeset covers it. */
 export function surface(file) {
   if (file === "interfaces/cli/wx.txt") return { kind: "cli", title: "wx CLI", packages: ["@agent-wechat/cli"] };
+  // wechat-hub isn't on crates.io; programs add it by Git at the native release tag.
+  if (file === "interfaces/crates/wechat-hub.txt") return { kind: "crate", title: "Rust crate wechat-hub", packages: ["@agent-wechat/cli"] };
   if (file.startsWith("interfaces/crates/"))
     return { kind: "crate", title: `Rust crate ${file.slice("interfaces/crates/".length, -4)}`, packages: ["@agent-wechat/rust-crates"] };
   if (file === "interfaces/openclaw/tools.txt") return { kind: "schema", title: "OpenClaw tools", packages: ["@agent-wechat/agent-wechat"] };
@@ -25,6 +27,7 @@ export function surface(file) {
   if (file === "interfaces/storage/registry.txt") return { kind: "sql", title: "Registry schema", packages: ["@agent-wechat/cli"] };
   if (file === "interfaces/http/routes.txt") return { kind: "http", title: "HTTP API", packages: ["@agent-wechat/cli"] };
   if (file === "interfaces/http/calls-websocket.txt") return { kind: "ws", title: "Calls WebSocket", packages: ["@agent-wechat/cli"] };
+  if (file === "interfaces/http/events.txt") return { kind: "events", title: "Event log", packages: ["@agent-wechat/cli"] };
   if (file === "interfaces/ui/routes.txt") return { kind: "routes", title: "UI routes", packages: ["@agent-wechat/desktop"] };
   // Retired listing, kept so the PR that deletes it (and PRs based before that) report warnings, not breaking changes.
   if (file === "interfaces/ui/scenes.txt") return { kind: "scenes", title: "UI scenes (retired listing)", packages: [] };
@@ -169,6 +172,20 @@ export function wsChanges(item, before, after) {
   return { reasons, notes };
 }
 
+/** Event log rows: a kind's audience and payload type, then its data fields, which clients read like server messages. */
+export function eventChanges(item, before, after) {
+  const old = tokens(before);
+  const now = tokens(after);
+  const audience = (list) => ["consumer", "diagnostic"].find((name) => list.includes(name));
+  if (!audience(old) && !audience(now)) return wsChanges(`server ${item}`, before, after);
+  const reasons = [];
+  const notes = [];
+  if (audience(old) === "consumer" && audience(now) === "diagnostic") reasons.push("no longer a consumer kind: its data is now untyped and may change");
+  else if (audience(old) === "diagnostic" && audience(now) === "consumer") notes.push("now a documented consumer kind");
+  else if (value(old, "data") !== value(now, "data")) reasons.push(`data type changed from ${value(old, "data")} to ${value(now, "data")}`);
+  return { reasons, notes };
+}
+
 /** HTTP route rows: scope and payload types are part of the contract; `untyped` payloads become typed over time. */
 export function httpRouteChanges(before, after) {
   const old = tokens(before);
@@ -263,7 +280,11 @@ export function compareListing(kind, base, head) {
     if (old.attributes !== row.attributes) {
       if (kind === "crate") reasons.push("signature changed");
       else if (kind === "sql") reasons.push(...sqlBreaks(item, old.attributes, row.attributes));
-      else if (kind === "ws" || kind === "http") {
+      else if (kind === "events") {
+        const change = eventChanges(item, old.attributes, row.attributes);
+        reasons.push(...change.reasons);
+        result.notes.push(...change.notes.map((reason) => ({ item, reason })));
+      } else if (kind === "ws" || kind === "http") {
         const change =
           kind === "http" && item.startsWith("route ")
             ? httpRouteChanges(old.attributes, row.attributes)
@@ -286,6 +307,11 @@ export function compareListing(kind, base, head) {
       continue;
     }
     const row = base.get(item);
+    // Diagnostic kinds are documented as unstable, so removing one only needs a note.
+    if (kind === "events" && tokens(row.attributes).includes("diagnostic")) {
+      result.notes.push({ item, reason: "diagnostic event kind removed" });
+      continue;
+    }
     // Removing a hidden alias still breaks scripts that use it, so every removal counts.
     result.breaking.push({
       item,
@@ -297,15 +323,17 @@ export function compareListing(kind, base, head) {
             ? "removed from messages clients send: older clients that send it are rejected"
             : kind === "ws" && item.startsWith("server ")
               ? "removed from server messages: clients that read it break"
-              : kind === "routes"
-                ? "route removed: saved links and notifications that use it stop working"
-                : kind === "http" && item.startsWith("route ")
-                  ? "route removed: callers get 404"
-                  : kind === "http" && item.startsWith("request ")
-                    ? "removed from requests the daemon accepts"
-                    : kind === "http" && item.startsWith("response ")
-                      ? "removed from responses: callers that read it break"
-                      : "removed",
+              : kind === "events"
+                ? "removed from the event log: consumers that read it break"
+                : kind === "routes"
+                  ? "route removed: saved links and notifications that use it stop working"
+                  : kind === "http" && item.startsWith("route ")
+                    ? "route removed: callers get 404"
+                    : kind === "http" && item.startsWith("request ")
+                      ? "removed from requests the daemon accepts"
+                      : kind === "http" && item.startsWith("response ")
+                        ? "removed from responses: callers that read it break"
+                        : "removed",
     });
   }
   if (kind === "ws" && base && result.breaking.length && protocol(base) === protocol(head)) {
@@ -464,12 +492,28 @@ export function renderComment({ reports, changesets, baseline, openapi }) {
       "",
     );
   }
-  for (const report of changed) {
+  const pushDiff = (diff) => {
+    lines.push("```diff", ...diff.slice(0, DIFF_LIMIT), "```");
+    if (diff.length > DIFF_LIMIT) lines.push(`${diff.length - DIFF_LIMIT} more lines; see the Files changed tab.`);
+    lines.push("");
+  };
+  // Changed listings come first: new files print their rows too, and the comment is
+  // truncated at its size limit, so a change to an existing interface must not be the part cut.
+  for (const report of [...changed.filter((r) => !r.baseline), ...changed.filter((r) => r.baseline)]) {
     const { result, surface: s, file, head, base } = report;
     if (report.baseline) {
       const undocumented = [...head.values()].filter((row) => isMissing(row.doc)).length;
       const docs = s.kind === "sql" ? "" : undocumented ? `, ${undocumented} without documentation yet` : ", all documented";
-      lines.push(`### ${s.title}`, `New listing ${code(file)}: ${head.size} items${docs}. ${overview(s.kind, head)}`.trim(), "");
+      // A file added next to existing listings is reviewed row by row. The first run, when no
+      // listing existed yet, would print every interface, so it keeps to the overview. The
+      // overview stays too when the rows are cut short, since they no longer cover the file.
+      const rows = baseline ? [] : [...head.values()].map((row) => `+ ${row.line}`);
+      lines.push(
+        `### ${s.title}`,
+        `New listing ${code(file)}: ${head.size} items${docs}. ${rows.length && rows.length <= DIFF_LIMIT ? "" : overview(s.kind, head)}`.trim(),
+        "",
+      );
+      if (rows.length) pushDiff(rows);
       continue;
     }
     lines.push(
@@ -482,9 +526,7 @@ export function renderComment({ reports, changesets, baseline, openapi }) {
       if (base?.has(item)) diff.push(`- ${base.get(item).line}`);
       if (head.has(item)) diff.push(`+ ${head.get(item).line}`);
     }
-    lines.push("```diff", ...diff.slice(0, DIFF_LIMIT), "```");
-    if (diff.length > DIFF_LIMIT) lines.push(`${diff.length - DIFF_LIMIT} more lines; see the Files changed tab.`);
-    lines.push("");
+    pushDiff(diff);
   }
   let body = lines.join("\n");
   if (body.length > 60000) {

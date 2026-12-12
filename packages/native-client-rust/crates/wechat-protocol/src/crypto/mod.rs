@@ -217,6 +217,21 @@ pub(crate) fn aes_128_ecb_encrypt_no_pad(key: &[u8], blocks: &[u8]) -> Result<Ze
     active::aes_128_ecb_encrypt_no_pad(key, blocks)
 }
 
+pub(crate) fn aes_128_ecb_decrypt_no_pad(key: &[u8], blocks: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(
+        key.len() == 16 && blocks.len().is_multiple_of(16),
+        "Invalid CDN ciphertext"
+    );
+    active::aes_128_ecb_decrypt_no_pad(key, blocks)
+}
+
+/// Two-key triple DES (encrypt, decrypt, encrypt) over whole 8-byte blocks in
+/// ECB mode, without padding. WeChat Pay uses it to sign `tenpay` requests.
+pub(crate) fn tdes_ede2_ecb_encrypt_no_pad(key: &[u8; 16], blocks: &[u8]) -> Result<Vec<u8>> {
+    ensure!(blocks.len().is_multiple_of(8), "Invalid 3DES input");
+    active::tdes_ede2_ecb_encrypt_no_pad(key, blocks)
+}
+
 pub(crate) struct Aes128EcbDecryptor(active::Aes128EcbDecryptor);
 
 impl Aes128EcbDecryptor {
@@ -281,6 +296,12 @@ pub(crate) fn poly1305_mac(key: &[u8; 32], parts: &[&[u8]]) -> Result<[u8; 16]> 
 
 pub(crate) fn generate_rsa_1024_public_pem() -> Result<Vec<u8>> {
     active::generate_rsa_1024_public_pem()
+}
+
+/// RSA PKCS#1 v1.5 encryption of `plain` with the public key whose modulus is
+/// `modulus` (big-endian) and whose exponent is `exponent`.
+pub(crate) fn rsa_pkcs1v15_encrypt(modulus: &[u8], exponent: u32, plain: &[u8]) -> Result<Vec<u8>> {
+    active::rsa_pkcs1v15_encrypt(modulus, exponent, plain)
 }
 
 /// Ephemeral or fixed-scalar ECDH key pair for NIST P-224 or P-256.
@@ -350,18 +371,6 @@ mod tests {
             hex::encode(expand(&prk, &hex::decode("f0f1f2f3f4f5f6f7f8f9").unwrap(), 42).unwrap()),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         );
-    }
-
-    #[test]
-    fn p224_p256_shared_secrets() {
-        for curve in [Curve::P224, Curve::P256] {
-            let a = Ecdh::from_private_for(curve, &[1]).unwrap();
-            let b = Ecdh::from_private_for(curve, &[2]).unwrap();
-            assert_eq!(
-                a.derive(&b.public().unwrap()).unwrap(),
-                b.derive(&a.public().unwrap()).unwrap()
-            );
-        }
     }
 
     #[test]

@@ -16,10 +16,14 @@ const SERVER_ID_BASE: u64 = 9_007_199_254_740_993;
 
 #[path = "contact_engine.rs"]
 mod contacts;
+#[path = "favorites_engine.rs"]
+mod favorites;
 #[path = "group_engine.rs"]
 mod groups;
 #[path = "media_engine.rs"]
 mod media;
+#[path = "moments_engine.rs"]
+mod moments;
 #[path = "pat_engine.rs"]
 mod pats;
 
@@ -78,11 +82,17 @@ impl Engine {
         db.execute_batch("CREATE TABLE IF NOT EXISTS groups(account TEXT NOT NULL,room TEXT NOT NULL,name TEXT NOT NULL,members TEXT NOT NULL,my_name TEXT NOT NULL DEFAULT '',muted INTEGER NOT NULL DEFAULT 0,joined INTEGER NOT NULL DEFAULT 1,announcement TEXT NOT NULL DEFAULT '',PRIMARY KEY(account,room));
         CREATE TABLE IF NOT EXISTS contact_notifications(account TEXT NOT NULL, username TEXT NOT NULL, muted INTEGER NOT NULL, PRIMARY KEY(account,username));
         CREATE TABLE IF NOT EXISTS thread_pins(account TEXT NOT NULL, username TEXT NOT NULL, pinned INTEGER NOT NULL, PRIMARY KEY(account,username));
+        CREATE TABLE IF NOT EXISTS thread_folds(account TEXT NOT NULL, username TEXT NOT NULL, folded INTEGER NOT NULL, PRIMARY KEY(account,username));
         CREATE TABLE IF NOT EXISTS group_faults(account TEXT PRIMARY KEY, fault TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS saved_login_faults(account TEXT PRIMARY KEY, code INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS contact_settings(account TEXT NOT NULL, username TEXT NOT NULL, remark TEXT NOT NULL DEFAULT '', privacy INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,username));
+        CREATE TABLE IF NOT EXISTS contact_labels(account TEXT NOT NULL, id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(account,id));
+        CREATE TABLE IF NOT EXISTS contact_label_sets(account TEXT NOT NULL, username TEXT NOT NULL, ids TEXT NOT NULL, PRIMARY KEY(account,username));
         CREATE TABLE IF NOT EXISTS metadata_faults(account TEXT NOT NULL, kind TEXT NOT NULL, remaining INTEGER NOT NULL, PRIMARY KEY(account,kind));
         INSERT OR IGNORE INTO groups(account,room,name,members) SELECT account,room,name,members FROM group_creations;")?;
+        moments::create(&db)?;
+        contacts::openim::create(&db)?;
+        favorites::create(&db)?;
         // Member and detail versions advance when another member changes a group.
         let versioned: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('groups') WHERE name='version')",
@@ -91,6 +101,18 @@ impl Engine {
         )?;
         if !versioned {
             db.execute_batch("ALTER TABLE groups ADD COLUMN version INTEGER NOT NULL DEFAULT 1")?;
+        }
+        // This account's private remark and save-to-contacts setting per group.
+        let remarked: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('groups') WHERE name='remark')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !remarked {
+            db.execute_batch(
+                "ALTER TABLE groups ADD COLUMN remark TEXT NOT NULL DEFAULT '';
+                ALTER TABLE groups ADD COLUMN saved INTEGER NOT NULL DEFAULT 0;",
+            )?;
         }
         // Upgrade only synthetic fixture snapshots from the earlier UI preview.
         // Existing messages, group identities and membership stay intact.
@@ -182,6 +204,11 @@ impl Engine {
                 take_metadata_fault(&db, &session.account, MetadataKind::GroupDetail)?;
                 Ok(serde_json::to_value(groups::detail(&db, &session, &room)?)?)
             }
+            Request::GroupQrCode { session, room } => {
+                check_session(&db, &session)?;
+                validate_destination(&db, &session.account, &room)?;
+                Ok(serde_json::to_value(groups::qr_code(&room)?)?)
+            }
             Request::Room { session, room } => {
                 check_session(&db, &session)?;
                 validate_destination(&db, &session.account, &room)?;
@@ -226,6 +253,10 @@ impl Engine {
                 )?;
                 Ok(json!({"accepted":true}))
             }
+            Request::MomentNoticesRead {
+                session,
+                notification,
+            } => moments::read_notices(&db, &session, &notification),
             Request::Contacts { session, ids } => {
                 check_session(&db, &session)?;
                 ensure!(!ids.is_empty() && ids.len() <= 200, "invalid_contact_batch");
@@ -246,6 +277,14 @@ impl Engine {
                 }
                 Ok(serde_json::to_value(p::message(&fields)?)?)
             }
+            Request::OpenImContact { session, username } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(contacts::openim::lookup(
+                    &db,
+                    &session.account,
+                    &username,
+                )?)?)
+            }
             Request::Avatar { session, username } => {
                 check_session(&db, &session)?;
                 validate_destination(&db, &session.account, &username)?;
@@ -262,6 +301,10 @@ impl Engine {
                 Ok(serde_json::to_value(bytes.into_inner())?)
             }
             Request::Media { session, request } => media::request(&mut db, &session, request),
+            Request::Moments { session, request } => moments::request(&mut db, &session, request),
+            Request::Favorites { session, request } => {
+                favorites::request(&mut db, &session, request)
+            }
             Request::StartLogin {
                 account,
                 device,
@@ -360,9 +403,13 @@ impl Engine {
                 check_session(&db, &session)?;
                 let sequence = decode_cursor(&cursor)?;
                 let head = head(&db, &session.account)?;
+                let mut selector = if head > sequence { 1 } else { 0 };
+                if contacts::openim::has_pending(&db, &session.account, &cursor)? {
+                    selector |= wechat_protocol::openim::OPENIM_SELECTOR;
+                }
                 Ok(serde_json::to_value(Heartbeat {
                     next_interval: 30,
-                    selector: if head > sequence { 1 } else { 0 },
+                    selector,
                 })?)
             }
             Request::Sync { session, cursor } => {
@@ -639,12 +686,27 @@ impl Engine {
                 check_session(&db, &session)?;
                 let sequence: u64 = db.query_row(
                     "SELECT notification FROM accounts WHERE id=?1",
-                    [session.account],
+                    [&session.account],
                     |r| r.get(0),
                 )?;
+                let notified = sequence > after;
+                let moments = moments::take_notice(&db, &session.account)?;
+                let openim = if !notified && !moments {
+                    contacts::openim::take_notice(&db, &session.account)?
+                } else {
+                    false
+                };
+                let favorites = if !notified && !moments && !openim {
+                    favorites::take_notice(&db, &session.account)?
+                } else {
+                    false
+                };
                 Ok(serde_json::to_value(PollReply {
                     sequence,
-                    notified: sequence > after,
+                    notified,
+                    moments,
+                    openim,
+                    favorites,
                 })?)
             }
         }
@@ -668,6 +730,74 @@ impl Engine {
                 sender.as_deref(),
                 patted.as_deref(),
             )?,
+            Control::MomentPost {
+                account,
+                author,
+                text,
+                notify,
+                location,
+                media,
+                share,
+                content_style,
+            } => {
+                let seed = moments::SeedPost {
+                    location: location.as_deref(),
+                    media: &media,
+                    share: share.as_deref(),
+                    content_style,
+                };
+                return moments::publish(
+                    &mut db,
+                    &account,
+                    author.as_deref(),
+                    &text,
+                    notify,
+                    &seed,
+                );
+            }
+            Control::MomentAlbumNotice {
+                account,
+                author,
+                notice,
+            } => {
+                moments::set_album_notice(&mut db, &account, &author, notice.as_deref())?;
+            }
+            Control::MomentAction {
+                account,
+                post,
+                from,
+                kind,
+                text,
+                comment,
+                reply_to,
+                image_count,
+                sticker_count,
+                notify,
+            } => {
+                let action = moments::Action {
+                    post: &post,
+                    from: &from,
+                    kind,
+                    text: text.as_deref(),
+                    comment,
+                    reply_to,
+                    image_count,
+                    sticker_count,
+                };
+                return moments::act(&mut db, &account, action, notify);
+            }
+            Control::MomentNoticesRead {
+                account,
+                up_to,
+                notify,
+            } => return moments::remote_notices_read(&mut db, &account, up_to, notify),
+            Control::SeedFavorites {
+                account,
+                notify,
+                include_media,
+            } => {
+                return favorites::seed_favorites(&mut db, &account, notify, include_media);
+            }
             Control::GroupFault { account, fault } => {
                 seed(&mut db, &account)?;
                 db.execute(
@@ -741,6 +871,9 @@ impl Engine {
                 notify(&tx, &account, 1)?;
                 tx.commit()?;
                 return Ok(json!({"ok":true,"clock":clock(&db)?,"groups":rooms}));
+            }
+            Control::SeedWecom { account } => {
+                return contacts::openim::seed_contact(&mut db, &account);
             }
             Control::MetadataFault {
                 account,
@@ -980,6 +1113,9 @@ impl Engine {
                 .query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
             accounts.push(json!({"id":id,"generation":generation,"revoked":revoked,"notifications":notification,"head":head(&db,&id)?,"acceptedSends":accepted,"acceptedMediaSends":media_accepted,"groupCount":db.query_row("SELECT COUNT(*) FROM groups WHERE account=?1",[&id],|r|r.get::<_,u64>(0))?,"metadataFaults":faults}));
+            if let Some(last) = accounts.last_mut() {
+                last["moments"] = moments::snapshot(&db, &id)?;
+            }
         }
         let requests = self
             .requests
@@ -1031,7 +1167,7 @@ fn group_envelope(
     Ok(format!("{sender}:\n"))
 }
 fn validate_destination(db: &Connection, account: &str, peer: &str) -> Result<()> {
-    if validate_peer(peer).is_ok() {
+    if validate_peer(peer).is_ok() || contacts::openim::is_contact(db, account, peer)? {
         return Ok(());
     }
     ensure!(
@@ -1124,19 +1260,21 @@ fn seed(db: &mut Connection, account: &str) -> Result<()> {
         ("filehelper".into(), "File Transfer"),
     ] {
         let (initials, quan_pin) = groups::pinyin_fields(name);
+        let mut fields = vec![
+            p::bytes(1, &p::bytes(1, id.as_bytes())),
+            p::bytes(2, &p::bytes(1, name.as_bytes())),
+            p::bytes(3, &p::bytes(1, initials.as_bytes())),
+            p::bytes(4, &p::bytes(1, quan_pin.as_bytes())),
+            p::uint(7, u32::MAX.into()),
+            p::uint(8, if id == "filehelper" { 0 } else { 1 }),
+        ];
+        fields.extend(groups::profile_fields(&id));
         append(
             &tx,
             account,
             &SyncCommand {
                 id: 2,
-                payload: p::message(&[
-                    p::bytes(1, &p::bytes(1, id.as_bytes())),
-                    p::bytes(2, &p::bytes(1, name.as_bytes())),
-                    p::bytes(3, &p::bytes(1, initials.as_bytes())),
-                    p::bytes(4, &p::bytes(1, quan_pin.as_bytes())),
-                    p::uint(7, u32::MAX.into()),
-                    p::uint(8, if id == "filehelper" { 0 } else { 1 }),
-                ])?,
+                payload: p::message(&fields)?,
             },
         )?;
     }
@@ -1213,22 +1351,7 @@ fn read_challenge(db: &Connection, id: &str) -> Result<Challenge> {
 }
 fn qr_png(id: &str) -> Result<Vec<u8>> {
     // A valid QR with a non-network synthetic payload, never a WeChat login URL.
-    let payload = format!("agentwechat-simulator:login:{id}");
-    let qr = qrcodegen::QrCode::encode_text(&payload, qrcodegen::QrCodeEcc::Medium)
-        .map_err(|_| anyhow::anyhow!("synthetic_qr_encoding_failed"))?;
-    let scale = 6;
-    let border = 4;
-    let size = (qr.size() + border * 2) as u32 * scale;
-    let image = image::RgbImage::from_fn(size, size, |x, y| {
-        let dark = qr.get_module(
-            x as i32 / scale as i32 - border,
-            y as i32 / scale as i32 - border,
-        );
-        image::Rgb(if dark { [0, 0, 0] } else { [255, 255, 255] })
-    });
-    let mut bytes = Cursor::new(vec![]);
-    image.write_to(&mut bytes, image::ImageFormat::Png)?;
-    Ok(bytes.into_inner())
+    wechat_core::qr_png(&format!("agentwechat-simulator:login:{id}"))
 }
 fn authorization(account: &str, generation: u64, device: DeviceProfile) -> Result<AccountState> {
     let digest = Sha256::digest(account.as_bytes());
@@ -1261,18 +1384,22 @@ fn encode_cursor(sequence: u64) -> Result<Vec<u8>> {
         p::bytes(2, &p::message(&[p::uint(1, 1), p::uint(2, sequence)])?),
     ])
 }
+/// The message stream's value (key ID 1) in a sync key. The hub merges the
+/// Moments stream's key into the same key.
 fn decode_cursor(cursor: &[u8]) -> Result<u64> {
     if cursor.is_empty() || cursor == [0] {
         return Ok(0);
     }
-    let fields = p::decode(cursor)?;
-    if p::scalar(&fields, 1)? == 0 {
-        return Ok(0);
-    }
-    ensure!(p::scalar(&fields, 1)? == 1, "invalid_simulator_cursor");
-    let item = p::decode(p::data(&fields, 2)?)?;
-    ensure!(p::scalar(&item, 1)? == 1, "invalid_simulator_cursor");
-    p::scalar(&item, 2)
+    let keys = wechat_protocol::wire::decode_cursor(cursor).context("invalid_simulator_cursor")?;
+    ensure!(
+        keys.iter()
+            .all(|(id, _)| *id == 1 || *id == moments::KEY_ID || *id == contacts::openim::KEY_ID),
+        "invalid_simulator_cursor"
+    );
+    Ok(keys
+        .into_iter()
+        .find(|(id, _)| *id == 1)
+        .map_or(0, |(_, value)| value.into()))
 }
 fn message(
     kind: u32,
@@ -1302,6 +1429,9 @@ fn message(
     })
 }
 
+#[cfg(test)]
+#[path = "openim_engine_tests.rs"]
+mod openim_tests;
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;

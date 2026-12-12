@@ -7,9 +7,11 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use wechat_core::moments_upstream::{MomentsReply, MomentsRequest};
 use wechat_core::upstream::{LoginChallenge, PushConnection, Upstream, UpstreamKind};
 use wechat_protocol::{
-    push::Notification,
+    favorites, moments,
+    push::{Notification, FAVORITES_NOTIFY_COMMAND, SYNC_NOTIFY_COMMAND},
     wire::{Heartbeat, SyncBatch, TextSendResult},
     AccountState, DeviceProfile, LoginStatus, NativeOptions,
 };
@@ -110,20 +112,6 @@ impl SimulatorUpstream {
     }
 }
 impl Upstream for SimulatorUpstream {
-    fn contact_patch(
-        &self,
-        record: &wechat_protocol::ContactRecord,
-    ) -> Result<wechat_profile::ContactProjection> {
-        // Synthetic fixtures describe active contacts. The production mapper
-        // deliberately preserves unknown local deletion state.
-        let mut patch = wechat_core::upstream::native_contact_patch(record)?;
-        patch.fields.insert(
-            "delete_flag".into(),
-            wechat_profile::SqlValue::Integer("0".into()),
-        );
-        Ok(patch)
-    }
-
     fn group_mutation_raw(
         &self,
         state: &mut AccountState,
@@ -142,6 +130,12 @@ impl Upstream for SimulatorUpstream {
         self.rpc(&Request::ContactMutation {
             session: self.session(state)?,
             request: request.clone(),
+        })
+    }
+    fn group_qr_code_raw(&self, state: &mut AccountState, room: &str) -> Result<Vec<u8>> {
+        self.rpc(&Request::GroupQrCode {
+            session: self.session(state)?,
+            room: room.into(),
         })
     }
     fn group_detail_raw(&self, state: &mut AccountState, room: &str) -> Result<Vec<u8>> {
@@ -187,10 +181,36 @@ impl Upstream for SimulatorUpstream {
             service_code: 0,
         })
     }
+    fn notify_moment_notices_read(
+        &self,
+        state: &mut AccountState,
+        notification: &wechat_protocol::MomentNoticesReadNotification,
+    ) -> Result<wechat_protocol::SessionReadReply> {
+        let _: serde_json::Value = self.rpc(&Request::MomentNoticesRead {
+            session: self.session(state)?,
+            notification: notification.clone(),
+        })?;
+        Ok(wechat_protocol::SessionReadReply {
+            accepted: true,
+            service_code: 0,
+        })
+    }
     fn lookup_contacts_raw(&self, state: &mut AccountState, ids: &[String]) -> Result<Vec<u8>> {
         self.rpc(&Request::Contacts {
             session: self.session(state)?,
             ids: ids.to_vec(),
+        })
+    }
+    fn lookup_openim_contact_raw(
+        &self,
+        state: &mut AccountState,
+        username: &str,
+        _room: Option<&str>,
+        _ticket: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        self.rpc(&Request::OpenImContact {
+            session: self.session(state)?,
+            username: username.into(),
         })
     }
     fn download_avatar(&self, state: &mut AccountState, source: &str) -> Result<Vec<u8>> {
@@ -231,6 +251,250 @@ impl Upstream for SimulatorUpstream {
     }
     fn kind(&self) -> UpstreamKind {
         UpstreamKind::Simulator
+    }
+    fn answers_moments(&self) -> bool {
+        true
+    }
+    fn answers_openim(&self) -> bool {
+        true
+    }
+    fn answers_favorites(&self) -> bool {
+        true
+    }
+    fn favorites_info(&self, state: &mut AccountState) -> Result<favorites::FavoritesInfo> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::Info,
+        })
+    }
+    fn favorites_sync_page(
+        &self,
+        state: &mut AccountState,
+        selector: favorites::FavoriteSyncSelector,
+        key: &[u8],
+        scene: favorites::FavoriteSyncScene,
+    ) -> Result<favorites::FavoriteSyncPage> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::SyncPage {
+                selector,
+                key: key.to_vec(),
+                scene,
+            },
+        })
+    }
+    fn favorites_batch_get(
+        &self,
+        state: &mut AccountState,
+        ids: &[u32],
+    ) -> Result<favorites::FavoriteBatch> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::BatchGet { ids: ids.to_vec() },
+        })
+    }
+    fn favorites_delete(
+        &self,
+        state: &mut AccountState,
+        ids: &[u32],
+    ) -> Result<favorites::FavoriteChangeReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::Delete { ids: ids.to_vec() },
+        })
+    }
+    fn favorites_bind_tags(
+        &self,
+        state: &mut AccountState,
+        bindings: &[favorites::FavoriteTagBinding],
+    ) -> Result<favorites::FavoriteChangeReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::BindTags {
+                bindings: bindings.to_vec(),
+            },
+        })
+    }
+    fn favorites_rename_tags(
+        &self,
+        state: &mut AccountState,
+        renames: &[favorites::FavoriteTagRename],
+    ) -> Result<favorites::FavoriteChangeReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::RenameTags {
+                renames: renames.to_vec(),
+            },
+        })
+    }
+    fn favorites_delete_tags(
+        &self,
+        state: &mut AccountState,
+        ids: &[u32],
+    ) -> Result<favorites::FavoriteChangeReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::DeleteTags { ids: ids.to_vec() },
+        })
+    }
+    fn favorites_add(
+        &self,
+        state: &mut AccountState,
+        request: &favorites::FavoriteAddRequest,
+    ) -> Result<favorites::FavoriteAddReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::Add {
+                request: request.clone(),
+            },
+        })
+    }
+    fn favorites_check_fast_upload(
+        &self,
+        state: &mut AccountState,
+        checks: &[favorites::FavoriteFastUploadCheck],
+    ) -> Result<Vec<favorites::FavoriteFastUploadResult>> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::CheckFastUpload {
+                checks: checks.to_vec(),
+            },
+        })
+    }
+    fn favorites_upload(
+        &self,
+        state: &mut AccountState,
+        prepared: &favorites::PreparedFavoriteSource,
+    ) -> Result<favorites::FavoriteCdnFile> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::Upload {
+                file_type: prepared.file_type,
+                file_key: prepared.file_key.clone(),
+                aes_key_hex: prepared.key_hex(),
+                digest: prepared.digest.clone(),
+            },
+        })
+    }
+    fn favorites_touch(
+        &self,
+        state: &mut AccountState,
+        id: u32,
+        update_time: u32,
+    ) -> Result<favorites::FavoriteTouchReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::Touch { id, update_time },
+        })
+    }
+    fn favorites_edit(
+        &self,
+        state: &mut AccountState,
+        id: u32,
+        xml: &str,
+    ) -> Result<favorites::FavoriteEditReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::Edit {
+                id,
+                xml: xml.to_owned(),
+            },
+        })
+    }
+    /// The sync, one post, likes, comments, unlikes and comment deletions,
+    /// publishing and deleting the account's own posts, and feed and album
+    /// pages; the Moments CDN (upload routes and uploads) is not simulated.
+    /// Each reply is decoded as the native client decodes it.
+    fn moments(&self, state: &mut AccountState, request: &MomentsRequest) -> Result<MomentsReply> {
+        let session = self.session(state)?;
+        let rpc = match request {
+            MomentsRequest::Sync(key) => MomentsRpc::Sync { key: key.clone() },
+            MomentsRequest::ObjectDetail(id) => MomentsRpc::Post { id: *id },
+            MomentsRequest::Comment(comment) => MomentsRpc::Comment {
+                id: comment.id,
+                client_id: comment.client_id.clone(),
+                text: (comment.kind == moments::CommentKind::Comment)
+                    .then(|| comment.content.clone()),
+                reply_comment_id: comment.reply.as_ref().map(|r| r.comment_id),
+                reply_username: comment.reply.as_ref().map(|r| r.username.clone()),
+            },
+            MomentsRequest::ObjectOp(id, moments::ObjectOp::Delete) => {
+                MomentsRpc::DeletePost { id: *id }
+            }
+            MomentsRequest::ObjectOp(id, op) => MomentsRpc::ObjectOp {
+                id: *id,
+                comment: match op {
+                    moments::ObjectOp::Unlike => None,
+                    moments::ObjectOp::DeleteComment { comment_id } => Some(*comment_id),
+                    _ => bail!(wechat_error::codes::UNSUPPORTED_SIMULATOR_OPERATION),
+                },
+            },
+            MomentsRequest::Post(post) => MomentsRpc::Publish {
+                client_id: post.client_id.clone(),
+                create_time: post.object.create_time,
+                // The `ObjectDesc` the native client sends for this post.
+                xml: moments::post_timeline_object(&post.object, &post.visibility)?,
+            },
+            MomentsRequest::Timeline(read) => MomentsRpc::Feed {
+                max_id: read.max_id,
+            },
+            MomentsRequest::UserPage(read) => MomentsRpc::Album {
+                username: read.username.clone(),
+                max_id: read.max_id,
+            },
+            MomentsRequest::CdnRoutes => {
+                bail!(wechat_error::codes::UNSUPPORTED_SIMULATOR_OPERATION)
+            }
+        };
+        let raw: Vec<u8> = self.rpc(&Request::Moments {
+            session,
+            request: rpc,
+        })?;
+        Ok(match request {
+            MomentsRequest::Sync(_) => MomentsReply::Sync(moments::decode_sync(&raw)?),
+            MomentsRequest::ObjectDetail(id) => {
+                MomentsReply::ObjectDetail(moments::decode_object_detail(&raw, *id)?.map(Box::new))
+            }
+            MomentsRequest::Comment(comment) => {
+                MomentsReply::Comment(moments::decode_comment(&raw, comment.id)?.map(Box::new))
+            }
+            MomentsRequest::Post(_) => MomentsReply::Posted(Box::new(moments::decode_post(&raw)?)),
+            MomentsRequest::Timeline(_) => MomentsReply::Timeline(moments::decode_timeline(&raw)?),
+            MomentsRequest::UserPage(_) => MomentsReply::UserPage(moments::decode_user_page(&raw)?),
+            MomentsRequest::ObjectOp(..) | MomentsRequest::CdnRoutes => {
+                moments::decode_object_op(&raw)?;
+                MomentsReply::ObjectOp
+            }
+        })
+    }
+    /// Only the synthetic article pages are served: no request leaves the process.
+    fn public_media_http(&self) -> Option<Arc<dyn wechat_protocol::transport::HttpTransport>> {
+        Some(Arc::new(crate::article_fixture::Pages))
+    }
+    fn resolve_web_a8key(
+        &self,
+        state: &mut AccountState,
+        request: &wechat_protocol::webview_a8key::WebA8KeyRequest,
+    ) -> Result<wechat_protocol::webview_a8key::WebA8KeyResponse> {
+        self.validate_state(state)?;
+        crate::article_fixture::authorize(request)
+    }
+    fn simulator_moment_media(
+        &self,
+        state: &mut AccountState,
+        source: &wechat_protocol::moments::SnsMediaSource,
+        variant: wechat_profile::MomentMediaVariant,
+    ) -> Result<Option<Vec<u8>>> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let encoded: String = self.rpc(&Request::Moments {
+            session: self.session(state)?,
+            request: MomentsRpc::Media {
+                url: source.url.clone(),
+                thumb: variant == wechat_profile::MomentMediaVariant::Thumb,
+                video: variant == wechat_profile::MomentMediaVariant::Video,
+            },
+        })?;
+        Ok(Some(STANDARD.decode(encoded)?))
     }
     fn download_sticker(
         &self,
@@ -329,10 +593,14 @@ impl Upstream for SimulatorUpstream {
         })
     }
     fn sync(&self, state: &mut AccountState, cursor: &[u8]) -> Result<SyncBatch> {
-        self.rpc(&Request::Sync {
+        let mut batch: SyncBatch = self.rpc(&Request::Sync {
             session: self.session(state)?,
             cursor: cursor.into(),
-        })
+        })?;
+        // The native client merges the reply's key into the key it sent, which
+        // keeps the Moments stream's key.
+        batch.cursor = wechat_protocol::wire::apply_cursor(cursor, &batch.cursor, batch.code)?;
+        Ok(batch)
     }
     fn send_text(
         &self,
@@ -591,10 +859,27 @@ impl PushConnection for SimulatorPush {
             after: self.sequence,
         })?;
         self.sequence = reply.sequence;
-        if reply.notified {
+        let selector = u32::from(reply.notified)
+            | if reply.moments {
+                moments::SYNC_SELECTOR
+            } else {
+                0
+            }
+            | if reply.openim {
+                wechat_protocol::openim::OPENIM_SELECTOR
+            } else {
+                0
+            };
+        if selector != 0 {
             return Ok(Some(Notification {
-                command: 24,
-                selector: 1,
+                command: SYNC_NOTIFY_COMMAND,
+                selector,
+            }));
+        }
+        if reply.favorites {
+            return Ok(Some(Notification {
+                command: FAVORITES_NOTIFY_COMMAND,
+                selector: 0,
             }));
         }
         std::thread::sleep(timeout.min(Duration::from_millis(100)));

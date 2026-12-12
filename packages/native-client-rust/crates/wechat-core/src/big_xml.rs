@@ -325,13 +325,12 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("message:{}", job.message_id),
-            "message.committed",
-            &json!({
-                "messageId": job.message_id,
-                "threadId": job.peer,
-                "origin": job.origin,
-                "direction": job.direction,
-            }),
+            &crate::MessageCommittedEvent {
+                direction: crate::MessageDirection::of(job.outgoing),
+                message_id: job.message_id.clone(),
+                origin: job.origin.clone(),
+                thread_id: job.peer.clone(),
+            },
         )?;
         Ok(())
     }
@@ -340,13 +339,13 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("message-expanded:{}", job.message_id),
-            "message.updated",
-            &json!({
-                "messageId": job.message_id,
-                "threadId": job.peer,
-                "origin": job.origin,
-                "direction": job.direction,
-            }),
+            &crate::MessageUpdatedEvent {
+                change: Some(crate::MessageChange::ChatHistoryExpanded),
+                direction: crate::MessageDirection::of(job.outgoing),
+                message_id: job.message_id.clone(),
+                origin: job.origin.clone(),
+                thread_id: job.peer.clone(),
+            },
         )?;
         Ok(())
     }
@@ -865,7 +864,12 @@ mod tests {
             .upstream = upstream;
         let state = AccountState {
             schema: 1,
-            device: wechat_protocol::DeviceProfile::generate("linux".into()).unwrap(),
+            // A fixed device, so every test copies the same template profile.
+            device: wechat_protocol::DeviceProfile {
+                device_id: b"l0123456789abcde".to_vec(),
+                device_type: "linux".into(),
+                client_version: -227271398,
+            },
             uin: 7,
             own_username: "account".into(),
             cookie: vec![1; 15],
@@ -1035,13 +1039,12 @@ mod tests {
         // Retry succeeds and emits message.updated.
         assert_eq!(core.refresh_big_xml("one", true).unwrap(), 1);
         let events = core.store.events("one", 0, 50).unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == "message.updated")
-                .count(),
-            1
-        );
+        let updated: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "message.updated")
+            .collect();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].data["change"], "chat_history_expanded");
         let msg = &core.messages("one", ROOM, Some(10), None).unwrap()["items"][0];
         assert_eq!(msg["appMessageType"], 19);
         assert!(msg["body"].as_str().unwrap().contains("Full message one"));

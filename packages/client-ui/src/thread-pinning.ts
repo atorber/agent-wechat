@@ -15,13 +15,17 @@ export type PreferenceState<K extends Field> = Record<K, boolean | null> & {
   announcement: string;
 };
 
-function confirmedPreference(operation: NativeOperation | undefined, field: Field): boolean {
+export function confirmedPreference(operation: NativeOperation | undefined, field: Field | "folded"): boolean {
   const result = operation?.result as Record<string, unknown> | undefined;
-  return (
-    operation?.state === "succeeded" &&
-    result?.remoteOutcome === "accepted" &&
-    (result.profileProjection === "complete" || (field === "muted" && result.profileProjection === "partial"))
-  );
+  if (operation?.state !== "succeeded") return false;
+  if (operation.kind === "contact_mutation") {
+    return (
+      (result?.remoteOutcome === "accepted" || (result?.remoteOutcome === "not_applicable" && result.changed === false)) &&
+      (result?.profileProjection === "complete" || result?.profileProjection === "superseded")
+    );
+  }
+  const remoteSettled = result?.remoteOutcome === "accepted" || (result?.remoteOutcome === "not_applicable" && result.changed === false);
+  return remoteSettled && (result?.profileProjection === "complete" || (field === "muted" && result?.profileProjection === "partial"));
 }
 
 /** One view of canonical state and the shared account/target mutation receipt. */
@@ -73,12 +77,14 @@ export class ThreadPreference<K extends Field> {
     const enabled = typeof thread?.[this.field] === "boolean" ? thread[this.field]! : null;
     const targets = this.field === "pinned" ? session.capabilities.threadPinningTargets : session.capabilities.threadNotificationTargets;
     const supported = this.thread !== "filehelper" && Array.isArray(targets) && targets.includes(this.thread.endsWith("@chatroom") ? "group" : "direct");
+    // A lost reply on a pin or mute is safe to repeat: the user just sets it again.
+    const retryable = change?.operation?.state === "failed" && result?.retryable === true;
     const uncertain =
       !!change &&
       !change.notAdmitted &&
       ((!change.operation && !operation.busy) ||
         change.operation?.state === "needs_review" ||
-        (result?.remoteOutcome === "unknown" && ["succeeded", "failed", "rejected", "cancelled"].includes(change.operation?.state ?? "")) ||
+        (result?.remoteOutcome === "unknown" && ["succeeded", "failed", "rejected", "cancelled"].includes(change.operation?.state ?? "") && !retryable) ||
         (!!operation.error && !groupEnded(change.operation)));
     const pending = !!receipt && !receipt.notAdmitted && (!groupEnded(receipt.operation) || receipt.operation?.state === "needs_review");
     const confirmed = confirmedPreference(change?.operation, this.field);
@@ -101,7 +107,8 @@ export class ThreadPreference<K extends Field> {
             : isPin
               ? t("threadPinning.couldnTPinChatRefresh")
               : t("threadPinning.couldnTChangeNotificationsRefresh");
-    } else if (change?.operation && ["rejected", "failed", "cancelled"].includes(change.operation.state))
+    } else if (retryable) error = isPin ? t("threadPinning.pinChangeUnconfirmed") : t("threadPinning.notificationChangeUnconfirmed");
+    else if (change?.operation && ["rejected", "failed", "cancelled"].includes(change.operation.state))
       error = isPin ? t("threadPinning.pinChangeNotApplied") : t("threadPinning.notificationChangeNotApplied");
     else if (operation.error && change && !uncertain && !confirmed) error = operation.error;
     const announcement = saving

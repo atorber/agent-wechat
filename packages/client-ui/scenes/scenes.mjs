@@ -19,15 +19,22 @@
 // a state looks.
 import { ACCOUNT, SPARE } from "./accounts.mjs";
 import { appMessageScenes } from "./app-message-scenes.mjs";
+import { articleScenes } from "./article-scenes.mjs";
 import { CRASHED_HUB_SETTINGS, LEFTOVER_HUB_SETTINGS, OFFICIAL_CONFLICT_HUB_SETTINGS, STOPPED_HUB_SETTINGS, desktopBridge } from "./desktop.mjs";
 import { readFile } from "node:fs/promises";
 import { callScenes, encodeWxcmJpeg, prepareCallScene } from "./call-scenes.mjs";
+import { channelsScenes } from "./channels-scenes.mjs";
 import { chatHistoryScenes } from "./chat-history-scenes.mjs";
 import { contactCardScenes } from "./contact-card-scenes.mjs";
+import { contactDetailsScenes } from "./contact-details-scenes.mjs";
 import { contactScenes } from "./contact-scenes.mjs";
 import { downloadScenes } from "./download-scenes.mjs";
 import { fileUploadScenes } from "./file-upload-scenes.mjs";
-import { FIXED_TIME, row, standardWorld, viewports } from "./shared.mjs";
+import { groupExtrasScenes } from "./group-extras-scenes.mjs";
+import { foldScenes } from "./fold-scenes.mjs";
+import { favoritesScenes } from "./favorites-scenes.mjs";
+import { momentsScenes } from "./moments-scenes.mjs";
+import { FIXED_TIME, expectDirectHeaderLayout, row, standardWorld, viewports } from "./shared.mjs";
 import { patScenes } from "./pat-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
 
@@ -99,6 +106,28 @@ async function sendComposerFile(page, expect, name) {
   await page.locator("button.send-btn").click();
   await expect(page.locator("[data-media-state]")).toHaveCount(before + 1);
 }
+async function expectScrolledToLatest(page, expect) {
+  await expect(page.locator(".messages .media-frame.is-loading, .messages .media-frame-spinner")).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const imgs = [...document.querySelectorAll(".messages img")];
+        return imgs.every((img) => img.complete && img.naturalWidth > 0);
+      }),
+    )
+    .toBe(true);
+  await expect(page.locator(".jump-to-latest")).toHaveAttribute("data-active", "false");
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const el = document.querySelector(".messages");
+        if (!el) return Number.POSITIVE_INFINITY;
+        return el.scrollHeight - el.scrollTop - el.clientHeight;
+      }),
+    )
+    .toBeLessThanOrEqual(8);
+}
+
 async function sendComposerText(page, expect, text) {
   await page.getByRole("textbox", { name: "Message" }).fill(text);
   await page.locator("button.send-btn").click();
@@ -370,6 +399,8 @@ export const scenes = [
       await expect(page.getByText("I booked the place near the station")).toBeVisible();
       await expect(page.getByText("Yes, noon works. Where should we meet?")).toBeVisible();
       await expect(page.locator("img.media-preview")).toHaveCount(1);
+      await expectScrolledToLatest(page, expect);
+      await expectDirectHeaderLayout(page, expect, page.viewportSize().width <= 720 ? 36 : undefined);
     },
   },
   ...["composer-attachments", "composer-attachments-original"].map((name) => ({
@@ -422,6 +453,7 @@ export const scenes = [
       await sendComposerFile(page, expect, "afternoon-walk.jpg");
       await expect(page.locator(".message.own").getByRole("button", { name: "Cancel" })).toHaveCount(3);
       await expect(page.getByRole("progressbar", { name: "Sending" }).last()).toHaveAttribute("aria-valuenow", "65");
+      await expectScrolledToLatest(page, expect);
     },
   },
   {
@@ -442,6 +474,7 @@ export const scenes = [
       await sendComposerFile(page, expect, "afternoon-walk.jpg");
       await expect(page.getByText("Check the conversation before sending again")).toHaveCount(2);
       await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(1);
+      await expectScrolledToLatest(page, expect);
     },
   },
   {
@@ -522,8 +555,6 @@ export const scenes = [
       await expect(avatar).toBeVisible();
       await expect.poll(() => avatar.evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
     },
-    // The simulator generates a different image color for each random room ID.
-    mask: (page) => [row(page, "Neighborhood group").locator(".group-avatar img")],
   },
   {
     name: "quoted-sender-names",
@@ -698,11 +729,12 @@ export const scenes = [
       await expect(page.getByText("Group settings")).toBeVisible();
       await expect(page.getByRole("button", { name: "Details for Mei Chen", exact: true })).toBeVisible();
     },
-    // The conversation ID of a group is random.
-    mask: (page) => [page.locator(".peer-id")],
   },
   ...contactCardScenes,
+  ...channelsScenes,
   ...contactScenes,
+  ...groupExtrasScenes,
+  ...foldScenes,
   {
     name: "contacts",
     route: "contacts",
@@ -1320,5 +1352,9 @@ export const scenes = [
   ...fileUploadScenes,
   ...chatHistoryScenes,
   ...appMessageScenes,
+  ...articleScenes,
+  ...momentsScenes,
   ...patScenes,
+  ...contactDetailsScenes,
+  ...favoritesScenes,
 ];

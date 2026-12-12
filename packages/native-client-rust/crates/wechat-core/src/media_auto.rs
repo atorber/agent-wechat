@@ -5,12 +5,16 @@ use wechat_error::codes;
 // Keep the existing voice queue readable across daemon upgrades.
 const VOICE_PREFIX: &str = "received-voice:";
 const MEDIA_PREFIX: &str = "received-media:";
+/// Largest Favorites picture downloaded automatically when an item is shown (5 MiB),
+/// matching the official client's threshold.
+const FAVORITE_IMAGE_AUTO_DOWNLOAD_LIMIT: u64 = 5 * 1024 * 1024;
 
 pub(super) fn advertised_length(plan: &DownloadPlan) -> Option<u64> {
     match plan {
         DownloadPlan::Cdn { descriptor } | DownloadPlan::ChatHistoryCdn { descriptor, .. } => {
             descriptor.expected_bytes
         }
+        DownloadPlan::FavoriteCdn { descriptor, .. } => descriptor.expected_bytes,
         DownloadPlan::TpHttp { descriptor } => descriptor.expected_bytes,
         DownloadPlan::Voice { length, .. } => Some(u64::from(*length)),
         DownloadPlan::Sticker { descriptor } => Some(descriptor.expected_bytes),
@@ -18,6 +22,19 @@ pub(super) fn advertised_length(plan: &DownloadPlan) -> Option<u64> {
     }
 }
 pub(super) fn allowed(asset: &MediaAsset, limit: u64) -> bool {
+    if asset.favorite_id.is_some() {
+        if matches!(asset.state.as_str(), "unsupported" | "expired") {
+            return false;
+        }
+        if asset.variant == MediaVariant::Thumbnail {
+            return true;
+        }
+        return asset.kind == MediaKind::Image
+            && asset.variant == MediaVariant::Original
+            && asset
+                .advertised_byte_length
+                .is_some_and(|size| size > 0 && size <= FAVORITE_IMAGE_AUTO_DOWNLOAD_LIMIT);
+    }
     if matches!(
         asset.kind,
         MediaKind::Image | MediaKind::Video | MediaKind::Sticker
@@ -52,7 +69,7 @@ struct PendingMedia {
 
 impl Core {
     pub(crate) fn queue_received_media(&self, account: &str, message: &str) -> Result<()> {
-        let assets = match self.media_assets(account, message) {
+        let assets = match self.media_assets_for_auto_queue(account, message) {
             Ok(assets) => assets,
             Err(error) => {
                 // None has a message-level attachment yet: application messages without media,
@@ -62,12 +79,7 @@ impl Core {
                     && !codes::CHAT_HISTORY_ITEM_REQUIRED.is(&error)
                     && !codes::FILE_UPLOAD_PENDING.is(&error)
                 {
-                    self.store.append_event_once(
-                        account,
-                        &format!("auto-media-unavailable:{message}"),
-                        "media.auto-download",
-                        &json!({"messageId":message,"state":"unavailable"}),
-                    )?;
+                    self.count_sync(crate::SyncWork::AutoDownloadUnavailable);
                 }
                 return Ok(());
             }
@@ -143,11 +155,11 @@ impl Core {
                     return Ok(None);
                 }
                 self.start_media_transfer(account, pending.request.clone())
-                    .map(|job| Some((job, asset.kind)))
+                    .map(Some)
             })();
             match outcome {
-                Ok(Some((job, kind))) => {
-                    self.store.append_event_once(account, &format!("auto-media-job:{}", job.id), "media.auto-download", &json!({"messageId":message_id,"kind":kind,"quality":pending.request.quality,"jobId":job.id,"state":job.state}))?;
+                Ok(Some(_job)) => {
+                    self.count_sync(crate::SyncWork::AutoDownloadAdmitted);
                     self.store.clear_runtime(account, &key)?;
                     admitted += 1;
                 }
@@ -162,12 +174,7 @@ impl Core {
                 Err(_) => {
                     pending.attempts = pending.attempts.saturating_add(1);
                     if pending.attempts >= 3 {
-                        self.store.append_event_once(
-                            account,
-                            &format!("auto-media-unavailable:{key}"),
-                            "media.auto-download",
-                            &json!({"messageId":message_id,"quality":pending.request.quality,"state":"unavailable"}),
-                        )?;
+                        self.count_sync(crate::SyncWork::AutoDownloadUnavailable);
                         self.store.clear_runtime(account, &key)?;
                     } else {
                         self.store

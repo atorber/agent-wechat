@@ -19,12 +19,18 @@ on:
       - '.github/workflows/native-client.yml'
       - '.github/workflows/native-portable.yml'
       - '.github/workflows/native-image.yml'
-      - '.github/workflows/native-distribution.yml'
+      - '.github/workflows/native-dist-linux.yml'
+      - '.github/workflows/native-dist-windows.yml'
+      - '.github/workflows/native-dist-macos.yml'
+      - '.github/workflows/openclaw-smoke.yml'
       - '.github/workflows/desktop.yml'
       - '.github/workflows/prune-refs.yml'
       - '.github/workflows/ui-screenshots.yml'
       - '.github/workflows/visual-approval.yml'
+      - '.github/workflows/soak.yml'
+      - '.github/workflows/interfaces.yml'
       - '.github/actions/apt-install/**'
+      - '.github/actions/rust-cache/**'
       # The helper tests cover several script folders, and the code-size job
       # measures every script.
       - 'scripts/**'
@@ -59,16 +65,23 @@ jobs:
               - 'scripts/revyl/**'
               - 'scripts/smoke/media-assertions*.mjs'
               - 'scripts/smoke/soak-counts*.mjs'
+              - 'scripts/smoke/soak-moments*.mjs'
+              - 'scripts/smoke/soak-retention*.mjs'
               - 'scripts/release/build*'
               - 'scripts/release/preflight*'
               - 'scripts/release/merge*'
               - 'scripts/release/image*'
               - '.github/workflows/ci.yml'
               - '.github/workflows/native-*.yml'
+              - '.github/workflows/openclaw-smoke.yml'
               - '.github/workflows/desktop.yml'
               - '.github/workflows/prune-refs.yml'
               - '.github/workflows/ui-screenshots.yml'
               - '.github/workflows/visual-approval.yml'
+              - '.github/workflows/soak.yml'
+              - '.github/workflows/interfaces.yml'
+              - '.github/workflows/rust-crates.yml'
+              - '.github/actions/rust-cache/**'
             release:
               - 'scripts/release/crates*'
               - 'scripts/release/sync-version*'
@@ -90,6 +103,8 @@ jobs:
               - 'packages/desktop/**'
               - 'packages/cli/**'
               - 'packages/shared/**'
+              # The SDK route parity test reads the route listing.
+              - 'interfaces/http/routes.txt'
               - 'packages/client-ui/**'
               - 'scripts/i18n/**'
               - 'packages/openclaw-extension/**'
@@ -99,7 +114,10 @@ jobs:
               - 'pnpm-workspace.yaml'
               - 'turbo.json'
               - '.github/workflows/ci.yml'
-              - '.github/workflows/native-distribution.yml'
+              - '.github/workflows/native-dist-linux.yml'
+              - '.github/workflows/native-dist-windows.yml'
+              - '.github/workflows/native-dist-macos.yml'
+              - '.github/workflows/openclaw-smoke.yml'
               - '.github/workflows/desktop.yml'
             docs:
               - 'docs/**'
@@ -225,7 +243,7 @@ jobs:
           python3 scripts/ci/apt-reuse.test.py
           python3 scripts/ci/build.test.py
           python3 scripts/release/build.test.py
-          node --test scripts/ci/artifact.test.mjs scripts/ci/wait-artifact.test.mjs scripts/ci/claude-review-comment.test.mjs scripts/ci/ui-videos-comment.test.mjs scripts/ci/prune-refs.test.mjs scripts/ci/ui-baseline.test.mjs scripts/ci/visual-review.test.mjs scripts/ci/visual-approval.test.mjs scripts/ci/code-size.test.mjs scripts/ci/lint.test.mjs scripts/boat/run.test.mjs scripts/revyl/run.test.mjs scripts/smoke/media-assertions.test.mjs scripts/smoke/soak-counts.test.mjs scripts/release/preflight.test.mjs scripts/release/merge.test.mjs
+          node --test scripts/ci/artifact.test.mjs scripts/ci/wait-artifact.test.mjs scripts/ci/claude-review-comment.test.mjs scripts/ci/ui-videos-comment.test.mjs scripts/ci/prune-refs.test.mjs scripts/ci/ui-baseline.test.mjs scripts/ci/visual-review.test.mjs scripts/ci/visual-approval.test.mjs scripts/ci/code-size.test.mjs scripts/ci/lint.test.mjs scripts/boat/run.test.mjs scripts/revyl/run.test.mjs scripts/smoke/media-assertions.test.mjs scripts/smoke/soak-counts.test.mjs scripts/smoke/soak-moments.test.mjs scripts/smoke/soak-retention.test.mjs scripts/release/preflight.test.mjs scripts/release/merge.test.mjs
           node --test scripts/release/image.test.mjs
           bash packages/skills/agent-wechat/scripts/test-skill.sh
 

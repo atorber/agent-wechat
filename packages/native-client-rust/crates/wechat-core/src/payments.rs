@@ -166,14 +166,17 @@ pub(crate) fn stored_notice(content: &str) -> Option<String> {
 }
 
 #[derive(Debug)]
-struct TransferFields {
-    id: String,
+pub(crate) struct TransferFields {
+    pub(crate) id: String,
     transaction_id: String,
-    status: i64,
-    payer: String,
-    receiver: String,
+    pub(crate) status: i64,
+    pub(crate) payer: String,
+    pub(crate) receiver: String,
     begin: i64,
-    invalid: i64,
+    pub(crate) invalid: i64,
+    /// `<attach>`, which the service wants back when the transfer is queried
+    /// or accepted.
+    pub(crate) attach: String,
 }
 #[derive(Debug)]
 struct RedPacketFields {
@@ -212,6 +215,7 @@ fn payment_fields(body: &str) -> Option<PaymentFields> {
                 receiver: text("receiver_username")?,
                 begin: number(pay, "begintransfertime")?,
                 invalid: number(pay, "invalidtime")?,
+                attach: text("attach")?,
             }))
         }
         "2001" => {
@@ -284,10 +288,91 @@ fn red_packet_status(record: &RedPacketRecord, group: bool, own: bool) -> Option
         _ => None,
     }
 }
+/// The saved statuses of the payment messages on one page, read with one
+/// query per table instead of one per message.
+#[derive(Default)]
+pub(crate) struct PaymentStatuses {
+    transfers: std::collections::BTreeMap<String, TransferRecord>,
+    red_packets: std::collections::BTreeMap<u64, RedPacketRecord>,
+}
+
+impl PaymentStatuses {
+    /// Read the saved statuses of the payment messages among `messages`. A
+    /// table that can't be read leaves those messages with their XML status.
+    pub(crate) fn load(reader: &ProfileReader, messages: &[Message]) -> Self {
+        let mut transfers = std::collections::BTreeSet::new();
+        let mut red_packets = std::collections::BTreeSet::new();
+        for message in messages.iter().filter(|message| payment_message(message)) {
+            match message_body(message).and_then(payment_fields) {
+                Some(PaymentFields::Transfer(fields)) => {
+                    transfers.insert(fields.id);
+                }
+                Some(PaymentFields::RedPacket(_)) => {
+                    if let Some(server) = message.server_message_id.as_deref() {
+                        red_packets.extend(server.parse::<u64>().ok());
+                    }
+                }
+                None => {}
+            }
+        }
+        let transfers: Vec<_> = transfers.into_iter().collect();
+        let red_packets: Vec<_> = red_packets.into_iter().collect();
+        Self {
+            transfers: reader.transfer_records(&transfers).unwrap_or_default(),
+            red_packets: reader.red_packet_records(&red_packets).unwrap_or_default(),
+        }
+    }
+}
+
+impl PaymentStatuses {
+    /// The saved status of one message, read with the single-row readers.
+    fn for_message(reader: &ProfileReader, message: &Message) -> Self {
+        let mut statuses = Self::default();
+        match message_body(message).and_then(payment_fields) {
+            Some(PaymentFields::Transfer(fields)) => {
+                if let Ok(Some(record)) = reader.transfer_record(&fields.id) {
+                    statuses.transfers.insert(fields.id, record);
+                }
+            }
+            Some(PaymentFields::RedPacket(_)) => {
+                let server = message.server_message_id.as_deref();
+                if let Some(server) = server.and_then(|server| server.parse::<u64>().ok()) {
+                    if let Ok(Some(record)) = reader.red_packet_record(server) {
+                        statuses.red_packets.insert(server, record);
+                    }
+                }
+            }
+            None => {}
+        }
+        statuses
+    }
+}
+
+/// Replace a payment message's status with the saved one, from a page's batch
+/// when there is one, or read for this message alone.
+pub(crate) fn add_saved_status(
+    reader: &ProfileReader,
+    page: Option<&PaymentStatuses>,
+    message: &Message,
+    value: &mut serde_json::Value,
+) {
+    if !payment_message(message) {
+        return;
+    }
+    match page {
+        Some(statuses) => apply_saved_status(statuses, message, value),
+        None => apply_saved_status(
+            &PaymentStatuses::for_message(reader, message),
+            message,
+            value,
+        ),
+    }
+}
+
 /// The saved status of a payment message, when it's newer evidence than the
 /// message's own XML. A saved pending status adds nothing to the XML.
 fn saved_status(
-    reader: &ProfileReader,
+    statuses: &PaymentStatuses,
     message: &Message,
     summary: &mut MessageSummary,
 ) -> Option<()> {
@@ -297,7 +382,7 @@ fn saved_status(
             let PaymentFields::Transfer(fields) = payment_fields(message_body(message)?)? else {
                 return None;
             };
-            let record = reader.transfer_record(&fields.id).ok()??;
+            let record = statuses.transfers.get(&fields.id)?;
             if ![record.message_server_id, record.second_message_server_id].contains(&server) {
                 return None;
             }
@@ -311,9 +396,9 @@ fn saved_status(
             Some(())
         }
         MessageSummary::RedPacket { status, .. } => {
-            let record = reader.red_packet_record(server).ok()??;
+            let record = statuses.red_packets.get(&server)?;
             *status = red_packet_status(
-                &record,
+                record,
                 message
                     .peer
                     .as_deref()
@@ -325,6 +410,17 @@ fn saved_status(
         _ => None,
     }
 }
+/// The transfer a stored transfer message carries.
+pub(crate) fn stored_transfer(message: &Message) -> Option<TransferFields> {
+    if message.message_type != MSG_TYPE_APP || message.local_type.parse::<u64>().ok()? >> 32 != 2000
+    {
+        return None;
+    }
+    match payment_fields(message_body(message)?)? {
+        PaymentFields::Transfer(fields) => Some(fields),
+        PaymentFields::RedPacket(_) => None,
+    }
+}
 /// Whether a message row is a transfer or red packet.
 pub(crate) fn payment_message(message: &Message) -> bool {
     message.message_type == MSG_TYPE_APP
@@ -334,15 +430,15 @@ pub(crate) fn payment_message(message: &Message) -> bool {
         )
 }
 /// Replace a payment message's status with the saved one.
-pub(crate) fn apply_saved_status(
-    reader: &ProfileReader,
+fn apply_saved_status(
+    statuses: &PaymentStatuses,
     message: &Message,
     value: &mut serde_json::Value,
 ) {
     let Ok(mut summary) = serde_json::from_value::<MessageSummary>(value["summary"].clone()) else {
         return;
     };
-    if saved_status(reader, message, &mut summary).is_some() {
+    if saved_status(statuses, message, &mut summary).is_some() {
         value["body"] = json!(summary.fallback_body());
         value["summary"] = json!(summary);
     }
@@ -628,8 +724,13 @@ impl Core {
                     self.store.append_event_once(
                         account,
                         &format!("payment-updated:{receipt}:{id}"),
-                        "message.updated",
-                        &json!({"messageId":id,"threadId":message.peer,"origin":origin,"direction":if message.outgoing{"outgoing"}else{"incoming"}}),
+                        &crate::MessageUpdatedEvent {
+                            change: Some(crate::MessageChange::PaymentStatusChanged),
+                            direction: crate::MessageDirection::of(message.outgoing),
+                            message_id: id.clone(),
+                            origin: origin.to_owned(),
+                            thread_id: message.peer.clone(),
+                        },
                     )?;
                 }
                 Ok(PaymentOutcome::Done)
@@ -661,7 +762,7 @@ impl Core {
         Ok(expire()?)
     }
     /// Record a transfer from its own saved messages.
-    fn recover_transfer(
+    pub(crate) fn recover_transfer(
         &self,
         account: &str,
         transfer_id: &str,
@@ -715,7 +816,7 @@ impl Core {
         Ok(None)
     }
     /// Tell clients the transfer's saved messages show a new status.
-    fn announce_transfer(
+    pub(crate) fn announce_transfer(
         &self,
         account: &str,
         saved: &TransferRecord,
@@ -761,8 +862,13 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("payment-updated:{receipt}:{id}"),
-            "message.updated",
-            &json!({"messageId":id,"threadId":session,"origin":origin,"direction":if outgoing{"outgoing"}else{"incoming"}}),
+            &crate::MessageUpdatedEvent {
+                change: Some(crate::MessageChange::PaymentStatusChanged),
+                direction: crate::MessageDirection::of(outgoing),
+                message_id: id.clone(),
+                origin: origin.to_owned(),
+                thread_id: session.to_owned(),
+            },
         )?;
         Ok(())
     }

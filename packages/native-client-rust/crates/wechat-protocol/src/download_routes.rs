@@ -1,6 +1,18 @@
-//! Downloads that are not a plain whole-object fetch: storage objects and the
-//! one-request check of a large file's first range.
+//! Transfers that are not a plain whole-object fetch: storage object downloads
+//! (sticker pack archives) and the one-request check of a large file's first
+//! range. Favorites storage uploads live in `favorites_upload.rs`.
 use super::*;
+
+/// Every CDN path this crate posts to, besides the large-file paths.
+pub(super) const CDN_PATHS: [&str; 7] = [
+    "/download",
+    "/downloadbig",
+    "/downloadstorage",
+    "/downloadstoragev4",
+    "/uploadv3",
+    "/uploadstorage",
+    "/uploadstoragev4",
+];
 
 impl CdnClient {
     /// Asynchronously download a storage object, as the official client does
@@ -78,7 +90,103 @@ impl CdnClient {
 mod tests {
     use super::super::tests::{client, download_reply, RecordingClock};
     use super::*;
+    use crate::favorites::PreparedFavoriteUpload;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const STORAGE_UPLOAD_CHUNK: usize = 128 * 1024;
+
+    #[tokio::test]
+    async fn favorite_storage_upload_sends_128_kib_chunks_without_a_recipient() {
+        #[derive(Default)]
+        struct StorageHttp {
+            requests: Mutex<Vec<(String, CdnFields)>>,
+        }
+        impl HttpTransport for StorageHttp {
+            fn send<'a>(
+                &'a self,
+                request: HttpRequest,
+            ) -> crate::transport::TransportFuture<'a, Result<crate::transport::HttpResponse>>
+            {
+                Box::pin(async move {
+                    let fields = unpack_cdn(&request.body)?;
+                    let mut reply = CdnFields::new();
+                    put(&mut reply, "retcode", 0);
+                    for key in ["seq", "rangestart", "rangeend"] {
+                        reply.insert(key.into(), fields[key].clone());
+                    }
+                    if integer(&fields, "rangeend")? + 1 == integer(&fields, "totalsize")? {
+                        reply.insert("fileid".into(), b"synthetic-fileid".to_vec());
+                    }
+                    let path = request.url.path().to_owned();
+                    self.requests.lock().unwrap().push((path, fields));
+                    Ok(crate::transport::HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: pack_cdn(&reply)?,
+                    })
+                })
+            }
+        }
+        // An exact multiple of the chunk size: the padding block goes alone in
+        // a last 16-byte chunk.
+        let raw = vec![7u8; 2 * STORAGE_UPLOAD_CHUNK];
+        let key = vec![0x42; 16];
+        let prepared = PreparedFavoriteUpload::with_key(
+            &raw,
+            crate::favorites::FavoriteFileType::Video,
+            "92fe57a8231d2332214361e206afa6ec",
+            &key,
+        )
+        .unwrap();
+        let http = StorageHttp::default();
+        let clock = RecordingClock::new(1_700_000_000);
+        let uploaded = client()
+            .upload_favorite_async(&prepared, &http, &clock)
+            .await
+            .unwrap();
+        assert_eq!(uploaded.url, "synthetic-fileid");
+        assert_eq!(uploaded.key, "42".repeat(16));
+        assert_eq!(uploaded.digest.size, raw.len() as u32);
+        let requests = http.requests.lock().unwrap();
+        let ranges: Vec<(i64, i64)> = requests
+            .iter()
+            .map(|(_, f)| {
+                (
+                    integer(f, "rangestart").unwrap(),
+                    integer(f, "rangeend").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            [(0, 131_071), (131_072, 262_143), (262_144, 262_159)]
+        );
+        let (path, first) = &requests[0];
+        assert_eq!(path, "/uploadstorage");
+        for (field, value) in [
+            ("apptype", 10),
+            ("filetype", 10002),
+            ("isstorevideo", 0),
+            ("hasthumb", 0),
+            ("nocheckaeskey", 1),
+            ("enablehit", 0),
+            ("existancecheck", 0),
+            ("totalsize", 262_160),
+            ("rawtotalsize", 262_144),
+            ("seq", 1),
+        ] {
+            assert_eq!(integer(first, field).unwrap(), value, "{field}");
+        }
+        assert!(!first.contains_key("touser") && !first.contains_key("compresstype"));
+        assert_eq!(first["filekey"], b"92fe57a8231d2332214361e206afa6ec");
+        let chunk = &prepared.encrypted[..STORAGE_UPLOAD_CHUNK];
+        assert_eq!(first["filedata"], chunk);
+        assert_eq!(first["blockmd5"], hex::encode(md5(chunk)).into_bytes());
+        assert_eq!(first["filedatamd5"], first["blockmd5"]);
+        assert_eq!(first["filemd5"], prepared.digest.full_md5.as_bytes());
+        assert_eq!(first["rawfilemd5"], first["filemd5"]);
+    }
 
     #[tokio::test]
     async fn first_range_check_sends_one_request_and_checks_the_reply() {

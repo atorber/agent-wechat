@@ -316,6 +316,31 @@ impl AsyncAccountRequest {
     }
 
     scoped!(
+        /// Read one page of the account's Moments feed.
+        moments_timeline(request: &crate::moments::TimelineRequest) -> crate::moments::TimelinePage);
+    scoped!(
+        /// Read one page of one person's Moments album.
+        moments_user_page(request: &crate::moments::UserPageRequest) -> crate::moments::UserPage);
+    scoped!(
+        /// Read one Moments post; `None` when the server returns no post.
+        moments_object_detail(id: u64) -> Option<crate::moments::SnsObject>);
+    scoped!(
+        /// Run one Moments sync with the account's sync key.
+        moments_sync(key: &[u8]) -> crate::moments::SyncReply);
+    scoped!(
+        /// Like or comment on a Moments post, once.
+        moments_comment(request: &crate::moments::CommentRequest) -> Option<crate::moments::SnsObject>);
+    scoped!(
+        /// Post to Moments, once.
+        moments_post(request: &crate::moments::PostRequest) -> crate::moments::SnsObject);
+    scoped!(
+        /// Unlike a Moments post, delete one of its comments or delete this
+        /// account's own post, once.
+        moments_object_op(id: u64, op: crate::moments::ObjectOp) -> ());
+    scoped!(
+        /// Read the Moments upload routes of `getcdndns`.
+        moments_cdn_routes() -> crate::moments::SnsCdnRoutes);
+    scoped!(
         /// Fetch one sync page.
         sync(cursor: &[u8]) -> crate::SyncBatch);
     scoped!(
@@ -400,6 +425,9 @@ impl AsyncAccountRequest {
         /// Read one group's detail as raw reply bytes.
         group_detail_raw(group: &str) -> Vec<u8>);
     scoped!(
+        /// Fetch one joined group's invite QR code as raw reply bytes.
+        group_qr_code_raw(group: &str) -> Vec<u8>);
+    scoped!(
         /// Submit one group mutation and return the raw reply bytes.
         group_mutation_raw(request: &crate::GroupRpc) -> Vec<u8>);
     scoped!(
@@ -409,11 +437,53 @@ impl AsyncAccountRequest {
         /// Send one pat. A lost reply is an uncertain outcome; never retry it.
         send_pat(chat: &str, patted: &str, client_id: &str) -> crate::pat::SendPatResponse);
     scoped!(
+        /// Ask for a received transfer's status. It moves no money.
+        query_transfer(transfer: &crate::payments::TransferRef) -> crate::payments::TransferQuery);
+    scoped!(
+        /// Accept or refuse a received transfer. Never resend it after an error.
+        act_on_transfer(
+            transfer: &crate::payments::TransferRef,
+            action: crate::payments::TransferAction
+        ) -> crate::payments::TransferActionReply);
+    scoped!(
         /// Tell the server a conversation was read.
         notify_read_session(request: &crate::SessionReadNotification) -> crate::SessionReadReply);
     scoped!(
-        /// Read one contact-sync page.
-        contact_sync(cursor: &[u8], message_cursor: &[u8], continuation: bool) -> crate::contact_sync::ContactSyncBatch);
+        /// Tell other devices of this account that Moments notices were read.
+        notify_moment_notices_read(request: &crate::MomentNoticesReadNotification) -> crate::SessionReadReply);
+    scoped!(
+        /// Read the account's Favorites storage usage and configuration.
+        favorites_info() -> crate::favorites::FavoritesInfo);
+    scoped!(
+        /// Read one page of a Favorites sync stream from `key`.
+        favorites_sync_page(selector: crate::favorites::FavoriteSyncSelector, key: &[u8], scene: crate::favorites::FavoriteSyncScene) -> crate::favorites::FavoriteSyncPage);
+    scoped!(
+        /// Read the detail of up to [`crate::favorites::BATCH_GET_LIMIT`] Favorites items.
+        favorites_batch_get(ids: &[u32]) -> crate::favorites::FavoriteBatch);
+    scoped!(
+        /// Delete up to [`crate::favorites::DELETE_LIMIT`] Favorites items. Sent once.
+        favorites_delete(ids: &[u32]) -> crate::favorites::FavoriteChangeReply);
+    scoped!(
+        /// Add tags to Favorites items and remove them, in one request. Sent once.
+        favorites_bind_tags(bindings: &[crate::favorites::FavoriteTagBinding]) -> crate::favorites::FavoriteChangeReply);
+    scoped!(
+        /// Rename Favorites tags. Sent once.
+        favorites_rename_tags(renames: &[crate::favorites::FavoriteTagRename]) -> crate::favorites::FavoriteChangeReply);
+    scoped!(
+        /// Delete Favorites tags. Sent once.
+        favorites_delete_tags(ids: &[u32]) -> crate::favorites::FavoriteChangeReply);
+    scoped!(
+        /// Add a Favorites item. Sent once; repeat a lost add with the same client ID.
+        favorites_add(request: &crate::favorites::FavoriteAddRequest) -> crate::favorites::FavoriteAddReply);
+    scoped!(
+        /// Move a Favorites item's time to `update_time`, as adding it again does. Sent once.
+        favorites_touch(id: u32, update_time: u32) -> crate::favorites::FavoriteTouchReply);
+    scoped!(
+        /// Replace a Favorites item's whole XML, as an edited note is saved. Sent once.
+        favorites_edit(id: u32, xml: &str) -> crate::favorites::FavoriteEditReply);
+    scoped!(
+        /// Ask whether Favorites files are already on the Favorites CDN.
+        favorites_check_fast_upload(checks: &[crate::favorites::FavoriteFastUploadCheck]) -> Vec<crate::favorites::FavoriteFastUploadResult>);
     scoped!(
         /// Send one shared app message.
         send_share(destination: &str, client_id: &str, created_at: u32, content: &str) -> crate::media_send::MediaSendResult);
@@ -597,4 +667,8 @@ impl AsyncAccountRequest {
             )
             .await
     }
+    scoped!(
+        /// Ask WeChat to authorize an http or https address for the signed-in account
+        /// (`geta8key` family).
+        resolve_web_a8key(request: &crate::webview_a8key::WebA8KeyRequest) -> crate::webview_a8key::WebA8KeyResponse);
 }

@@ -96,11 +96,11 @@ async fn update_settings(
     c.require(Some(&a), "media")?;
     let _guard = app.core.lock_account(&a).await?;
     app.core.store.set_account_settings(&a, &input)?;
-    app.core.store.append_event(
-        &a,
-        "account.settings_updated",
-        &json!({"accountId":a,"settings":input}),
-    )?;
+    let event = wechat_store::AccountSettingsUpdatedEvent {
+        account_id: a.clone(),
+        settings: input,
+    };
+    app.core.store.append_event(&a, &event)?;
     Ok(Json(app.core.store.account_settings(&a)?))
 }
 pub(super) async fn update_account(
@@ -158,7 +158,19 @@ async fn capabilities(
                 "voice": wechat_core::MediaKind::Image.max_source_bytes(),
                 "video": wechat_core::MediaKind::Image.max_source_bytes(),
             },
-            "groupMutations": ["create", "rename", "leave", "add_members", "remove_members", "my_name", "clear_announcement"],
+            "groupMutations": [
+                "create",
+                "rename",
+                "leave",
+                "add_members",
+                "remove_members",
+                "my_name",
+                "remark",
+                "save_to_contacts",
+                "set_announcement",
+                "clear_announcement"
+            ],
+            "groupQrCode": true,
             "groupMutationScope": "admin",
             "groupCreateMinSelectedMembers": 2,
             "groupMutationMaxSelectedMembers": 40,
@@ -193,7 +205,19 @@ async fn capabilities(
         "logout": true,
         "savedDeviceLogin": true,
         "profileKeysConfigured": app.core.store.keys_file(&a)?.is_some(),
-        "groupMutations": ["create", "rename", "leave", "add_members", "remove_members", "my_name", "clear_announcement"],
+        "groupMutations": [
+            "create",
+            "rename",
+            "leave",
+            "add_members",
+            "remove_members",
+            "my_name",
+            "remark",
+            "save_to_contacts",
+            "set_announcement",
+            "clear_announcement"
+        ],
+        "groupQrCode": true,
         "groupMutationScope": "admin",
         "groupCreateMinSelectedMembers": 2,
         "groupMutationMaxSelectedMembers": 40,
@@ -231,9 +255,11 @@ async fn logout(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     c.require(Some(&a), "login")?;
     let key = idempotency_key(&headers)?;
+    let op = app.core.logout(&a, key).await?;
+    app.media_tickets.clear_account(&a);
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::to_value(app.core.logout(&a, key).await?).map_err(anyhow::Error::from)?),
+        Json(serde_json::to_value(op).map_err(anyhow::Error::from)?),
     ))
 }
 async fn forget(
@@ -248,12 +274,11 @@ async fn forget(
         return Err(ApiError(StatusCode::BAD_REQUEST, "confirmation_required"));
     }
     let key = idempotency_key(&headers)?;
+    let op = app.core.forget_credentials(&a, key).await?;
+    app.media_tickets.clear_account(&a);
     Ok((
         StatusCode::ACCEPTED,
-        Json(
-            serde_json::to_value(app.core.forget_credentials(&a, key).await?)
-                .map_err(anyhow::Error::from)?,
-        ),
+        Json(serde_json::to_value(op).map_err(anyhow::Error::from)?),
     ))
 }
 /// Options for finding a send by its idempotency key.
@@ -343,33 +368,6 @@ impl RefreshAvatarRequest {
         } else {
             serde_json::from_slice(body)
         }
-    }
-}
-#[cfg(test)]
-mod avatar_request_tests {
-    use super::*;
-
-    #[test]
-    fn avatar_body_keeps_legacy_empty_requests_and_optional_group_context() {
-        assert!(RefreshAvatarRequest::from_body(b"")
-            .unwrap()
-            .room_id
-            .is_none());
-        assert!(serde_json::from_str::<RefreshAvatarRequest>("{}")
-            .unwrap()
-            .room_id
-            .is_none());
-        let body: RefreshAvatarRequest =
-            serde_json::from_value(serde_json::json!({"roomId":"group@chatroom"})).unwrap();
-        assert_eq!(body.room_id.as_deref(), Some("group@chatroom"));
-        assert!(
-            serde_json::from_value::<RefreshAvatarRequest>(serde_json::json!({"roomId":3}))
-                .is_err()
-        );
-        assert!(serde_json::from_value::<RefreshAvatarRequest>(
-            serde_json::json!({"url":"https://example.com"})
-        )
-        .is_err());
     }
 }
 async fn refresh_avatar(

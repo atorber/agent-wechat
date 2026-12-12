@@ -131,6 +131,32 @@ impl MediaAccount {
         })
         .await
     }
+    /// The media copies of one `<dataitem>` inside a saved favorite. Listing
+    /// creates the item's asset records on first use, so it holds the account
+    /// guard and never downloads.
+    pub async fn favorite_item_assets(
+        &self,
+        favorite_id: u32,
+        data_id: &str,
+    ) -> Result<Vec<MediaAsset>> {
+        self.core
+            .favorite_item_assets_locked(&self.account, favorite_id, data_id)
+            .await
+    }
+    /// Start downloading one copy of a favorite item's attachment, admitted
+    /// under the account guard on a blocking thread.
+    pub async fn favorite_item_transfer(
+        &self,
+        favorite_id: u32,
+        data_id: &str,
+        request: FavoriteMediaTransferRequest,
+    ) -> Result<MediaJob> {
+        let data_id = data_id.to_owned();
+        self.run(move |core, account| {
+            core.start_favorite_media_transfer(&account, favorite_id, &data_id, request)
+        })
+        .await
+    }
     /// One media asset and whether its bytes are available, read from a
     /// request snapshot.
     pub async fn asset(&self, id: &str) -> Result<MediaAsset> {
@@ -155,6 +181,18 @@ impl MediaAccount {
             .read_timed(&self.account, move |core| {
                 core.media_content_stream(&account, &id, select)
             })
+            .await
+    }
+    /// Stream an uncached video asset (Channels, chat CDN, Favorites storage CDN,
+    /// or WeCom `tp_media`) directly on demand without writing unverified bytes to
+    /// disk, or return `Ok(None)` for non-video or already-cached assets.
+    pub async fn try_stream_video(
+        &self,
+        id: &str,
+        range: MomentMediaRangeRequest,
+    ) -> Result<Option<MomentMediaStream>> {
+        self.core
+            .try_video_asset_stream(&self.account, id, range)
             .await
     }
     /// One asset's still preview, decoded from its verified bytes on a request

@@ -4,7 +4,7 @@
 //! in a bounded, TTL-evicted in-memory registry on [`CoreShared`], invalidated on logout
 //! or ownership-generation changes, and `/content` streams verified media bytes directly
 //! in 64 KiB chunks.
-mod candidates;
+pub(crate) mod candidates;
 mod finalize;
 mod plan;
 mod registry;
@@ -18,8 +18,12 @@ mod integration_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use plan::MSG_TYPE_APP;
+pub(crate) use plan::{
+    MSG_TYPE_APP, MSG_TYPE_IMAGE, MSG_TYPE_LOCATION, MSG_TYPE_RECALLED_SYS, MSG_TYPE_TEXT,
+    MSG_TYPE_VIDEO,
+};
 pub(crate) use registry::DownloadRegistry;
+pub use render::{deduplicate_name, extension_for_mime, sanitize_filename};
 pub use types::*;
 pub use zip_stream::extract_zip_file_to_new_dir;
 
@@ -196,8 +200,11 @@ impl Core {
         if let Ok(mut cache) = self.card_avatars.lock() {
             cache.clear_account(account);
         }
+        self.forget_moments(account);
+        self.forget_channels_sources(account);
         if let Ok(mut reg) = self.message_downloads.lock() {
             reg.clear_account(account);
         }
+        self.forget_favorites(account);
     }
 }

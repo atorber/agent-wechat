@@ -1,5 +1,65 @@
 # @agent-wechat/wechat
 
+## 4.6.2
+
+## 4.6.1
+
+## 4.6.0
+
+## 4.5.0
+
+### Patch Changes
+
+- [#1213](https://github.com/thisnick/agent-wechat/pull/1213) [`2e6a40b`](https://github.com/thisnick/agent-wechat/commit/2e6a40b63057ba32110c2893b10ea695618f9ac3) Thanks [@thisnick](https://github.com/thisnick)! - Keep SQLite WAL locks intact during store admission checks and stop `-shm` read-mark updates from triggering repeated validation copies (`#1209`).
+
+  - Pin admission read descriptors on `control.sqlite` and `control.sqlite-shm` for the lifetime of active SQLite connections on Unix, eliminate `try_clone()` descriptor churn, skip reopening descriptors in `Family::unchanged` and `open_prepared` while connections are open, and release unpinned handles before `connect()` so closing extra descriptors never strips POSIX `fcntl` WAL locks.
+  - Compare `-shm` using file identity, length, and the first 100 bytes (`WalIndexHdr` copies and `nBackfill`) instead of hashing the entire `-shm` file past offset 100 or failing on delayed `-shm` timestamp flushes during copy-validation, eliminating false cached-connection evictions and `500 operation_failed` copy loops.
+
+## 4.4.0
+
+## 4.3.0
+
+## 4.2.0
+
+### Minor Changes
+
+- [#1102](https://github.com/thisnick/agent-wechat/pull/1102) [`a2d3c32`](https://github.com/thisnick/agent-wechat/commit/a2d3c32d1124fc9ca7d59fa846b1776a152df3eb) Thanks [@thisnick](https://github.com/thisnick)! - Voice calls on Gemini Live and `gpt-realtime-2.1` can hang up and invite people without asking the agent. Anyone on the call can ask the speech model to hang up; it says goodbye first and hangs up once that has played, or straight away if someone talks over the goodbye, and in a conference only leaves. In a conference with owner tools, it can also ring group members listed in `outboundAllowTo`.
+
+- [#1121](https://github.com/thisnick/agent-wechat/pull/1121) [`fd9e1bb`](https://github.com/thisnick/agent-wechat/commit/fd9e1bbb101cbbed264a078c2ae8c4018bb9d337) Thanks [@thisnick](https://github.com/thisnick)! - Contact edits, contact removal and deleting a friend request's local history no longer take an idempotency key, because repeating any of them leaves the same result. `PATCH` and `DELETE /v1/accounts/{account}/contacts/{id}` and `DELETE /v1/accounts/{account}/contact-requests/{id}` ignore an `Idempotency-Key` header, and each request is its own attempt. `wx contacts set`, `wx contacts remove` and `wx contacts requests delete` drop `--idempotency-key`, and `wx contacts set` no longer saves an intent file under `receipts/`. The TypeScript SDK's `updateContact`, `removeContact` and `deleteContactRequest` drop their `key` argument. The OpenClaw contact tools' `remove` and request `delete` actions no longer take `idempotencyKey`. If a reply is lost, send the change again: a removal of someone already removed, a delete of history already gone, and a privacy change already in place now succeed without sending anything. Sending and accepting friend requests still take a key. Intent files that earlier versions of `wx contacts set` left under `receipts/` (`contact-update-*.json` and `.lock`) are no longer read and can be deleted.
+
+## 4.1.0
+
+### Minor Changes
+
+- [#1047](https://github.com/thisnick/agent-wechat/pull/1047) [`95c69de`](https://github.com/thisnick/agent-wechat/commit/95c69de2c8a9bde1ddebfd0bac9320b219fe1115) Thanks [@thisnick](https://github.com/thisnick)! - Voice calls can use Google Gemini Live. Set `calls.voice.realtime.provider` to `google` and `realtime.model` to a Gemini Live model such as `gemini-4-live`. The speech model asks your agent through the consult tool, as it does with `gpt-realtime-2.1`. The key comes from the new `calls.voice.realtime.providers.google.apiKey`, or else OpenClaw's Google key. Providers other than `openai` and `google` still fail preflight.
+
+### Patch Changes
+
+- [#1083](https://github.com/thisnick/agent-wechat/pull/1083) [`5cbf7ef`](https://github.com/thisnick/agent-wechat/commit/5cbf7efd15bf5f8d72ab05d4427898afd0f89466) Thanks [@thisnick](https://github.com/thisnick)! - Voice calls no longer end after 256 replies. Calls with a speech model such as `gpt-realtime-2.1` or Gemini Live, and agent-mode calls, kept every reply they had played and failed when the 257th began; with Gemini Live each interruption also counted. A call now keeps only its 256 most recent replies, which is all it needs to stop audio from a reply that was interrupted.
+
+- [#1036](https://github.com/thisnick/agent-wechat/pull/1036) [`b82195b`](https://github.com/thisnick/agent-wechat/commit/b82195be11d7b199cb312325e79696cfd63c1e68) Thanks [@thisnick](https://github.com/thisnick)! - Validate the OpenClaw integration against 2026.12.4.
+
+## 4.0.0
+
+### Patch Changes
+
+- [#993](https://github.com/thisnick/agent-wechat/pull/993) [`7f88ff5`](https://github.com/thisnick/agent-wechat/commit/7f88ff5c57f5f42c98431774140e2bbc83c6e5c2) Thanks [@thisnick](https://github.com/thisnick)! - OpenClaw now gives the model a shared sticker (app message subtype 8) as an image, as it does for an ordinary sticker, instead of "[Unsupported WeChat app message subtype 8]"; `wechat_history` lists it as a sticker. The other upload-notice form (131), Relative Card records (2002) and the other transfer form (2011) never start a turn and are left out of group context, like upload notices, transfers and red packets already. `wx messages list` prints `[File]`, `[Sticker]`, `[Chat History]`, `[Mini Program]` or `[Channels]` for an app message with no text, instead of `[Shared content]`.
+
+- [#911](https://github.com/thisnick/agent-wechat/pull/911) [`e7c74cf`](https://github.com/thisnick/agent-wechat/commit/e7c74cff9868ab7d7f742c867e22a9aac4a11bb1) Thanks [@thisnick](https://github.com/thisnick)! - Fix combine-and-forward (`49/19`) record serialization when forwarding Channels posts or other CDATA-bearing messages, and migrate outgoing/profile XML builders to `quick-xml::Writer`.
+
+  - Encode `<recorditem>` in `wechat-protocol::forward::combine_record_xml` as XML-escaped PCDATA instead of CDATA, and re-serialize preserved child fragments (`<finderFeed>`, `<finderLive>`, `<emojiitem>`, `<appbranditem>`, `<weappinfo>`, `<musicShareItem>`) and nested `<recordinfo>` subtrees without inner CDATA sections so WeChat's server no longer re-indents split CDATA joins and truncates Channels cards or subsequent messages.
+  - Migrate hand-rolled XML builders across `wechat-protocol` (`forward`, `quote_send`, `media_send`, `contact_card`), `wechat-core` (`quote_send`, `mention_send`, `sticker_send`, `payments`, `forwards`, `big_xml`), and `wechat-profile` (`recalls`) to `quick-xml::Writer`.
+
+- [#996](https://github.com/thisnick/agent-wechat/pull/996) [`576aa67`](https://github.com/thisnick/agent-wechat/commit/576aa67250c5cf83b3cb7c46eafd6d607350aba5) Thanks [@thisnick](https://github.com/thisnick)! - Read Group Notes (接龙, `49/53`) and Channels contact cards (`49/50`) (#399). A Group Note's `body` is its whole text as the sender wrote it, and its `summary` is `{kind: "group_note", noteId, title, format, extra, authorId, entries}` with up to 200 entries, each with its sender, text and time; a note whose data can't be read keeps its `body` and has no `summary`. A Channels card's `summary` is a `contact_card` with `cardKind: "channels"`, its nickname, account name, verification line and verified mark, and `GET /messages/{id}/card-avatar` serves its avatar. `wx messages show` lists a note's entries, and OpenClaw passes both to the model as text. The simulator's `receive_media` control takes `group_note`, `group_note_joined` and `channels_card`.
+
+- [#1000](https://github.com/thisnick/agent-wechat/pull/1000) [`68b0890`](https://github.com/thisnick/agent-wechat/commit/68b0890f32403141e423e37f7f9831cbe83eb515) Thanks [@thisnick](https://github.com/thisnick)! - Pats (拍一拍) are received, shown, sent and recalled. A received pat, in a direct chat or a group, is stored the way the official client stores it, as a type 49 subtype 62 line, and no longer skipped. Reads give its sentence filled in with current names and a `summary` of kind `pat` (`fromId`, `pattedId`, `targetsSelf`, `template`, `suffix`); a group pat has no `senderId`. A pat never counts as unread and raises no desktop notification. Send one with `POST /sends` `{"kind": "pat", "threadId", "userId", "referenceMessageId"?}` or `wx messages send CHAT --pat USER [--pat-message MESSAGE]`; your own pat is stored from WeChat's reply. Recall your own pat within 120 seconds with the usual recall route. A recalled pat's row is deleted, as in the official client, and its `message.recalled` event says `removed: true`. The desktop app shows pats as centred grey lines, with "Pat" on a member's avatar menu and "Recall" on your own pat for two minutes. OpenClaw keeps pats in history but never starts a turn for one.
+
+- [#994](https://github.com/thisnick/agent-wechat/pull/994) [`c1ff5f0`](https://github.com/thisnick/agent-wechat/commit/c1ff5f0272e36335ebc16d405b81e5e86d9cc5db) Thanks [@thisnick](https://github.com/thisnick)! - A received file now replaces its upload notice in place, as the official client does, instead of showing as a second message. While the sender uploads, the notice reads `[File uploading] name` with `summary.size`, the chat list shows `[File] name`, and asking for its attachment returns `file_upload_pending` (409). When the file arrives, the same message ID becomes the file, the chat keeps its place and unread count, and the daemon emits `message.updated` with `change: "file_upload_completed"`. A notice whose file arrived first, or in the same sync, or that is delivered again after its file, is dropped; when the file was already saved or was recalled first, the notice is deleted and announced with `change: "file_upload_removed"`; a file that names a message that isn't a notice is skipped with its raw bytes kept; a recall aimed at the replaced notice within 300 seconds reaches the file. Only new messages are reconciled: notices already saved stay as they are.
+
+  The client shows a file still uploading as a file card marked "Uploading…" with no actions, which turns into the normal file card. `wx messages list` prints the notice's size. OpenClaw never starts a turn for the notice and takes in the completed file as one incoming file.
+
+  `wechat-profile` gains `apply_file_upload_completion` with `FileUploadCompletion`, which overwrites an upload-notice row with its file, and `apply_file_upload_notice_removal`.
+
 ## 4.0.0-beta.2
 
 ## 4.0.0-beta.1

@@ -8,6 +8,7 @@ use crate::{
 };
 use md5::{Digest, Md5};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::BTreeMap;
 
 const TRANSFER_COLUMNS: &[(&str, &str)] = &[
     ("transfer_id", "TEXT"),
@@ -40,6 +41,23 @@ const RED_PACKET_COLUMNS: &[(&str, &str)] = &[
 pub const TRANSFER_EXPIRED: i64 = 2;
 const TRANSFER_LOCAL_TYPE: i64 = (2000 << 32) | 49;
 const MAX_TRANSFER_LOOKBACK: usize = 200;
+/// The most transfers or red packets one batch read takes or returns.
+pub const MAX_PAYMENT_BATCH: usize = 500;
+/// Stored statuses of a transfer still waiting for its receiver: the set the
+/// official client counts as pending. Status 5 (accepted, the money arrives
+/// later) is already accepted, so it isn't pending.
+const PENDING_TRANSFER_STATUSES: &str = "(0,1,7)";
+
+/// Which of an account's transfers to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferSide {
+    /// Transfers the account sent.
+    Sent,
+    /// Transfers sent to the account.
+    Received,
+    /// Both.
+    Either,
+}
 
 /// A transfer's stored status and the messages it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,7 +172,7 @@ fn private_id(value: &str) -> Result<()> {
     }
     Ok(())
 }
-const TRANSFER_SELECT: &str = "SELECT transfer_id,transcation_id,message_server_id,second_message_server_id,session_name,pay_sub_type,pay_receiver,pay_payer,begin_transfer_time,last_modified_time,invalid_time FROM transferTable WHERE transfer_id=?1";
+const TRANSFER_SELECT: &str = "SELECT transfer_id,transcation_id,message_server_id,second_message_server_id,session_name,pay_sub_type,pay_receiver,pay_payer,begin_transfer_time,last_modified_time,invalid_time FROM transferTable WHERE ";
 fn transfer_row(row: &Row<'_>) -> rusqlite::Result<TransferRecord> {
     let text =
         |index| Ok::<_, rusqlite::Error>(row.get::<_, Option<String>>(index)?.unwrap_or_default());
@@ -175,7 +193,11 @@ fn transfer_row(row: &Row<'_>) -> rusqlite::Result<TransferRecord> {
 }
 fn read_transfer(db: &Connection, transfer_id: &str) -> Result<Option<TransferRecord>> {
     Ok(db
-        .query_row(TRANSFER_SELECT, [transfer_id], transfer_row)
+        .query_row(
+            &format!("{TRANSFER_SELECT}transfer_id=?1"),
+            [transfer_id],
+            transfer_row,
+        )
         .optional()?)
 }
 const RED_PACKET_SELECT: &str = "SELECT message_server_id,session_name,sender_user_name,native_url,send_id,scene_id,hb_status,hb_type,receive_status FROM redEnvelopeTable WHERE ";
@@ -278,6 +300,47 @@ pub fn apply_transfer_expired(
     tx.execute(
         "UPDATE transferTable SET pay_sub_type=?2 WHERE transfer_id=?1",
         params![transfer_id, TRANSFER_EXPIRED],
+    )?;
+    let row = read_transfer(&tx, transfer_id)?;
+    tx.commit()?;
+    Ok(row)
+}
+/// A transfer's status as the WeChat Pay service reported it to a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferQueryUpdate {
+    /// Stored `paysubtype` status value for the reported status.
+    pub status: i64,
+    /// Time the service says the status last changed, in seconds.
+    pub modified_time: i64,
+    /// Time of the query, in seconds.
+    pub updated_time: i64,
+    /// The service's delayed-arrival flag.
+    pub delay_confirm_flag: i64,
+}
+
+/// Save a transfer's queried status as the official client does after
+/// opening a transfer, accepting or refusing it: the status, both times and
+/// the delayed-arrival flag, and the transfer marked as opened. Returns None
+/// when the transfer isn't recorded; no row is created.
+pub fn apply_transfer_query(
+    location: &ProfileLocation,
+    keys: &KeyFile,
+    transfer_id: &str,
+    update: TransferQueryUpdate,
+    options: &WriteOptions,
+) -> Result<Option<TransferRecord>> {
+    private_id(transfer_id)?;
+    let mut db = open(location, keys, options)?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE transferTable SET pay_sub_type=?2,last_modified_time=?3,last_update_time=?4,delay_confirm_flag=?5,bubble_clicked_flag=1 WHERE transfer_id=?1",
+        params![
+            transfer_id,
+            update.status,
+            update.modified_time,
+            update.updated_time,
+            update.delay_confirm_flag
+        ],
     )?;
     let row = read_transfer(&tx, transfer_id)?;
     tx.commit()?;
@@ -463,6 +526,82 @@ impl ProfileReader {
             )
             .optional()?)
     }
+    /// Read the stored status of several transfers at once, keyed by transfer
+    /// ID. Transfers that aren't recorded are left out. At most
+    /// [`MAX_PAYMENT_BATCH`] IDs.
+    pub fn transfer_records(
+        &self,
+        transfer_ids: &[String],
+    ) -> Result<BTreeMap<String, TransferRecord>> {
+        if transfer_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if transfer_ids.len() > MAX_PAYMENT_BATCH {
+            return Err(ProfileError::ResourceLimit);
+        }
+        let Some(db) = self.payment_database("transferTable", TRANSFER_COLUMNS)? else {
+            return Ok(BTreeMap::new());
+        };
+        let marks = vec!["?"; transfer_ids.len()].join(",");
+        let mut query = db.prepare(&format!("{TRANSFER_SELECT}transfer_id IN ({marks})"))?;
+        let rows = query.query_map(rusqlite::params_from_iter(transfer_ids), transfer_row)?;
+        rows.map(|row| {
+            row.map(|record| (record.transfer_id.clone(), record))
+                .map_err(Into::into)
+        })
+        .collect()
+    }
+    /// Read the stored status of several red packet messages at once, keyed by
+    /// server ID. At most [`MAX_PAYMENT_BATCH`] IDs.
+    pub fn red_packet_records(&self, server_ids: &[u64]) -> Result<BTreeMap<u64, RedPacketRecord>> {
+        if server_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if server_ids.len() > MAX_PAYMENT_BATCH {
+            return Err(ProfileError::ResourceLimit);
+        }
+        let Some(db) = self.payment_database("redEnvelopeTable", RED_PACKET_COLUMNS)? else {
+            return Ok(BTreeMap::new());
+        };
+        let marks = vec!["?"; server_ids.len()].join(",");
+        let ids: Vec<i64> = server_ids.iter().map(|id| *id as i64).collect();
+        let mut query = db.prepare(&format!(
+            "{RED_PACKET_SELECT}message_server_id IN ({marks})"
+        ))?;
+        let rows = query.query_map(rusqlite::params_from_iter(ids), red_packet_row)?;
+        rows.map(|row| {
+            row.map(|record| (record.message_server_id, record))
+                .map_err(Into::into)
+        })
+        .collect()
+    }
+    /// Transfers `own` sent or received (as `side` asks) that still wait for
+    /// the receiver, whose deadline is after `now` or unknown, newest first,
+    /// at most `limit` (and never more than [`MAX_PAYMENT_BATCH`]).
+    pub fn pending_transfers(
+        &self,
+        own: &str,
+        side: TransferSide,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<TransferRecord>> {
+        let limit = limit.min(MAX_PAYMENT_BATCH);
+        let Some(db) = self.payment_database("transferTable", TRANSFER_COLUMNS)? else {
+            return Ok(Vec::new());
+        };
+        let party = match side {
+            TransferSide::Sent => "pay_payer=?2",
+            TransferSide::Received => "pay_receiver=?2",
+            TransferSide::Either => "(pay_payer=?2 OR pay_receiver=?2)",
+        };
+        let mut query = db.prepare(&format!(
+            "{TRANSFER_SELECT}pay_sub_type IN {PENDING_TRANSFER_STATUSES} AND {party} \
+             AND (invalid_time IS NULL OR invalid_time<=0 OR invalid_time>?1) \
+             ORDER BY begin_transfer_time DESC LIMIT {limit}"
+        ))?;
+        let rows = query.query_map(params![now, own], transfer_row)?;
+        rows.map(|row| row.map_err(Into::into)).collect()
+    }
     /// The conversation's latest transfer messages, newest first, up to a
     /// fixed limit. Used to find a transfer recorded before its status was.
     pub fn recent_transfer_messages(&self, chat: &str, own: Option<&str>) -> Result<Vec<Message>> {
@@ -510,6 +649,87 @@ impl ProfileReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfers_and_red_packets_are_read_in_batches_and_pending_ones_listed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (location, keys, _) =
+            crate::initialize_profile(temporary.path().join("account"), &[7; 32]).unwrap();
+        let options = WriteOptions {
+            exclusive_ownership_confirmed: true,
+            allow_plaintext: false,
+            durable_intent_id: "test".into(),
+        };
+        let reader = || {
+            ProfileReader::open(
+                location.clone(),
+                keys.clone(),
+                crate::ReadOptions {
+                    stopped_or_consistent_snapshot: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let record = |id: &str, server: u64, status: i64, invalid: i64| TransferRecord {
+            transfer_id: id.into(),
+            transaction_id: "tx".into(),
+            message_server_id: server,
+            second_message_server_id: 0,
+            session: "peer".into(),
+            status,
+            receiver: "self".into(),
+            payer: "peer".into(),
+            begin_time: server as i64,
+            modified_time: 2,
+            invalid_time: invalid,
+        };
+        for input in [
+            record("open", 1, 1, 200),
+            record("later", 2, 7, 0),
+            record("done", 3, 3, 200),
+            record("past", 4, 1, 50),
+        ] {
+            apply_transfer_record(&location, &keys, &input, &options).unwrap();
+        }
+        let found = reader()
+            .transfer_records(&["open".into(), "done".into(), "missing".into()])
+            .unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["done", "open"]);
+        assert_eq!(found["done"].status, 3);
+        let pending: Vec<_> = reader()
+            .pending_transfers("self", TransferSide::Either, 100, 10)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.transfer_id)
+            .collect();
+        assert_eq!(pending, ["later", "open"]);
+        assert!(reader()
+            .pending_transfers("self", TransferSide::Sent, 100, 10)
+            .unwrap()
+            .is_empty());
+        let too_many = vec![String::new(); MAX_PAYMENT_BATCH + 1];
+        assert!(reader().transfer_records(&too_many).is_err());
+        apply_red_packet_record(
+            &location,
+            &keys,
+            &RedPacketRecord {
+                message_server_id: 9,
+                session: "peer".into(),
+                sender: "peer".into(),
+                native_url: "wxpay://synthetic?sendid=s1".into(),
+                send_id: "s1".into(),
+                scene: 1002,
+                status: 1,
+                kind: 0,
+                receive_status: 0,
+            },
+            &options,
+        )
+        .unwrap();
+        let packets = reader().red_packet_records(&[9, 10]).unwrap();
+        assert_eq!(packets.keys().collect::<Vec<_>>(), [&9]);
+    }
 
     #[test]
     fn earlier_profiles_gain_the_official_tables_and_unknown_layouts_are_refused() {
@@ -571,6 +791,21 @@ mod tests {
         let saved = reader().transfer_record("tr1").unwrap().unwrap();
         assert_eq!(saved.status, TRANSFER_EXPIRED);
         assert_eq!(saved.message_server_id, u64::MAX);
+        // A query result replaces the status and times and marks it opened.
+        let update = TransferQueryUpdate {
+            status: 3,
+            modified_time: 10,
+            updated_time: 11,
+            delay_confirm_flag: 0,
+        };
+        let queried = apply_transfer_query(&location, &keys, "tr1", update, &options)
+            .unwrap()
+            .unwrap();
+        assert_eq!((queried.status, queried.modified_time), (3, 10));
+        assert_eq!(
+            apply_transfer_query(&location, &keys, "missing", update, &options).unwrap(),
+            None
+        );
         // Columns the official tables leave nullable can hold NULL.
         raw()
             .execute_batch("INSERT INTO transferTable(transfer_id) VALUES('sparse')")

@@ -4,6 +4,11 @@ use super::*;
 use pinyin::ToPinyin;
 use wechat_protocol::GroupRpc;
 
+/// `contact.flag` bit of a folded group.
+const GROUP_FOLDED: u64 = 0x1000_0000;
+/// Secondary flag bit (field 83) of a folded direct chat.
+const DIRECT_FOLDED: u64 = 0x80;
+
 fn text(fields: &[p::Field], field: u32) -> Result<String> {
     Ok(std::str::from_utf8(p::data(fields, field)?)?.into())
 }
@@ -34,6 +39,30 @@ pub(super) fn pinyin_fields(text: &str) -> (String, String) {
     }
     (initials, quan_pin)
 }
+/// The ID of an account's next new group: derived from the account and how many groups
+/// it already has, not random, so a run that creates the same groups in the same order
+/// gets the same IDs, and the same avatars, which the simulator draws from the ID.
+fn new_room_id(db: &Connection, account: &str) -> Result<String> {
+    let mut sequence: i64 = db.query_row(
+        "SELECT COUNT(*) FROM groups WHERE account=?1",
+        [account],
+        |row| row.get(0),
+    )?;
+    loop {
+        let digest = Sha256::digest(format!("{account}:{sequence}").as_bytes());
+        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let room = format!("simroom_{hex}@chatroom");
+        let taken: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE account=?1 AND room=?2)",
+            params![account, room],
+            |row| row.get(0),
+        )?;
+        if !taken {
+            return Ok(room);
+        }
+        sequence += 1;
+    }
+}
 fn label(username: &str) -> &str {
     match username {
         "sim_mei" => "Mei Chen",
@@ -42,10 +71,35 @@ fn label(username: &str) -> &str {
         _ => "Alex Morgan",
     }
 }
+/// Synthetic profile details for the seeded friends: gender (5), "What's Up"
+/// (21), country code (38), province (19), city (20), source (27) and added
+/// time (87).
+pub(super) fn profile_fields(username: &str) -> Vec<Vec<u8>> {
+    let (sex, signature, region, source) = match username {
+        "sim_mei" => (2, "Coffee first.", ["US", "California", "San Francisco"], 3),
+        "sim_daniel" => (1, "", ["CN", "Shanghai", ""], 30),
+        _ => return vec![p::uint(5, 0)],
+    };
+    vec![
+        p::uint(5, sex),
+        p::bytes(21, signature.as_bytes()),
+        p::bytes(38, region[0].as_bytes()),
+        p::bytes(19, region[1].as_bytes()),
+        p::bytes(20, region[2].as_bytes()),
+        p::uint(27, source),
+        p::uint(87, 1_700_000_000),
+    ]
+}
 pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<Vec<u8>> {
     let group = username.ends_with("@chatroom");
     let is_self = username == super::own(account);
-    let (remark, privacy) = if group || is_self {
+    let (remark, privacy) = if group {
+        db.query_row(
+            "SELECT remark,saved FROM groups WHERE account=?1 AND room=?2",
+            params![account, username],
+            |r| Ok((r.get(0)?, u64::from(r.get::<_, bool>(1)?))),
+        )?
+    } else if is_self {
         (String::new(), 0)
     } else {
         super::contacts::settings(db, account, username)?
@@ -58,13 +112,21 @@ pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<
         )
         .optional()?
         .unwrap_or(false);
+    let folded: bool = db
+        .query_row(
+            "SELECT folded FROM thread_folds WHERE account=?1 AND username=?2",
+            params![account, username],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
     let mut fields = vec![
         p::bytes(1, &p::bytes(1, username.as_bytes())),
         p::uint(7, u32::MAX.into()),
         p::uint(
             8,
             (if group {
-                2
+                2 | privacy | if folded { GROUP_FOLDED } else { 0 }
             } else if username == "filehelper" || is_self {
                 0
             } else {
@@ -80,7 +142,7 @@ pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<
             }) | if pinned { 0x800 } else { 0 },
         ),
         p::uint(82, u64::MAX),
-        p::uint(83, 0),
+        p::uint(83, if !group && folded { DIRECT_FOLDED } else { 0 }),
     ];
     let name = if group {
         let (name, muted, joined, version): (String, bool, bool, u32) = db.query_row(
@@ -108,11 +170,18 @@ pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<
     fields.push(p::bytes(10, &p::bytes(1, remark.as_bytes())));
     fields.push(p::bytes(11, &p::bytes(1, remark_initials.as_bytes())));
     fields.push(p::bytes(12, &p::bytes(1, remark_quan_pin.as_bytes())));
-    for n in [5, 9, 13, 14] {
+    for n in [9, 13, 14] {
         fields.push(p::uint(n, 0));
     }
+    fields.extend(profile_fields(username));
     fields.push(p::bytes(6, &p::buffer(b"")));
     fields.push(p::bytes(2, &p::bytes(1, name.as_bytes())));
+    if !group && !is_self {
+        // Label IDs, once labels have been set for this contact (CGI 638).
+        if let Some(ids) = super::contacts::labels::label_set(db, account, username)? {
+            fields.push(p::bytes(61, ids.as_bytes()));
+        }
+    }
     if !is_self {
         fields.push(p::bytes(
             40,
@@ -136,6 +205,102 @@ fn member_reply(username: &str, remove: bool, status: u64) -> Result<Vec<u8>> {
     }
     p::message(&fields)
 }
+fn apply_oplog_contact(
+    tx: &Connection,
+    account: &str,
+    room: &str,
+    payload: &[p::Field],
+) -> Result<()> {
+    ensure!(
+        p::scalar(payload, 7)? == u64::from(u32::MAX),
+        "invalid_simulator_contact_flags"
+    );
+    for n in 1..=14 {
+        ensure!(
+            p::optional(payload, n)?.is_some(),
+            "incomplete_simulator_contact"
+        );
+    }
+    let flag = p::scalar(payload, 8)?;
+    let group = room.ends_with("@chatroom");
+    // A group's bit 0x1 is save-to-contacts and 0x1000_0000 is fold; direct chats carry Star/Block mark bits.
+    let allowed = 0x200
+        | 0x800
+        | super::contacts::PRIVACY_MASKS
+        | if group {
+            1 | GROUP_FOLDED
+        } else {
+            super::contacts::MARK_MASKS
+        };
+    ensure!(
+        flag & !allowed == if group { 2 } else { 1 },
+        "invalid_simulator_contact_flags"
+    );
+    let secondary =
+        if group || p::optional(payload, 82)?.is_some() || p::optional(payload, 83)?.is_some() {
+            let value = p::scalar(payload, 83)?;
+            let allowed_secondary = if group { 0 } else { DIRECT_FOLDED };
+            ensure!(
+                p::scalar(payload, 82)? == u64::MAX && value & !allowed_secondary == 0,
+                "invalid_simulator_secondary_flags"
+            );
+            Some(value)
+        } else {
+            None
+        };
+    tx.execute(
+        "INSERT INTO thread_pins(account, username, pinned) VALUES(?1,?2,?3) \
+         ON CONFLICT(account,username) DO UPDATE SET pinned=excluded.pinned",
+        params![account, room, flag & 0x800 != 0],
+    )?;
+    if group {
+        // The full record carries the remark, saved bit and group fold bit.
+        tx.execute(
+            "UPDATE groups SET remark=?3,saved=?4 WHERE account=?1 AND room=?2",
+            params![account, room, sk(payload, 10)?, flag & 1 != 0],
+        )?;
+        tx.execute(
+            "INSERT INTO thread_folds(account, username, folded) VALUES(?1,?2,?3) \
+             ON CONFLICT(account,username) DO UPDATE SET folded=excluded.folded",
+            params![account, room, flag & GROUP_FOLDED != 0],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO contact_notifications(account, username, muted) VALUES(?1,?2,?3) \
+             ON CONFLICT(account,username) DO UPDATE SET muted=excluded.muted",
+            params![account, room, flag & 0x200 != 0],
+        )?;
+        if let Some(value) = secondary {
+            tx.execute(
+                "INSERT INTO thread_folds(account, username, folded) VALUES(?1,?2,?3) \
+                 ON CONFLICT(account,username) DO UPDATE SET folded=excluded.folded",
+                params![account, room, value & DIRECT_FOLDED != 0],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_oplog_fold(
+    tx: &Connection,
+    account: &str,
+    room: &str,
+    payload: &[p::Field],
+) -> Result<()> {
+    ensure!(
+        room.ends_with("@chatroom"),
+        "invalid_simulator_group_request"
+    );
+    let folded = p::scalar(payload, 2)?;
+    ensure!(folded <= 1, "invalid_simulator_group_request");
+    tx.execute(
+        "INSERT INTO thread_folds(account, username, folded) VALUES(?1,?2,?3) \
+         ON CONFLICT(account,username) DO UPDATE SET folded=excluded.folded",
+        params![account, room, folded == 1],
+    )?;
+    Ok(())
+}
+
 #[expect(clippy::too_many_lines)]
 pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> Result<Vec<u8>> {
     check_session(db, session)?;
@@ -187,7 +352,7 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
                 "invalid_simulator_group_request"
             );
             let room = if create {
-                format!("simroom_{}@chatroom", uuid::Uuid::new_v4().simple())
+                new_room_id(&tx, &session.account)?
             } else if remove {
                 text(&fields, 4)?
             } else {
@@ -286,38 +451,7 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
             };
             validate_destination(&tx, &session.account, &room)?;
             match opcode {
-                2 => {
-                    ensure!(
-                        p::scalar(&payload, 7)? == u64::from(u32::MAX),
-                        "invalid_simulator_contact_flags"
-                    );
-                    for n in 1..=14 {
-                        ensure!(
-                            p::optional(&payload, n)?.is_some(),
-                            "incomplete_simulator_contact"
-                        );
-                    }
-                    let flag = p::scalar(&payload, 8)?;
-                    let group = room.ends_with("@chatroom");
-                    ensure!(
-                        flag & !(0x200 | 0x800 | super::contacts::PRIVACY_MASKS)
-                            == if group { 2 } else { 1 },
-                        "invalid_simulator_contact_flags"
-                    );
-                    if group
-                        || p::optional(&payload, 82)?.is_some()
-                        || p::optional(&payload, 83)?.is_some()
-                    {
-                        ensure!(
-                            p::scalar(&payload, 82)? == u64::MAX && p::scalar(&payload, 83)? == 0,
-                            "invalid_simulator_secondary_flags"
-                        );
-                    }
-                    tx.execute("INSERT INTO thread_pins VALUES(?1,?2,?3) ON CONFLICT(account,username) DO UPDATE SET pinned=excluded.pinned",params![session.account,room,flag &0x800!=0])?;
-                    if !group {
-                        tx.execute("INSERT INTO contact_notifications VALUES(?1,?2,?3) ON CONFLICT(account,username) DO UPDATE SET muted=excluded.muted", params![session.account,room,flag & 0x200 != 0])?;
-                    }
-                }
+                2 => apply_oplog_contact(&tx, &session.account, &room, &payload)?,
                 4 | 7 => {} // Leave cleanup is acknowledged; cached history remains.
                 16 => {
                     tx.execute(
@@ -347,7 +481,7 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
                         params![session.account, room, p::scalar(&payload, 2)? == 0],
                     )?;
                 }
-                74 => {}
+                74 => apply_oplog_fold(&tx, &session.account, &room, &payload)?,
                 _ => bail!("unsupported_simulator_group_operation"),
             }
             response = vec![
@@ -361,13 +495,16 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
         993 => {
             let room = text(&fields, 2)?;
             validate_destination(&tx, &session.account, &room)?;
+            // A publish carries text in field 3 and its XML in field 5; a
+            // clear sends both empty.
+            let announcement = text(&fields, 3)?;
             ensure!(
-                text(&fields, 3)?.is_empty(),
+                announcement.is_empty() == text(&fields, 5)?.is_empty(),
                 "unsupported_simulator_group_operation"
             );
             tx.execute(
-                "UPDATE groups SET announcement='' WHERE account=?1 AND room=?2",
-                params![session.account, room],
+                "UPDATE groups SET announcement=?3 WHERE account=?1 AND room=?2",
+                params![session.account, room, announcement],
             )?;
         }
         _ => bail!("unsupported_simulator_group_operation"),
@@ -410,6 +547,16 @@ pub(super) fn roster(db: &Connection, session: &Session, room: &str) -> Result<V
     }
     fields.push(p::bytes(4, &p::message(&data)?));
     p::message(&fields)
+}
+/// A CGI 168 reply carrying a synthetic invite code as an image, as WeChat
+/// normally answers. The payload is never a WeChat URL.
+pub(super) fn qr_code(room: &str) -> Result<Vec<u8>> {
+    ensure!(
+        room.ends_with("@chatroom"),
+        "invalid_simulator_group_request"
+    );
+    let png = wechat_core::qr_png(&format!("agentwechat-simulator:group:{room}"))?;
+    p::message(&[p::bytes(1, &p::uint(1, 0)), p::bytes(2, &p::buffer(&png))])
 }
 pub(super) fn detail(db: &Connection, session: &Session, room: &str) -> Result<Vec<u8>> {
     check_session(db, session)?;

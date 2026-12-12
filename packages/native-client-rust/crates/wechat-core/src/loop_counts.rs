@@ -2,7 +2,8 @@
 //! passes each kind of loop began, how many are under way and how many loops
 //! are running. The soak test compares the store work done while idle with
 //! these counts, so its budget follows the work the hub did rather than how
-//! long it waited. Nothing is written to disk.
+//! long it waited. Beside them, [`SyncWork`] counts the sync work that the
+//! account event log no longer records (#1139). Nothing is written to disk.
 use crate::Core;
 use std::{
     collections::BTreeMap,
@@ -46,10 +47,142 @@ impl fmt::Display for LoopKind {
     }
 }
 
+/// How the daemon treated an observed sync or metadata control that left
+/// profile state unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ControlProjection {
+    /// Skipped as handled; raw bytes and a skip label remain in the sidecar.
+    Skipped,
+    /// Examined and confirmed to have no local profile effect in this build.
+    NoLocalEffect,
+    /// Supported partial effect already applied; nothing further to do.
+    NoFurtherEffect,
+    /// Target was already absent, so no profile mutation was needed.
+    NoChange,
+    /// Ignored by the native dispatcher on this build.
+    NotApplicable,
+    /// Contact record could not be decoded and was left untouched.
+    Unreadable,
+}
+
+impl ControlProjection {
+    /// The name the counts report uses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::NoLocalEffect => "no_local_effect",
+            Self::NoFurtherEffect => "no_further_effect",
+            Self::NoChange => "no_change",
+            Self::NotApplicable => "not_applicable_current_build",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// Sync and background work counted in memory rather than appended to the
+/// account event log, where one entry per item crowded out the events
+/// consumers replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SyncWork {
+    /// A push notice acted on.
+    PushNotice,
+    /// A sync batch received and staged.
+    SyncBatch,
+    /// A sync position published to the official profile.
+    ProfileCheckpoint,
+    /// A contact sync batch received and staged.
+    ContactSyncBatch,
+    /// A contact sync pass caught up to the server cursor.
+    ContactSyncCaughtUp,
+    /// A pushed contact sync failed for a reason other than a rejected
+    /// session.
+    ContactSyncFailed,
+    /// A WeChat Work sync batch (CGI 810 or 15031) received and staged.
+    OpenImSyncBatch,
+    /// A WeChat Work contact sync reset (CGI 15031).
+    OpenImSyncReset,
+    /// A WeChat Work sync request failed or was rejected.
+    OpenImSyncFailed,
+    /// A WeChat Work contact sync hit its per-trigger page limit.
+    OpenImSyncPageLimit,
+    /// A WeChat Work lookup or label job failed or was unreadable.
+    OpenImJobFailed,
+    /// A contact remark lookup retried on an unreadable reply.
+    ContactLookupRetrying,
+    /// A contact remark lookup was dropped after reaching max attempts.
+    ContactLookupDropped,
+    /// An automatic media download job was admitted.
+    AutoDownloadAdmitted,
+    /// An automatic media download could not be queued or admitted.
+    AutoDownloadUnavailable,
+    /// A saved attachment or media job was examined for profile writeback.
+    MediaWritebackExamined,
+    /// Saved login credentials were projected into the official profile.
+    CredentialsProjected,
+    /// Profile recovery failed and requires attention.
+    ProfileRecoveryPending,
+    /// A managed profile's databases were converted to WAL journaling.
+    ProfileWalConverted,
+    /// Managed profile WAL conversion was skipped after an error.
+    ProfileWalConversionSkipped,
+    /// A sync or metadata control was observed without mutating profile state,
+    /// by projection outcome and classification.
+    ControlObserved {
+        projection: ControlProjection,
+        classification: &'static str,
+    },
+}
+
+impl SyncWork {
+    /// The static name for non-parameterized variants.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PushNotice => "pushNotice",
+            Self::SyncBatch => "syncBatch",
+            Self::ProfileCheckpoint => "profileCheckpoint",
+            Self::ContactSyncBatch => "contactSyncBatch",
+            Self::ContactSyncCaughtUp => "contactSyncCaughtUp",
+            Self::ContactSyncFailed => "contactSyncFailed",
+            Self::OpenImSyncBatch => "openimSyncBatch",
+            Self::OpenImSyncReset => "openimSyncReset",
+            Self::OpenImSyncFailed => "openimSyncFailed",
+            Self::OpenImSyncPageLimit => "openimSyncPageLimit",
+            Self::OpenImJobFailed => "openimJobFailed",
+            Self::ContactLookupRetrying => "contactLookupRetrying",
+            Self::ContactLookupDropped => "contactLookupDropped",
+            Self::AutoDownloadAdmitted => "autoDownloadAdmitted",
+            Self::AutoDownloadUnavailable => "autoDownloadUnavailable",
+            Self::MediaWritebackExamined => "mediaWritebackExamined",
+            Self::CredentialsProjected => "credentialsProjected",
+            Self::ProfileRecoveryPending => "profileRecoveryPending",
+            Self::ProfileWalConverted => "profileWalConverted",
+            Self::ProfileWalConversionSkipped => "profileWalConversionSkipped",
+            Self::ControlObserved { .. } => "controlObserved",
+        }
+    }
+}
+
+impl fmt::Display for SyncWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ControlObserved {
+                projection,
+                classification,
+            } => write!(
+                f,
+                "controlObserved:{}:{classification}",
+                projection.as_str()
+            ),
+            other => f.write_str(other.name()),
+        }
+    }
+}
+
 /// The live counts, shared by the core and every guard it hands out.
 #[derive(Default)]
 pub(crate) struct LoopCounts {
     started: EventCounts<LoopKind>,
+    sync: EventCounts<SyncWork>,
     /// Passes under way and loops running, by kind.
     gauges: Mutex<BTreeMap<(Gauge, LoopKind), u64>>,
 }
@@ -116,6 +249,16 @@ impl Core {
         }
     }
 
+    /// The sync work counted so far, by kind.
+    pub fn sync_counts(&self) -> BTreeMap<SyncWork, u64> {
+        self.loop_counts.sync.snapshot()
+    }
+
+    /// Count one item of sync work.
+    pub(crate) fn count_sync(&self, work: SyncWork) {
+        self.loop_counts.sync.record(work);
+    }
+
     /// Count a loop of `kind` as running until the guard is dropped.
     pub fn loop_running(&self, kind: LoopKind) -> LoopGuard {
         self.loop_guard(Gauge::Running, kind)
@@ -168,5 +311,21 @@ mod tests {
         assert!(counts.busy.is_empty() && counts.running.is_empty());
         assert_eq!(counts.started.values().sum::<u64>(), 3);
         assert_eq!(LoopKind::ReceivedMedia.to_string(), "receivedMedia");
+        assert!(core.sync_counts().is_empty());
+        core.count_sync(SyncWork::SyncBatch);
+        core.count_sync(SyncWork::SyncBatch);
+        assert_eq!(
+            core.sync_counts(),
+            BTreeMap::from([(SyncWork::SyncBatch, 2)])
+        );
+        assert_eq!(SyncWork::ProfileCheckpoint.to_string(), "profileCheckpoint");
+        let skipped = SyncWork::ControlObserved {
+            projection: ControlProjection::Skipped,
+            classification: "status_notification",
+        };
+        assert_eq!(
+            skipped.to_string(),
+            "controlObserved:skipped:status_notification"
+        );
     }
 }

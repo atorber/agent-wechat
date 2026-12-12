@@ -542,6 +542,26 @@ pub fn apply_contact_request_deletion(
     tx.commit()?;
     Ok(())
 }
+/// Delete every `FMessageTable` row of `username` without a version check, as
+/// the official client does when the server removes a contact (WeCom command
+/// 402: `DELETE FROM FMessageTable WHERE user_name_ = ?`). A profile without
+/// `general.db` has no rows to delete. Returns the number of rows deleted.
+pub(crate) fn delete_contact_requests_of(
+    location: &crate::ProfileLocation,
+    keys: &crate::KeyFile,
+    username: &str,
+    allow_plaintext: bool,
+) -> Result<usize> {
+    let Some(relative) = crate::writer::find_database_if_present(location, "general.db")? else {
+        return Ok(0);
+    };
+    let mut db = crate::writer::open_write(location, &relative, keys, allow_plaintext)?;
+    schema(&db, &relative)?;
+    let tx = db.transaction()?;
+    let removed = tx.execute("DELETE FROM FMessageTable WHERE user_name_=?1", [username])?;
+    tx.commit()?;
+    Ok(removed)
+}
 
 /// Create only a missing general.db with the supported friend-request table.
 /// Existing files are never replaced. The caller publishes the returned key in
@@ -554,62 +574,14 @@ pub fn apply_initialize_contact_requests(
     password: &[u8],
     options: &crate::WriteOptions,
 ) -> Result<crate::DatabaseKey> {
-    use std::io::Read;
-    crate::projection::ownership(location, keys, options)?;
-    if password.len() != 32 {
-        return Err(ProfileError::InvalidKeysFile);
-    }
-    crate::verify_profile_password(location, keys, password)?;
-    let relative = "general/general.db";
-    let directory = location.storage.join("general");
-    if !directory.exists() {
-        std::fs::create_dir(&directory)?;
-    }
-    if std::fs::canonicalize(&directory)? != directory || !std::fs::metadata(&directory)?.is_dir() {
-        return Err(ProfileError::UnsupportedFile);
-    }
-    let target = directory.join("general.db");
-    if target.exists() || target.symlink_metadata().is_ok() {
-        return Err(ProfileError::UnsupportedFile);
-    }
-    let staged = wechat_platform::private_tempfile_in(&directory, ".general-")?;
-    let db = rusqlite::Connection::open(staged.path())?;
-    let rc = unsafe {
-        rusqlite::ffi::sqlite3_key(db.handle(), password.as_ptr().cast(), password.len() as i32)
-    };
-    if rc != rusqlite::ffi::SQLITE_OK {
-        return Err(ProfileError::Database);
-    }
-    db.execute_batch("PRAGMA cipher_compatibility=4;PRAGMA cipher_page_size=4096;PRAGMA kdf_iter=256000;PRAGMA synchronous=FULL;")?;
-    crate::initialize::enable_wal(&db)?;
-    db.execute_batch(crate::initialize::GENERAL_LAYOUT)?;
-    let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    if integrity != "ok" {
-        return Err(ProfileError::Database);
-    }
-    // Same WAL layout as initialize_profile; the staged file is renamed alone.
-    crate::initialize::finish_wal_database(db, staged.path())?;
-    staged.as_file().sync_all()?;
-    let mut page = [0u8; 4096];
-    std::fs::File::open(staged.path())?.read_exact(&mut page)?;
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&page[..16]);
-    let raw = crate::keys::derive_key(password, &salt);
-    if !crate::keys::verify_first_page(&page, raw.expose(), &salt) {
-        return Err(ProfileError::KeyMismatch(relative.into()));
-    }
-    let key = crate::DatabaseKey::new(
-        relative.into(),
-        salt,
-        raw.expose()
-            .try_into()
-            .map_err(|_| ProfileError::InvalidKeysFile)?,
-    )?;
-    staged
-        .persist_noclobber(&target)
-        .map_err(|_| ProfileError::UnsupportedFile)?;
-    wechat_platform::sync_dir(&directory)?;
-    Ok(key)
+    crate::initialize::create_missing_database(
+        location,
+        keys,
+        password,
+        options,
+        "general/general.db",
+        crate::initialize::GENERAL_LAYOUT,
+    )
 }
 
 /// Stage the official detail-only attention clear after membership is established.

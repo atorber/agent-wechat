@@ -297,6 +297,47 @@ fn mirror<T>(
     }
 }
 
+/// Fetch a fresh [`wechat_protocol::media::CdnConfig`] asynchronously on
+/// `client`, renewing the session once on a media auth rejection.
+async fn load_cdn_config_async(client: &NativeClient) -> Result<wechat_protocol::media::CdnConfig> {
+    let request_once = || async {
+        let mut response = None;
+        let committed = client
+            .request(async |request| {
+                response = Some(request.cdn_config().await);
+                Ok(())
+            })
+            .await;
+        if committed
+            .as_ref()
+            .is_err_and(|error| error.is::<wechat_protocol::AccountPersistenceFailed>())
+        {
+            client.stop()?;
+            return Err(committed.unwrap_err());
+        }
+        match response {
+            Some(result) => result,
+            None => {
+                committed?;
+                bail!("Account request produced no outcome")
+            }
+        }
+    };
+    match request_once().await {
+        Ok(config) => Ok(config),
+        Err(error) if crate::media::is_media_auth_rejected(&error) => {
+            if let Err(renew_error) = client.renew_session("agent-wechat media").await {
+                if renew_error.is::<wechat_protocol::AccountPersistenceFailed>() {
+                    client.stop()?;
+                }
+                return Err(renew_error);
+            }
+            request_once().await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Name the Channels lookup step for a failure that has no more specific media code, so a
 /// failed job says where it stopped. The code is static; error details stay out of it.
 fn channels_stage(error: anyhow::Error, stage: &'static str) -> anyhow::Error {
@@ -305,6 +346,65 @@ fn channels_stage(error: anyhow::Error, stage: &'static str) -> anyhow::Error {
     } else {
         error
     }
+}
+
+/// True only when a `channels_media` failure with a cached H5 ticket looks like
+/// an expired/rejected ticket or session auth failure, never on storage/fence
+/// failures or terminal post-level errors (where the ticket was already accepted).
+fn should_refresh_channels_ticket(error: &anyhow::Error) -> bool {
+    if error.is::<wechat_protocol::AccountPersistenceFailed>()
+        || wechat_error::codes::SESSION_SUPERSEDED.is_in(error)
+        || wechat_error::codes::CHANNELS_POST_UNAVAILABLE.is_in(error)
+        || wechat_error::codes::CHANNELS_UNSUPPORTED_MEDIA.is_in(error)
+    {
+        return false;
+    }
+    crate::media::is_media_auth_rejected(error)
+        || wechat_protocol::ServiceRejected::find(error).is_some_and(|rejected| {
+            matches!(
+                rejected.service,
+                wechat_protocol::Service::Channels | wechat_protocol::Service::ChannelsDetail
+            )
+        })
+}
+
+/// Shared ticket-reuse and one-time refresh control flow for Channels media
+/// resolution. Reuses `cached_ticket` when present, refreshes once via
+/// `fetch_ticket` only on ticket/auth rejections, and propagates terminal post
+/// or persistence errors without evicting a valid cached ticket.
+fn resolve_channels_media_flow<C, P, T: Clone>(
+    ctx: &mut C,
+    cached_ticket: &mut Option<T>,
+    page: P,
+    mut fetch_media: impl FnMut(&mut C, &T, &P) -> Result<wechat_protocol::ChannelsMedia>,
+    mut fetch_ticket: impl FnMut(&mut C) -> Result<T>,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<(wechat_protocol::ChannelsMedia, bool)> {
+    if let Some(ticket) = cached_ticket.clone() {
+        match fetch_media(ctx, &ticket, &page) {
+            Ok(media) => {
+                drop((ticket, page));
+                checkpoint()?;
+                return Ok((media, false));
+            }
+            Err(error) if should_refresh_channels_ticket(&error) => {
+                *cached_ticket = None;
+                checkpoint()?;
+            }
+            Err(error) => {
+                drop((ticket, page));
+                return Err(channels_stage(error, "channels_detail_failed"));
+            }
+        }
+    }
+    let ticket = fetch_ticket(ctx)?;
+    checkpoint()?;
+    let media = fetch_media(ctx, &ticket, &page)
+        .map_err(|error| channels_stage(error, "channels_detail_failed"))?;
+    *cached_ticket = Some(ticket);
+    drop(page);
+    checkpoint()?;
+    Ok((media, true))
 }
 
 macro_rules! forward {
@@ -332,15 +432,99 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(heartbeat(cursor: &[u8]) -> wechat_protocol::Heartbeat => heartbeat);
     forward!(group_mutation_raw(request: &wechat_protocol::GroupRpc) -> Vec<u8> => group_mutation_raw);
     forward!(group_detail_raw(room: &str) -> Vec<u8> => group_detail_raw);
+    forward!(group_qr_code_raw(room: &str) -> Vec<u8> => group_qr_code_raw);
+    forward!(resolve_web_a8key(
+        request: &wechat_protocol::webview_a8key::WebA8KeyRequest
+    ) -> wechat_protocol::webview_a8key::WebA8KeyResponse => resolve_web_a8key);
     forward!(contact_rpc_raw(request: &wechat_protocol::ContactRpc) -> Vec<u8> => contact_rpc_raw);
     forward!(lookup_room_raw(room: &str, version: u32) -> Vec<u8> => lookup_room_raw);
     forward!(lookup_room_receipt(room: &str, version: u32) -> wechat_protocol::MetadataReply<wechat_protocol::RoomRoster> => lookup_room_receipt);
     forward!(lookup_contacts_raw(ids: &[String]) -> Vec<u8> => lookup_contacts_raw);
     forward!(lookup_openim_contact_raw(username: &str, room: Option<&str>, ticket: Option<&str>) -> Vec<u8> => lookup_openim_contact_raw);
-    forward!(contact_sync(cursor: &[u8], message_cursor: &[u8], continuation: bool) -> wechat_protocol::contact_sync::ContactSyncBatch => contact_sync);
+    forward!(favorites_info() -> wechat_protocol::favorites::FavoritesInfo => favorites_info);
+    forward!(favorites_sync_page(
+        selector: wechat_protocol::favorites::FavoriteSyncSelector,
+        key: &[u8],
+        scene: wechat_protocol::favorites::FavoriteSyncScene
+    ) -> wechat_protocol::favorites::FavoriteSyncPage => favorites_sync_page);
+    forward!(favorites_batch_get(ids: &[u32]) -> wechat_protocol::favorites::FavoriteBatch => favorites_batch_get);
+    fn moments(
+        &self,
+        state: &mut AccountState,
+        request: &crate::moments_upstream::MomentsRequest,
+    ) -> Result<crate::moments_upstream::MomentsReply> {
+        mirror(&self.client, state, async |scoped| {
+            request.send(scoped).await
+        })
+    }
+    fn moments_cdn_download(
+        &self,
+        routes: &wechat_protocol::moments::SnsCdnRoutes,
+        source: &wechat_protocol::moments::SnsMediaSource,
+        target: wechat_protocol::moments::SnsDownloadTarget,
+    ) -> Result<(
+        wechat_protocol::moments::SnsMediaReply,
+        wechat_protocol::moments::SnsCdnDownloadNotes,
+    )> {
+        block_on(wechat_protocol::moments::download_sns_video_cdn(
+            routes,
+            source,
+            target,
+            &*self.transport.streams,
+            &*self.public_http,
+            &*self.transport.clock,
+        ))
+    }
+    fn moments_upload(
+        &self,
+        routes: &wechat_protocol::moments::SnsCdnRoutes,
+        upload: &wechat_protocol::moments::SnsUpload,
+    ) -> Result<wechat_protocol::moments::SnsUploaded> {
+        // Each read or write may wait up to 120 seconds, as for chat uploads.
+        block_on(wechat_protocol::moments::upload_sns(
+            routes,
+            upload,
+            &*self.transport.streams,
+            std::time::Duration::from_secs(120),
+        ))
+    }
+    forward!(favorites_delete(ids: &[u32]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_delete);
+    forward!(favorites_bind_tags(bindings: &[wechat_protocol::favorites::FavoriteTagBinding]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_bind_tags);
+    forward!(favorites_rename_tags(renames: &[wechat_protocol::favorites::FavoriteTagRename]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_rename_tags);
+    forward!(favorites_delete_tags(ids: &[u32]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_delete_tags);
+    forward!(favorites_add(request: &wechat_protocol::favorites::FavoriteAddRequest) -> wechat_protocol::favorites::FavoriteAddReply => favorites_add);
+    forward!(favorites_touch(id: u32, update_time: u32) -> wechat_protocol::favorites::FavoriteTouchReply => favorites_touch);
+    forward!(favorites_edit(id: u32, xml: &str) -> wechat_protocol::favorites::FavoriteEditReply => favorites_edit);
+    forward!(favorites_check_fast_upload(checks: &[wechat_protocol::favorites::FavoriteFastUploadCheck]) -> Vec<wechat_protocol::favorites::FavoriteFastUploadResult> => favorites_check_fast_upload);
+    fn favorites_upload(
+        &self,
+        state: &mut AccountState,
+        prepared: &wechat_protocol::favorites::PreparedFavoriteSource,
+    ) -> Result<wechat_protocol::favorites::FavoriteCdnFile> {
+        let outcome = block_on(async {
+            let mut configuration = load_cdn_config_async(&self.client).await?;
+            let cdn = wechat_protocol::media::CdnClient::new(
+                configuration.clone(),
+                crate::upstream::media::CDN_TIMEOUT,
+            )?;
+            configuration.auth_key.fill(0);
+            cdn.upload_favorite_source_with_refresh_async(
+                prepared,
+                &*self.transport.http,
+                &*self.transport.clock,
+                || load_cdn_config_async(&self.client),
+            )
+            .await
+        });
+        if let Ok(accepted) = self.client.export_account_state() {
+            *state = accepted;
+        }
+        outcome
+    }
     forward!(download_voice(server_id: u64, length: u32, offset: u32) -> wechat_protocol::VoiceChunk => download_voice_chunk);
     forward!(download_app_attach(request: &wechat_protocol::AppAttachRequest) -> wechat_protocol::AppAttachChunk => download_app_attach_chunk);
     forward!(notify_read(request: &wechat_protocol::SessionReadNotification) -> wechat_protocol::SessionReadReply => notify_read_session);
+    forward!(notify_moment_notices_read(request: &wechat_protocol::MomentNoticesReadNotification) -> wechat_protocol::SessionReadReply => notify_moment_notices_read);
     forward!(send_share(destination: &str, client_id: &str, created_at: u32, content: &str) -> wechat_protocol::media_send::MediaSendResult => send_share);
     forward!(send_quote(destination: &str, client_id: &str, created_at: u32, content: &str, source: Option<&str>) -> wechat_protocol::media_send::MediaSendResult => send_quote);
     fn send_app_msg_with_source(
@@ -486,25 +670,32 @@ impl crate::upstream::Upstream for BoundUpstream {
         }
         self.client.export_account_state()
     }
-    fn media_transport_route(
+    fn resolve_cdn_config(
         &self,
         state: &mut AccountState,
         route: Option<wechat_protocol::media::LargeCdnRoute>,
-    ) -> Result<Box<dyn crate::upstream::media::MediaTransport>> {
+    ) -> Result<wechat_protocol::media::CdnConfig> {
         let load = |state: &mut AccountState| {
             mirror(&self.client, state, async |request| match route {
                 Some(route) => request.large_cdn_config(route).await,
                 None => request.cdn_config().await,
             })
         };
-        let mut configuration = match load(state) {
-            Ok(value) => value,
+        match load(state) {
+            Ok(value) => Ok(value),
             Err(error) if crate::media::is_media_auth_rejected(&error) => {
                 *state = self.renew_session(state, "agent-wechat media")?;
-                load(state)?
+                load(state)
             }
-            Err(error) => return Err(error),
-        };
+            Err(error) => Err(error),
+        }
+    }
+    fn media_transport_route(
+        &self,
+        state: &mut AccountState,
+        route: Option<wechat_protocol::media::LargeCdnRoute>,
+    ) -> Result<Box<dyn crate::upstream::media::MediaTransport>> {
+        let mut configuration = self.resolve_cdn_config(state, route)?;
         let transport = crate::upstream::media::NativeMediaTransport::new(
             configuration.clone(),
             &self.transport,
@@ -512,17 +703,25 @@ impl crate::upstream::Upstream for BoundUpstream {
         configuration.auth_key.fill(0);
         Ok(Box::new(transport))
     }
-    fn fetch_channels_video(
+    fn resolve_channels_media(
         &self,
         state: &mut AccountState,
         post: &wechat_protocol::ChannelsPost,
-        max_bytes: usize,
         checkpoint: &mut dyn FnMut() -> Result<()>,
-        progress: crate::upstream::media::Progress<'_>,
-    ) -> Result<wechat_protocol::media::ChannelsVideo> {
-        // A fresh page address and ticket per retrieval: retrievals are user-requested and rare,
-        // and nothing credential-bearing outlives the transfer. The page address comes first and
-        // the ticket after it, as in the accepted native sequence.
+    ) -> Result<wechat_protocol::ChannelsMedia> {
+        self.resolve_channels_media_with_ticket(state, post, &mut None, checkpoint)
+            .map(|(media, _)| media)
+    }
+    fn resolve_channels_media_with_ticket(
+        &self,
+        state: &mut AccountState,
+        post: &wechat_protocol::ChannelsPost,
+        cached_ticket: &mut Option<wechat_protocol::ChannelsTicket>,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(wechat_protocol::ChannelsMedia, bool)> {
+        // Fresh page address per resolution; nothing credential-bearing is persisted.
+        // An ephemeral in-memory H5 ticket is reused within its advertised lifetime
+        // and refreshed automatically once if rejected by `channels_media`.
         let mut renewed = false;
         let page = loop {
             match mirror(&self.client, state, async |request| {
@@ -531,37 +730,36 @@ impl crate::upstream::Upstream for BoundUpstream {
                 Ok(page) => break page,
                 Err(error) if !renewed && crate::media::is_media_auth_rejected(&error) => {
                     *state = self.renew_session(state, "agent-wechat media")?;
+                    *cached_ticket = None;
                     renewed = true;
                 }
                 Err(error) => return Err(channels_stage(error, "channels_page_failed")),
             }
         };
         checkpoint()?;
-        let ticket = loop {
-            match mirror(&self.client, state, async |request| {
-                request.channels_ticket().await
-            }) {
-                Ok(ticket) => break ticket,
-                Err(error) if !renewed && crate::media::is_media_auth_rejected(&error) => {
-                    *state = self.renew_session(state, "agent-wechat media")?;
-                    renewed = true;
+        resolve_channels_media_flow(
+            state,
+            cached_ticket,
+            page,
+            |state, ticket, page| {
+                mirror(&self.client, state, async |request| {
+                    request.channels_media(post, ticket, page).await
+                })
+            },
+            |state| loop {
+                match mirror(&self.client, state, async |request| {
+                    request.channels_ticket().await
+                }) {
+                    Ok(ticket) => return Ok(ticket),
+                    Err(error) if !renewed && crate::media::is_media_auth_rejected(&error) => {
+                        *state = self.renew_session(state, "agent-wechat media")?;
+                        renewed = true;
+                    }
+                    Err(error) => return Err(channels_stage(error, "channels_ticket_failed")),
                 }
-                Err(error) => return Err(channels_stage(error, "channels_ticket_failed")),
-            }
-        };
-        checkpoint()?;
-        let media = mirror(&self.client, state, async |request| {
-            request.channels_media(post, &ticket, &page).await
-        })
-        .map_err(|error| channels_stage(error, "channels_detail_failed"))?;
-        drop((ticket, page));
-        checkpoint()?;
-        block_on(wechat_protocol::media::fetch_channels_video_async(
-            &media,
-            max_bytes,
-            &*self.public_http,
-            progress,
-        ))
+            },
+            checkpoint,
+        )
     }
     fn submit_media(
         &self,
@@ -903,5 +1101,123 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("cancelled native logout did not finish");
+    }
+
+    #[test]
+    fn channels_ticket_refresh_classifier_and_flow_handle_reuse_refresh_and_terminal_errors() {
+        use wechat_protocol::{AccountPersistenceFailed, ChannelsMedia, Service, ServiceRejected};
+
+        let sample_media = || {
+            ChannelsMedia::for_tests(
+                "http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=k",
+                "&token=t",
+                7,
+                Some(1024),
+            )
+        };
+
+        // Classifier: ticket/auth rejections refresh; persistence/fence/post errors do not.
+        assert!(should_refresh_channels_ticket(&anyhow::Error::new(
+            ServiceRejected::new(Service::Channels, -1)
+        )));
+        assert!(should_refresh_channels_ticket(&anyhow::Error::new(
+            ServiceRejected::new(Service::ChannelsDetail, -100)
+        )));
+        assert!(should_refresh_channels_ticket(&anyhow::Error::new(
+            ServiceRejected::new(Service::NativeEnvelope, -13)
+        )));
+        assert!(!should_refresh_channels_ticket(&anyhow::Error::new(
+            ServiceRejected::new(Service::Sync, -1)
+        )));
+        assert!(!should_refresh_channels_ticket(&anyhow::Error::new(
+            AccountPersistenceFailed
+        )));
+        assert!(!should_refresh_channels_ticket(&anyhow::anyhow!(
+            wechat_error::codes::SESSION_SUPERSEDED
+        )));
+        assert!(!should_refresh_channels_ticket(&anyhow::anyhow!(
+            wechat_error::codes::CHANNELS_POST_UNAVAILABLE
+        )));
+        assert!(!should_refresh_channels_ticket(&anyhow::anyhow!(
+            wechat_error::codes::CHANNELS_UNSUPPORTED_MEDIA
+        )));
+        assert!(!should_refresh_channels_ticket(&anyhow::anyhow!(
+            "transient transport timeout"
+        )));
+
+        // 1. Valid cached ticket is reused without fetching a new ticket (`refreshed == false`).
+        let mut ticket = Some("cached-t1");
+        let mut ticket_fetches = 0usize;
+        let (_, refreshed) = resolve_channels_media_flow(
+            &mut (),
+            &mut ticket,
+            "page-1",
+            |_, t, _| {
+                assert_eq!(*t, "cached-t1");
+                Ok(sample_media())
+            },
+            |_| {
+                ticket_fetches += 1;
+                Ok("fresh-t2")
+            },
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(!refreshed);
+        assert_eq!(ticket_fetches, 0);
+        assert_eq!(ticket, Some("cached-t1"));
+
+        // 2. Rejected cached ticket refreshes exactly once (`refreshed == true`).
+        let mut ticket = Some("stale-t1");
+        let mut ticket_fetches = 0usize;
+        let (_, refreshed) = resolve_channels_media_flow(
+            &mut (),
+            &mut ticket,
+            "page-2",
+            |_, t, _| {
+                if *t == "stale-t1" {
+                    Err(anyhow::Error::new(ServiceRejected::new(
+                        Service::ChannelsDetail,
+                        -1,
+                    )))
+                } else {
+                    assert_eq!(*t, "fresh-t2");
+                    Ok(sample_media())
+                }
+            },
+            |_| {
+                ticket_fetches += 1;
+                Ok("fresh-t2")
+            },
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(refreshed);
+        assert_eq!(ticket_fetches, 1);
+        assert_eq!(ticket, Some("fresh-t2"));
+
+        // 3. Terminal post/fence/persistence errors propagate without refreshing or evicting ticket.
+        for make_err in [
+            || anyhow::anyhow!(wechat_error::codes::CHANNELS_POST_UNAVAILABLE),
+            || anyhow::anyhow!(wechat_error::codes::SESSION_SUPERSEDED),
+            || anyhow::Error::new(AccountPersistenceFailed),
+        ] {
+            let mut ticket = Some("good-t1");
+            let mut ticket_fetches = 0usize;
+            let err = resolve_channels_media_flow(
+                &mut (),
+                &mut ticket,
+                "page-3",
+                |_, _, _| Err(make_err()),
+                |_| {
+                    ticket_fetches += 1;
+                    Ok("unused")
+                },
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(ticket_fetches, 0, "must not refresh on {err:#}");
+            assert_eq!(ticket, Some("good-t1"), "must keep valid ticket on {err:#}");
+        }
     }
 }

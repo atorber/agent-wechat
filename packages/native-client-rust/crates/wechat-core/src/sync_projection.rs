@@ -18,16 +18,16 @@ mod sync_replay_tests;
 /// reporting this value never constitutes applying its native side effects.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProjectionBlocked {
+pub(super) struct ProjectionBlocked {
     command_id: i32,
     message_type: Option<i32>,
-    classification: &'static str,
+    pub(super) classification: &'static str,
     operation_ids: Vec<u32>,
     system_kind: Option<&'static str>,
     /// A label for the control's peer, never its identity; see [`peer_kind`].
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_kind: Option<&'static str>,
-    reason: &'static str,
+    pub(super) reason: &'static str,
 }
 /// Blocker reasons for commands this build can't apply, where no later local
 /// work will change that: status and system controls with no supported effect
@@ -98,7 +98,7 @@ pub(crate) fn projection_blocker(error: &anyhow::Error) -> Option<Value> {
         .downcast_ref::<ProjectionBlocked>()
         .and_then(|value| serde_json::to_value(value).ok())
 }
-fn command_blocker(command: &SyncCommand) -> ProjectionBlocked {
+pub(super) fn command_blocker(command: &SyncCommand) -> ProjectionBlocked {
     // Linux 4.1.13.26 dispatch at 0x6226f90 (table 0x1f201bc) calls:
     // 1 -> 0x6227930 -> ModUserInfo constructor 0x7ca80a0;
     // 4 -> 0x6228370 -> DelContact constructor 0x7bfb450;
@@ -222,22 +222,6 @@ fn message_blocker(message: &AddMessage) -> ProjectionBlocked {
     result
 }
 
-fn deleted_contact_username(payload: &[u8]) -> Result<String> {
-    use wechat_protocol::protobuf as p;
-    let fields = p::decode(payload)?;
-    let nested = p::decode(p::data(&fields, 1)?)?;
-    let username = std::str::from_utf8(p::data(&nested, 1)?)?.to_string();
-    identity(&username)?;
-    for number in [2, 3] {
-        if let Some(value) = p::optional(&fields, number)? {
-            let p::Value::Varint(value) = value else {
-                bail!(codes::INVALID_DELETE_CONTACT_METADATA)
-            };
-            u32::try_from(*value)?;
-        }
-    }
-    Ok(username)
-}
 fn contact_absent(reader: &wechat_profile::ProfileReader, username: &str) -> Result<bool> {
     // A hidden catalog entry still exists. Check the retained identity across
     // all categories before treating a deletion command as an absent-row no-op.
@@ -471,14 +455,17 @@ impl Core {
         account: &str,
         command: &SyncCommand,
         receipt: &str,
-        origin: &str,
+        _origin: &str,
     ) -> Result<()> {
         ensure!(
             command.id == 23,
             codes::UNKNOWN_SYNC_CONTROL_CANNOT_BE_IGNORED
         );
         self.retain_control_raw(account, command, receipt)?;
-        self.store.append_event_once(account, &format!("control-observed:{receipt}"), "account.control_observed", &json!({"commandId":23,"classification":"native_dispatcher_ignored","projection":"not_applicable_current_build","policy":"linux_4_1_13_26","origin":origin}))?;
+        self.count_sync(crate::SyncWork::ControlObserved {
+            projection: crate::ControlProjection::NotApplicable,
+            classification: "native_dispatcher_ignored",
+        });
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(())
     }
@@ -525,26 +512,25 @@ impl Core {
     }
     /// Treat a command this build can't apply as handled, so its batch
     /// finishes and the profile's saved sync position can move. Its raw bytes
-    /// stay sealed under `sync-control:{receipt}` and a label of its kind,
-    /// never its content, under `skipped-control:{receipt}`; both are kept for
-    /// good, so a later version can find and apply skipped commands. The label
-    /// also feeds `wx store usage` (`skippedControls`) and an event.
-    fn skip_unsupported_command(
+    /// are sealed under `sync-control:{receipt}` and a label of its kind,
+    /// never its content, under `skipped-control:{receipt}`. Retention bounds
+    /// the archive to at most 32 newest samples per command form, 512 total,
+    /// and 30 days. The label also feeds `wx store usage` (`skippedControls`),
+    /// and the count is reported under `/wx-dev/counts`.
+    pub(super) fn skip_unsupported_command(
         &self,
         account: &str,
         command: &SyncCommand,
         receipt: &str,
-        origin: &str,
+        _origin: &str,
         blocked: &ProjectionBlocked,
     ) -> Result<()> {
         self.retain_control_raw(account, command, receipt)?;
         let label = serde_json::to_value(blocked)?;
-        self.store.append_event_once(
-            account,
-            &format!("control-skipped:{receipt}"),
-            "account.control_observed",
-            &json!({"control":label,"origin":origin,"projection":"skipped"}),
-        )?;
+        self.count_sync(crate::SyncWork::ControlObserved {
+            projection: crate::ControlProjection::Skipped,
+            classification: blocked.classification,
+        });
         self.store.put_runtime(
             account,
             &format!("skipped-control:{receipt}"),
@@ -574,25 +560,6 @@ impl Core {
         blocked.reason = reason;
         self.skip_unsupported_command(account, command, receipt, origin, &blocked)
     }
-    /// Whether a business-account record has the contact type (0 to 4) the
-    /// business writer requires, from the record or the saved contact row.
-    fn business_contact_type_known(
-        &self,
-        account: &str,
-        username: &str,
-        patch: &ContactProjection,
-    ) -> Result<bool> {
-        let local_type = match patch.fields.get("local_type") {
-            Some(SqlValue::Integer(value)) => value.parse::<i64>().ok(),
-            Some(_) => None,
-            None => match self.profile_reader(account)?.contact(username) {
-                Ok(saved) => saved.local_type,
-                Err(wechat_profile::ProfileError::NotCached) => None,
-                Err(error) => return Err(error.into()),
-            },
-        };
-        Ok(matches!(local_type, Some(0..=4)))
-    }
     fn apply_sync_command_once(
         &self,
         account: &str,
@@ -619,7 +586,9 @@ impl Core {
             self.retain_ignored_sync_control(account, command, receipt, origin)?;
             return Ok(());
         }
-        if !matches!(command.id, 2 | 5) {
+        // Linux handles commands 2 and 17 alike: both carry a ModContact
+        // (dispatch 0x6226f90 to HandleRespContact 0x786c1e0).
+        if !matches!(command.id, 2 | 5 | 17) {
             return Err(command_blocker(command).into());
         }
         let state = self.account_state(account)?;
@@ -638,7 +607,7 @@ impl Core {
             keys: &keys,
             options: &options,
         };
-        if command.id == 2 {
+        if matches!(command.id, 2 | 17) {
             return self.apply_contact_command(step, target);
         }
         let message = parsed.context(codes::MISSING_PARSED_MESSAGE)?;
@@ -702,13 +671,12 @@ impl Core {
                 self.store.append_event_once(
                     account,
                     &format!("message:{}", pending.message_id),
-                    "message.committed",
-                    &json!({
-                        "messageId": pending.message_id,
-                        "threadId": pending.thread_id,
-                        "origin": pending.origin,
-                        "direction": pending.direction,
-                    }),
+                    &crate::MessageCommittedEvent {
+                        direction: pending.direction,
+                        message_id: pending.message_id.clone(),
+                        origin: pending.origin.clone(),
+                        thread_id: pending.thread_id.clone(),
+                    },
                 )?;
                 settled += 1;
             }
@@ -728,7 +696,7 @@ struct PendingStreamingVoice {
     message_id: String,
     thread_id: String,
     origin: String,
-    direction: String,
+    direction: crate::MessageDirection,
     settle_after: i64,
     #[serde(default)]
     settled: bool,
@@ -783,15 +751,6 @@ mod tests {
             assert!(!contact_absent(&reader, name).unwrap());
         }
         assert_eq!(std::fs::read(path).unwrap(), before);
-        use wechat_protocol::protobuf as p;
-        let payload = p::message(&[
-            p::bytes(1, &p::bytes(1, b"synthetic")),
-            p::uint(2, 0),
-            p::uint(3, 1),
-        ])
-        .unwrap();
-        assert_eq!(deleted_contact_username(&payload).unwrap(), "synthetic");
-        assert!(deleted_contact_username(&p::bytes(1, b"not nested")).is_err());
     }
     #[test]
     fn control_ignored_policy_seals_raw_once_and_never_extends_to_other_commands() {
@@ -807,14 +766,13 @@ mod tests {
             core.retain_ignored_sync_control("one", &command, "receipt", "catchup")
                 .unwrap();
         }
+        assert!(store.events("one", 0, 100).unwrap().is_empty());
         assert_eq!(
-            store
-                .events("one", 0, 100)
-                .unwrap()
-                .iter()
-                .filter(|e| e.kind == "account.control_observed")
-                .count(),
-            1
+            core.sync_counts().get(&crate::SyncWork::ControlObserved {
+                projection: crate::ControlProjection::NotApplicable,
+                classification: "native_dispatcher_ignored",
+            }),
+            Some(&2)
         );
         let raw = store
             .runtime("one", "sync-control:receipt")
@@ -1115,9 +1073,9 @@ impl Core {
         } else {
             None
         };
-        wechat_profile::apply_message_session_projection(
-            &location,
-            &keys,
+        crate::message_sessions::project_message_session(
+            (&location, &keys, &options),
+            recalled.is_some(),
             &MessageSessionProjection {
                 source: source.clone(),
                 peer: destination.into(),
@@ -1132,10 +1090,16 @@ impl Core {
                 sender_display: None,
                 created_by_this_intent: true,
             },
-            &options,
         )?;
         let id = crate::message_id(&source)?;
-        self.store.append_event_once(account,&format!("message:{id}"),"message.committed",&json!({"messageId":id,"threadId":destination,"origin":"local_send","direction":"outgoing"}))?;
+        let event = crate::MessageCommittedEvent {
+            direction: crate::MessageDirection::Outgoing,
+            message_id: id.clone(),
+            origin: "local_send".into(),
+            thread_id: destination.to_owned(),
+        };
+        self.store
+            .append_event_once(account, &format!("message:{id}"), &event)?;
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(source)
     }
@@ -1210,9 +1174,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&root).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let pin = "<msg><location x='12.5' y='-45.25' scale='15' label='Example address' poiname='Example park' maptype='supplied' poiid='example-poi' cityname='retained-extra'/></msg>";
         let group_pin = format!("member:\n{}", pin.replace("Example address", ""));
         let batch = wechat_protocol::wire::SyncBatch {
@@ -1358,9 +1320,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&root).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let key_file: Value = serde_json::from_slice(
             &std::fs::read(store.keys_file("one").unwrap().unwrap()).unwrap(),
         )
@@ -1445,13 +1405,22 @@ pub(crate) mod encrypted_roundtrip {
         // An upgrade must be able to finish an original batch that the older
         // implementation retained, without deleting or replacing its bytes.
         store.block_sync("one", "empty-handoff").unwrap();
-        store.append_event_once("one", &format!("control-observed:{receipt}"), "account.control_observed", &json!({"control":{"commandId":5,"messageType":51,"operationIds":[11]},"projection":"blocked"})).unwrap();
         assert!(store.pending_cursor_projection("one").unwrap());
+        let checkpoints = || {
+            core.sync_counts()
+                .get(&crate::SyncWork::ProfileCheckpoint)
+                .copied()
+        };
+        let published = checkpoints().unwrap_or_default();
         let result = core.recover_projection("one").unwrap();
+        // Recovery publishes the sync position exactly once.
+        assert_eq!(checkpoints(), Some(published + 1));
         assert_eq!(result["projectedCommands"], 11);
         assert_eq!(result["pendingCommands"], 0);
         assert_eq!(store.pending_sync_count("one").unwrap(), 0);
         assert!(!store.pending_cursor_projection("one").unwrap());
+        // Sealed with a fresh nonce, so a second publication would change it.
+        let projected = store.runtime("one", "projected-cursor").unwrap().unwrap();
         for (index, command) in batch.commands.iter().enumerate() {
             let receipt = format!("projected:empty-handoff:{index}");
             assert!(store.runtime("one", &receipt).unwrap().is_some());
@@ -1506,53 +1475,35 @@ pub(crate) mod encrypted_roundtrip {
             .unwrap();
         }
         let events = store.events("one", 0, 100).unwrap();
-        let observed: Vec<_> = events
+        assert!(events.is_empty());
+        let no_local = |classification: &'static str| {
+            core.sync_counts()
+                .get(&crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoLocalEffect,
+                    classification,
+                })
+                .copied()
+                .unwrap_or(0)
+        };
+        let total_no_local: u64 = core
+            .sync_counts()
             .iter()
-            .filter(|event| {
-                event.kind == "account.control_observed"
-                    && event.data["projection"] == "no_local_effect"
+            .filter_map(|(work, count)| match work {
+                crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoLocalEffect,
+                    ..
+                } => Some(*count),
+                _ => None,
             })
-            .collect();
-        assert_eq!(observed.len(), 11);
-        assert_eq!(observed[0].data["operationIds"], json!([11]));
+            .sum();
+        assert_eq!(total_no_local, 11);
+        assert_eq!(no_local("empty_handoff_master_list"), 1);
+        assert_eq!(no_local("wechat_out_without_handler"), 1);
+        assert_eq!(no_local("update_wxa_usage_list_without_handler"), 1);
+        assert_eq!(no_local("delete_messages_without_handler"), 1);
         assert_eq!(
-            observed[0].data["classification"],
-            "empty_handoff_master_list"
-        );
-        assert_eq!(observed[1].data["operationIds"], json!([23]));
-        assert_eq!(
-            observed[8].data["classification"],
-            "wechat_out_without_handler"
-        );
-        assert_eq!(
-            observed[9].data["classification"],
-            "update_wxa_usage_list_without_handler"
-        );
-        assert_eq!(
-            observed[10].data["classification"],
-            "delete_messages_without_handler"
-        );
-        assert_eq!(observed[10].data["operationIds"], json!([9]));
-        for event in observed {
-            let value = event.data.to_string();
-            assert!(
-                !value.contains("synthetic_self")
-                    && !value.contains("packageId")
-                    && !value.contains("synthetic-device")
-                    && !value.contains("private-")
-                    && !value.contains("<arg")
-            );
-        }
-        assert!(!events.iter().any(|event| matches!(
-            event.kind.as_str(),
-            "message.committed" | "thread.read-state"
-        )));
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "sync.committed")
-                .count(),
-            1
+            store.runtime("one", "projected-cursor").unwrap(),
+            Some(projected)
         );
         let conflicting = add(
             51,
@@ -1575,9 +1526,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let batch = wechat_protocol::wire::SyncBatch {
             code: 0,
             flags: 0,
@@ -1602,9 +1551,7 @@ pub(crate) mod encrypted_roundtrip {
             ],
             continuation: false,
         };
-        let result = core
-            .commit_sync_batch("one", batch.clone(), "fixture", "fixture")
-            .unwrap();
+        let result = core.commit_sync_batch("one", batch.clone()).unwrap();
         // 4 no-effect controls, 8 skipped as handled, 1 message.
         assert_eq!(result["projection"]["projectedCommands"], 13);
         assert_eq!(result["projection"]["pendingCommands"], 0);
@@ -1654,9 +1601,7 @@ pub(crate) mod encrypted_roundtrip {
             )],
             ..batch
         };
-        let result = core
-            .commit_sync_batch("one", later, "fixture", "fixture")
-            .unwrap();
+        let result = core.commit_sync_batch("one", later).unwrap();
         assert_eq!(result["projection"]["projectedCommands"], 1);
         assert_eq!(result["projection"]["pendingCommands"], 0);
         assert_eq!(
@@ -1671,18 +1616,21 @@ pub(crate) mod encrypted_roundtrip {
                 .count(),
             2
         );
-        let observed = |projection: &str| {
-            events
+        let observed = |target: crate::ControlProjection| -> u64 {
+            core.sync_counts()
                 .iter()
-                .filter(|event| {
-                    event.kind == "account.control_observed"
-                        && event.data["projection"] == projection
+                .filter_map(|(work, count)| match work {
+                    crate::SyncWork::ControlObserved { projection, .. }
+                        if *projection == target =>
+                    {
+                        Some(*count)
+                    }
+                    _ => None,
                 })
-                .count()
+                .sum()
         };
-        assert_eq!(observed("no_local_effect"), 4);
-        assert_eq!(observed("skipped"), 8);
-        assert_eq!(observed("blocked"), 0);
+        assert_eq!(observed(crate::ControlProjection::NoLocalEffect), 4);
+        assert_eq!(observed(crate::ControlProjection::Skipped), 8);
         assert!(!events
             .iter()
             .any(|event| event.kind == "projection.blocked"));
@@ -1704,9 +1652,7 @@ pub(crate) mod encrypted_roundtrip {
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
         let state = state();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state, None).unwrap();
-        core.ensure_managed_profile("one", &state).unwrap();
+        core.test_managed_profile("one", &state).unwrap();
         let keys_path = store.keys_file("one").unwrap().unwrap();
         let key_file: Value = serde_json::from_slice(&std::fs::read(keys_path).unwrap()).unwrap();
         let key = key_file["databases"]
@@ -1904,9 +1850,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         // An earlier version left session exit blocking; the other two were
         // applied.
         let exit = add(51, "synthetic_self", "peer",
@@ -2041,9 +1985,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let commands = [
             SyncCommand {
                 id: 1,
@@ -2103,19 +2045,18 @@ pub(crate) mod encrypted_roundtrip {
                 .unwrap();
         }
         let events = store.events("one", 0, 100).unwrap();
+        assert!(events.is_empty());
+        let usage = store.storage_usage("one").unwrap();
         assert_eq!(
-            events
+            usage
+                .skipped_controls
                 .iter()
-                .filter(|event| event.kind == "account.control_observed"
-                    && event.data["projection"] == "skipped")
-                .count(),
+                .map(|row| row.commands)
+                .sum::<i64>(),
             4
         );
-        assert!(!events.iter().any(|event| event.kind == "message.committed"));
-        let labels = serde_json::to_string(&store.storage_usage("one").unwrap()).unwrap();
-        for text in [serde_json::to_string(&events).unwrap(), labels] {
-            assert!(!text.contains("private"), "{text}");
-        }
+        let labels = serde_json::to_string(&usage).unwrap();
+        assert!(!labels.contains("private"), "{labels}");
         // A recall in a form this build doesn't accept (here, too many nodes)
         // still holds its batch instead of leaving the message visible.
         let recall = format!(
@@ -2146,9 +2087,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         core.apply_sync_command(
             "one",
             &add(1, "peer", "synthetic_self", b"First copy", 950, 100),
@@ -2180,16 +2119,21 @@ pub(crate) mod encrypted_roundtrip {
     }
 
     #[test]
-    fn a_business_record_the_writer_refuses_is_skipped_with_its_bytes_kept() {
+    fn a_business_record_without_flags_is_saved_with_contact_type_0() {
         let temporary = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
-        // A new business account (verify bit 8) with no contact type: the
-        // business writer needs a type of 0 to 4 and refuses the row.
+        core.test_managed_profile("one", &state()).unwrap();
+        let local_type = || {
+            core.profile_reader("one")
+                .unwrap()
+                .contact("gh_synthetic_business")
+                .unwrap()
+                .local_type
+        };
+        // A new business account (verify bit 8) with no flags: Linux derives
+        // contact type 0, which the business writer accepts.
         let command = SyncCommand {
             id: 2,
             payload: p::message(&[
@@ -2200,24 +2144,12 @@ pub(crate) mod encrypted_roundtrip {
         };
         core.apply_sync_command("one", &command, "projected:biz-fixture:0", "live")
             .unwrap();
-        let label: Value = serde_json::from_slice(
-            &store
-                .runtime("one", "skipped-control:projected:biz-fixture:0")
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(label["reason"], "business_contact_unwritable");
-        let key = "sync-control:projected:biz-fixture:0";
-        assert_eq!(
-            *core
-                .vault
-                .open_record("one", key, &store.runtime("one", key).unwrap().unwrap())
-                .unwrap(),
-            command.payload
-        );
-        // With a full flag the record carries contact type 1, and the business
-        // writer saves it normally.
+        assert!(store
+            .runtime("one", "skipped-control:projected:biz-fixture:0")
+            .unwrap()
+            .is_none());
+        assert_eq!(local_type(), Some(0));
+        // With a full flag the record carries contact type 1.
         let complete = SyncCommand {
             id: 2,
             payload: p::message(&[
@@ -2230,18 +2162,7 @@ pub(crate) mod encrypted_roundtrip {
         };
         core.apply_sync_command("one", &complete, "projected:biz-fixture:1", "live")
             .unwrap();
-        assert!(store
-            .runtime("one", "skipped-control:projected:biz-fixture:1")
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            core.profile_reader("one")
-                .unwrap()
-                .contact("gh_synthetic_business")
-                .unwrap()
-                .local_type,
-            Some(1)
-        );
+        assert_eq!(local_type(), Some(1));
     }
 
     #[test]
@@ -2250,9 +2171,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let control = add(
             10002,
             "weixin",
@@ -2295,9 +2214,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         // Nothing blocked: nothing to retry.
         core.retry_blocked_projection("one").await;
         let batch = wechat_protocol::wire::SyncBatch {
@@ -2426,9 +2343,7 @@ pub(crate) mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let key_file: Value = serde_json::from_slice(
             &std::fs::read(store.keys_file("one").unwrap().unwrap()).unwrap(),
         )
@@ -2578,6 +2493,26 @@ pub(crate) mod encrypted_roundtrip {
                     .unwrap(),
             )
             .unwrap();
+        assert_eq!(
+            core.sync_counts()
+                .get(&crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoFurtherEffect,
+                    classification: "ordinary_session_entry",
+                })
+                .copied()
+                .unwrap_or(0),
+            if operation == 2 { 2 } else { 0 }
+        );
+        assert_eq!(
+            core.sync_counts()
+                .get(&crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoFurtherEffect,
+                    classification: "excluded_session_entry",
+                })
+                .copied()
+                .unwrap_or(0),
+            if operation == 2 { 1 } else { 0 }
+        );
         drop(core);
         let core = Core::new(store.clone(), None).unwrap();
         core.configure_profile_format_key(&[9; 16]).unwrap();
@@ -2616,22 +2551,10 @@ pub(crate) mod encrypted_roundtrip {
                 .count(),
             2
         );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "account.control_observed"
-                    && event.data["classification"] == "ordinary_session_entry")
-                .count(),
-            if operation == 2 { 2 } else { 0 }
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "account.control_observed"
-                    && event.data["classification"] == "excluded_session_entry")
-                .count(),
-            if operation == 2 { 1 } else { 0 }
-        );
+        assert!(!core
+            .sync_counts()
+            .keys()
+            .any(|work| matches!(work, crate::SyncWork::ControlObserved { .. })));
         // What was skipped outlives the event log, as labels only.
         let record: Value = serde_json::from_slice(
             &store
@@ -2666,13 +2589,8 @@ pub(crate) mod encrypted_roundtrip {
             0
         );
         // With nothing left blocking, recovery saves the sync position.
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "sync.committed")
-                .count(),
-            1
-        );
+        assert!(!store.pending_cursor_projection("one").unwrap());
+        assert!(store.runtime("one", "projected-cursor").unwrap().is_some());
     }
     #[test]
     #[expect(clippy::too_many_lines)]
@@ -2682,9 +2600,7 @@ pub(crate) mod encrypted_roundtrip {
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
         let state = state();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state, None).unwrap();
-        core.ensure_managed_profile("one", &state).unwrap();
+        core.test_managed_profile("one", &state).unwrap();
         let mut commands = vec![];
         for (name, flag) in [
             ("peer", 1),
@@ -3263,9 +3179,9 @@ impl Core {
         } else {
             None
         };
-        wechat_profile::apply_message_session_projection(
-            &location,
-            &keys,
+        crate::message_sessions::project_message_session(
+            (&location, &keys, &options),
+            recalled.is_some(),
             &MessageSessionProjection {
                 source: source.clone(),
                 peer: destination.into(),
@@ -3280,10 +3196,16 @@ impl Core {
                 sender_display: None,
                 created_by_this_intent: true,
             },
-            &options,
         )?;
         let id = crate::message_id(&source)?;
-        self.store.append_event_once(account,&format!("message:{id}"),"message.committed",&json!({"messageId":id,"threadId":destination,"origin":"local_send","direction":"outgoing"}))?;
+        let event = crate::MessageCommittedEvent {
+            direction: crate::MessageDirection::Outgoing,
+            message_id: id.clone(),
+            origin: "local_send".into(),
+            thread_id: destination.to_owned(),
+        };
+        self.store
+            .append_event_once(account, &format!("message:{id}"), &event)?;
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(source)
     }

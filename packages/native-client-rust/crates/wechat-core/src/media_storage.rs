@@ -15,6 +15,7 @@
 use super::*;
 use std::collections::BTreeSet;
 use wechat_error::codes;
+use wechat_store::Store;
 
 /// A finished send keeps its upload this long, so a client that reuses the
 /// source ID shortly after a send still finds it.
@@ -25,6 +26,31 @@ const BY_MESSAGE: &str = "message";
 const RETENTION_STEPS: usize = 10_000;
 
 impl Core {
+    fn profile_favorite_media_bytes(
+        &self,
+        account: &str,
+        asset: &MediaAsset,
+        slot: wechat_profile::FavoriteMediaSlot,
+        file_key: &str,
+    ) -> Result<Vec<u8>> {
+        let reader = self.profile_reader_owned(account)?;
+        let mut opened = reader
+            .open_favorite_media(slot, file_key, None)
+            .map_err(|_| anyhow::anyhow!(codes::MEDIA_NOT_CACHED))?;
+        ensure!(
+            opened.byte_length <= wechat_media::MAX_FILE_BYTES as u64,
+            codes::MEDIA_INTEGRITY_FAILED
+        );
+        let mut bytes = Vec::with_capacity(opened.byte_length as usize);
+        std::io::Read::read_to_end(&mut opened.reader, &mut bytes)?;
+        ensure!(
+            asset.byte_length == Some(bytes.len() as u64)
+                && asset.sha256.as_deref() == Some(digest(&bytes).as_str()),
+            codes::MEDIA_INTEGRITY_FAILED
+        );
+        Ok(bytes)
+    }
+
     /// Read one attachment from the official profile and check it against the
     /// size and hash recorded when it was first verified. A profile file that
     /// was deleted or changed is an error; nothing is fetched to replace it.
@@ -34,6 +60,9 @@ impl Core {
         asset: &MediaAsset,
         key: &str,
     ) -> Result<Vec<u8>> {
+        if let Some((slot, file_key)) = favorites::parse_favorite_profile_key(key) {
+            return self.profile_favorite_media_bytes(account, asset, slot, file_key);
+        }
         if let Some(reference) = key.strip_prefix("sticker-message:") {
             let mut parts = reference.split(':');
             let month = parts.next().context(codes::UNSUPPORTED_MEDIA_PROFILE)?;
@@ -191,10 +220,35 @@ impl Core {
         if asset.state != "available"
             || asset.official_writeback != "complete"
             || asset.actual_variant != Some(asset.variant)
-            || asset.message_id.is_none()
             || asset.byte_length != Some(payload.len())
             || asset.sha256.as_deref() != Some(payload.sha256().as_str())
         {
+            return Ok(false);
+        }
+        if asset.favorite_id.is_some() {
+            let Some((slot, file_key)) = self.favorite_asset_cache_slot(account, &asset.id)? else {
+                return Ok(false);
+            };
+            let Ok(verified) = self
+                .profile_reader_owned(account)?
+                .verified_favorite_media(slot, &file_key)
+            else {
+                return Ok(false);
+            };
+            if verified.byte_length != payload.len() || verified.sha256 != payload.sha256() {
+                return Ok(false);
+            }
+            let key = favorites::favorite_profile_key(slot, &file_key);
+            self.authorize_media_record(account, &self.store.media_asset(account, &asset.id)?)?;
+            self.store.save_media_asset_in_profile(
+                account,
+                &asset.id,
+                &serde_json::to_value(asset)?,
+                &key,
+            )?;
+            return Ok(true);
+        }
+        if asset.message_id.is_none() {
             return Ok(false);
         }
         let key = match asset.kind {
@@ -275,27 +329,49 @@ impl Core {
         // upload is gone.
         let (previews, uploads, compacted) = self.finish_media_storage(account)?;
         let plans = self.run_plan_compaction(account)?;
-        let retention = self.run_retention(account)?;
-        let compacted = self.store.compact_control(account).unwrap_or(false) || compacted;
+        let now = chrono::Utc::now().timestamp();
+        let (retention, _, _, ret_compacted) = self.run_retention_at(account, now)?;
+        let compacted = ret_compacted || compacted;
         removed_previews += previews;
         Ok(
             json!({"sweptFiles":swept,"movedPayloads":moved,"releasedToProfile":released,"removedPreviews":removed_previews,"removedUploads":uploads,"compacted":compacted,"compactedPlans":plans,"retention":retention}),
         )
     }
-    /// Run sidecar retention for one account until no step has work left.
-    fn run_retention(&self, account: &str) -> Result<wechat_store::RetentionStep> {
-        let now = chrono::Utc::now().timestamp();
+    /// Run plan compaction, bounded sidecar retention steps, verified
+    /// recreatable media-asset pruning, and incremental compaction at timestamp
+    /// `now`. Returns `(totals, steps, finished, compacted)`.
+    pub fn run_retention_pass_at(
+        &self,
+        account: &str,
+        now: i64,
+    ) -> Result<(wechat_store::RetentionStep, usize, bool, bool)> {
+        let _ = self.run_plan_compaction(account)?;
+        self.run_retention_at(account, now)
+    }
+    /// Run sidecar retention, verified recreatable media-asset pruning, and
+    /// incremental compaction at timestamp `now`.
+    fn run_retention_at(
+        &self,
+        account: &str,
+        now: i64,
+    ) -> Result<(wechat_store::RetentionStep, usize, bool, bool)> {
         let mut total = wechat_store::RetentionStep::default();
         let mut after = 0;
+        let mut steps = 0;
+        let mut finished = false;
         for _ in 0..RETENTION_STEPS {
             let step = self.store.retention_step(account, now, after)?;
             total.add(&step);
             after = step.runtime_after;
+            steps += 1;
             if !step.more {
+                finished = true;
                 break;
             }
         }
-        Ok(total)
+        total.idle_assets += self.run_recreatable_plan_pruning(account, now)?;
+        let compacted = self.store.compact_control(account).unwrap_or(false);
+        Ok((total, steps, finished, compacted))
     }
     /// Run retention one small step at a time under the account's mutation
     /// guard, so other work for the account interleaves, then give freed
@@ -317,6 +393,9 @@ impl Core {
                 break;
             }
             tokio::task::yield_now().await;
+        }
+        if !self.stopping.load(Ordering::Acquire) {
+            self.guarded_recreatable_plan_pruning(account, now).await;
         }
         let _ = self
             .guarded_storage_step(account, |core, id| core.store.compact_control(id))
@@ -392,52 +471,12 @@ impl Core {
         account: &str,
         grace: i64,
     ) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
-        let jobs = self.store.send_jobs_for_source_release(account, grace)?;
-        let mut needed = BTreeSet::new();
-        let mut finished = BTreeSet::new();
-        for (id, done) in jobs {
-            let row = self.store.media_job(account, &id)?;
-            let plan = self
-                .vault
-                .open_record(account, &format!("media-job:{id}"), &row.payload)
-                .ok()
-                .and_then(|plain| serde_json::from_slice::<SendPlan>(&plain).ok());
-            let Some(plan) = plan else {
-                // Without its plan a job's uploads are unknown. Keep everything
-                // when that job may still need them; a finished one still
-                // releases the upload its record names.
-                if done {
-                    finished.extend(row.data["sourceId"].as_str().map(str::to_owned));
-                    continue;
-                }
-                return Ok(None);
-            };
-            let ids = [
-                Some(plan.request.source_id.clone()),
-                row.data["sourceId"].as_str().map(str::to_owned),
-                plan.request.standard_source_id.clone(),
-                plan.request.thumbnail_source_id.clone(),
-                plan.prepared_video_thumbnail_source_id.clone(),
-                plan.prepared_video_source_id.clone(),
-            ];
-            let set = if done { &mut finished } else { &mut needed };
-            set.extend(ids.into_iter().flatten());
-        }
-        for (source, done) in self
-            .store
-            .sticker_preparation_sources_for_release(account, grace)?
-        {
-            if done {
-                finished.insert(source);
-            } else {
-                needed.insert(source);
-            }
-        }
-        Ok(Some((needed, finished)))
+        upload_use_with(&self.store, &self.vault, account, grace)
     }
     /// Delete one upload now, for a caller that has finished with it, such as
     /// after adding the sticker it was prepared into. An upload that an
-    /// unfinished send or preparation still needs is kept: `upload_in_use`.
+    /// unfinished send, preparation or Moments post still needs is kept:
+    /// `upload_in_use`.
     /// Returns false when the upload no longer exists.
     pub(crate) fn release_upload(&self, account: &str, id: &str) -> Result<bool> {
         self.store.account(account)?;
@@ -449,16 +488,7 @@ impl Core {
     /// nothing left to retry, review or write to the profile. An upload that no
     /// job has used yet is kept.
     fn release_finished_uploads(&self, account: &str) -> Result<usize> {
-        let Some((needed, finished)) = self.upload_use(account, UPLOAD_GRACE_SECONDS)? else {
-            return Ok(0);
-        };
-        let mut removed = 0;
-        for id in finished.difference(&needed) {
-            if self.store.delete_media_source(account, id)? {
-                removed += 1;
-            }
-        }
-        Ok(removed)
+        release_finished_uploads_with(&self.store, &self.vault, account)
     }
     /// Run the storage pass for every account in the background, once per
     /// process. The account's mutation guard is taken for one small batch at a
@@ -575,4 +605,69 @@ impl Core {
             .ok()?
             .ok()
     }
+}
+
+fn upload_use_with(
+    store: &Store,
+    vault: &wechat_store::vault::Vault,
+    account: &str,
+    grace: i64,
+) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
+    let jobs = store.send_jobs_for_source_release(account, grace)?;
+    let mut needed = BTreeSet::new();
+    let mut finished = BTreeSet::new();
+    for (id, done) in jobs {
+        let row = store.media_job(account, &id)?;
+        let plan = vault
+            .open_record(account, &format!("media-job:{id}"), &row.payload)
+            .ok()
+            .and_then(|plain| serde_json::from_slice::<SendPlan>(&plain).ok());
+        let Some(plan) = plan else {
+            if done {
+                finished.extend(row.data["sourceId"].as_str().map(str::to_owned));
+                continue;
+            }
+            return Ok(None);
+        };
+        let ids = [
+            Some(plan.request.source_id.clone()),
+            row.data["sourceId"].as_str().map(str::to_owned),
+            plan.request.standard_source_id.clone(),
+            plan.request.thumbnail_source_id.clone(),
+            plan.prepared_video_thumbnail_source_id.clone(),
+            plan.prepared_video_source_id.clone(),
+        ];
+        let set = if done { &mut finished } else { &mut needed };
+        set.extend(ids.into_iter().flatten());
+    }
+    for (source, done) in store
+        .moment_post_sources_for_release(account, grace)?
+        .into_iter()
+        .chain(store.sticker_preparation_sources_for_release(account, grace)?)
+    {
+        if done {
+            finished.insert(source);
+        } else {
+            needed.insert(source);
+        }
+    }
+    Ok(Some((needed, finished)))
+}
+
+pub(super) fn release_finished_uploads_with(
+    store: &Store,
+    vault: &wechat_store::vault::Vault,
+    account: &str,
+) -> Result<usize> {
+    let Some((needed, finished)) = upload_use_with(store, vault, account, UPLOAD_GRACE_SECONDS)?
+    else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for id in finished.difference(&needed) {
+        if store.delete_media_source(account, id)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }

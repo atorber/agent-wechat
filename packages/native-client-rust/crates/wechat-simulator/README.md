@@ -124,8 +124,7 @@ changes atomically as well.
 
 Clients render incoming and outgoing messages, including catch-up history. After
 `message.committed`, fetch the message using its `messageId`; that event contains
-no message body. `sync.received` can follow the message event and is not a
-prerequisite for displaying it.
+no message body.
 
 | Event classification | Meaning | Agent eligibility |
 | --- | --- | --- |
@@ -142,10 +141,9 @@ OpenClaw dispatch gate already requires `incoming` plus `live`.
 
 `status_notification` injects a type-51 operation 2 or 11 in a form the daemon
 has no supported effect for, and `unknown_sync` an unknown sync command. The
-daemon skips both as handled: it keeps their raw bytes, emits
-`account.control_observed` with `projection: "skipped"` and a label of their
-kind, and lets their batches finish. Later normal messages commit as usual.
-Clients should keep such diagnostics separate from the message feed; phone
+daemon skips both as handled: it keeps their raw bytes and a skip label (shown
+under `skippedControls` in storage usage), counts them in `/wx-dev/counts`, and
+lets their batches finish. Later normal messages commit as usual. Phone
 read-state synchronization for these controls is not implemented here.
 
 ## Isolation and current limits
@@ -169,6 +167,10 @@ read-state synchronization for these controls is not implemented here.
   Outgoing kinds are image, file, video and voice. Sources, preparation, jobs,
   readback and history still use the production hub pipeline. Media objects and
   send acceptance are account-scoped in the separate simulator database.
+- Moments: the account can post text and delete its own posts, and read them back
+  in its feed, its album and by ID. The simulator stores only the account's own
+  posts and has no Moments CDN, so photo and video posts give
+  `unsupported_simulator_operation`.
 - Unsupported network operations fail closed, including native-client construction,
   HTTP link thumbnails, arbitrary CDN/URL retrieval, shares and recalls. Avatar
   and sticker retrieval accept only exact local fixture identities. The sticker
@@ -194,7 +196,9 @@ store call; account lock acquisitions by the code that took the lock; and the
 passes begun and under way and the loops running for its background loops
 (worker, push, push heartbeat, received media, event stream), read both
 before and after the store counts so a window between two reports can be
-bounded by the passes it contains. With
+bounded by the passes it contains; and the sync work that the account event
+log doesn't record: push notices acted on, sync batches received and sync
+positions published to the profile (`sync`). With
 `--print-counts-on-exit` it prints the same report as one JSON line on stdout
 after it has stopped and closed its store. The counts live in memory; reading
 them writes nothing. The daemon's own API (`wx serve`) has no such route.

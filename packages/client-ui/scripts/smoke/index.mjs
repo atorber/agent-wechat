@@ -129,14 +129,7 @@ function session(api = client) {
 }
 async function stopHub() {
   const status = await client.status();
-  await client.request("v1/daemon/shutdown", {
-    method: "POST",
-    body: JSON.stringify({
-      pid: status.pid,
-      serverId: status.serverId,
-      ownershipGeneration: status.ownershipGeneration,
-    }),
-  });
+  await client.shutdownDaemon(status);
   await wait("owned hub stopped", () => hub.child.exitCode !== null || hub.child.signalCode !== null);
 }
 async function launcherCheck() {
@@ -241,11 +234,17 @@ try {
   assert.equal((await client.status()).version.backend, "simulator");
   await login("personal");
   await login("work");
-  const resumeStorage = {
-    read: () => null,
-    write: () => {},
-  };
-  const activeLogin = await new LoginAttempt(client, "personal", resumeStorage).open();
+  let resumeRequest = null;
+  const resumeAttempt = new LoginAttempt(client, "personal", {
+    read: () => resumeRequest,
+    write: (value) => {
+      resumeRequest = value;
+    },
+  });
+  // Post-login background sync (Favorites/OpenIM) can briefly hold the account
+  // gate after the baseline message arrives. Wait out `operation_in_progress`
+  // while keeping one idempotency key across uncertain responses.
+  const activeLogin = await wait("active-session login admission", () => resumeAttempt.open());
   const resumedSession = await wait("auto sign-in resumes a working session", async () => {
     const operation = await client.operation("personal", activeLogin.id);
     assert.notEqual(operation.state, "failed");

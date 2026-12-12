@@ -4,34 +4,57 @@
 //! so a receipt never exists without its event.
 use super::*;
 
-/// The data of a saved message's `message.committed` and `message.updated`
-/// events.
-fn event_data(id: &str, message: &AddMessage, origin: &str) -> Value {
-    let direction = if message.outgoing {
-        "outgoing"
-    } else {
-        "incoming"
-    };
-    json!({"messageId":id,"threadId":message.peer,"origin":origin,"direction":direction})
+use crate::{MessageChange, MessageCommittedEvent, MessageDirection, MessageUpdatedEvent};
+
+/// The data of a saved message's `message.committed` event.
+fn committed(id: &str, message: &AddMessage, origin: &str) -> MessageCommittedEvent {
+    MessageCommittedEvent {
+        direction: MessageDirection::of(message.outgoing),
+        message_id: id.to_owned(),
+        origin: origin.to_owned(),
+        thread_id: message.peer.clone(),
+    }
 }
 
-/// Why a saved message changed, sent as `change` in its `message.updated` event.
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum MessageChange {
-    /// An upload notice became the file it announced; the message ID stays.
-    FileUploadCompleted,
-    /// An upload notice was deleted because its file was already saved or was
-    /// recalled first. The message no longer exists.
-    FileUploadRemoved,
+/// The data of a saved message's `message.updated` event.
+fn updated(
+    id: &str,
+    message: &AddMessage,
+    origin: &str,
+    change: Option<MessageChange>,
+) -> MessageUpdatedEvent {
+    MessageUpdatedEvent {
+        change,
+        direction: MessageDirection::of(message.outgoing),
+        message_id: id.to_owned(),
+        origin: origin.to_owned(),
+        thread_id: message.peer.clone(),
+    }
 }
 
-impl MessageChange {
-    /// The event's once-only key for this change of one message.
-    fn event_key(self, id: &str) -> String {
+/// How an upload notice changed, announced by `announce_change`.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum UploadChange {
+    /// The notice became the file it announced.
+    Completed,
+    /// The notice was deleted.
+    Removed,
+}
+
+impl UploadChange {
+    /// The `change` the event reports.
+    fn change(self) -> MessageChange {
         match self {
-            Self::FileUploadCompleted => format!("upload-completed:{id}"),
-            Self::FileUploadRemoved => format!("upload-removed:{id}"),
+            Self::Completed => MessageChange::FileUploadCompleted,
+            Self::Removed => MessageChange::FileUploadRemoved,
+        }
+    }
+
+    /// The event's once-only key for this change of message `id`.
+    fn key(self, id: &str) -> String {
+        match self {
+            Self::Completed => format!("upload-completed:{id}"),
+            Self::Removed => format!("upload-removed:{id}"),
         }
     }
 }
@@ -56,11 +79,10 @@ impl Core {
         id: &str,
     ) -> Result<()> {
         let key = format!("message:{id}");
-        let data = event_data(id, message, step.origin);
-        let kind = "message.committed";
+        let data = committed(id, message, step.origin);
         let (account, receipt) = (step.account, step.receipt);
         let store = &self.store;
-        store.append_event_once_and_put(account, &key, kind, &data, receipt, b"1")?;
+        store.append_event_once_and_put(account, &key, &data, receipt, b"1")?;
         Ok(())
     }
 
@@ -71,20 +93,13 @@ impl Core {
         step: SyncStep<'_>,
         message: &AddMessage,
         id: &str,
-        change: MessageChange,
+        change: UploadChange,
     ) -> Result<()> {
-        let mut data = event_data(id, message, step.origin);
-        data["change"] = serde_json::to_value(change)?;
-        let key = change.event_key(id);
+        let data = updated(id, message, step.origin, Some(change.change()));
+        let key = change.key(id);
         let (account, receipt) = (step.account, step.receipt);
-        self.store.append_event_once_and_put(
-            account,
-            &key,
-            "message.updated",
-            &data,
-            receipt,
-            b"1",
-        )?;
+        self.store
+            .append_event_once_and_put(account, &key, &data, receipt, b"1")?;
         Ok(())
     }
 
@@ -95,13 +110,11 @@ impl Core {
         step: SyncStep<'_>,
         message: &AddMessage,
         id: &str,
-        change: MessageChange,
+        change: UploadChange,
     ) -> Result<()> {
-        let mut data = event_data(id, message, step.origin);
-        data["change"] = serde_json::to_value(change)?;
-        let key = change.event_key(id);
-        self.store
-            .append_event_once(step.account, &key, "message.updated", &data)?;
+        let data = updated(id, message, step.origin, Some(change.change()));
+        let key = change.key(id);
+        self.store.append_event_once(step.account, &key, &data)?;
         Ok(())
     }
 
@@ -138,15 +151,18 @@ impl Core {
         // Otherwise each write keeps its own transaction, in this order: the
         // events, the payment record with its own events, then the receipt.
         if !deferred {
-            let data = event_data(id, message, origin);
             let key = format!("message:{id}");
-            self.store
-                .append_event_once(account, &key, "message.committed", &data)?;
+            let data = committed(id, message, origin);
+            self.store.append_event_once(account, &key, &data)?;
             if voice_updated {
                 let version = crate::media::digest(&message.content);
                 let key = format!("voice-updated:{id}:{version}");
-                self.store
-                    .append_event_once(account, &key, "message.updated", &data)?;
+                // A streaming note can be updated before it ends, or ended by
+                // a cancel; only a complete one is announced as finished.
+                let change = voice_finished(&message.content, &message.peer)
+                    .then_some(MessageChange::VoiceNoteFinished);
+                let data = updated(id, message, origin, change);
+                self.store.append_event_once(account, &key, &data)?;
             }
         }
         if let Some(payment) = payment {
@@ -154,5 +170,35 @@ impl Core {
             self.record_payment_message(account, message, sender, payment, own, receipt, origin)?;
         }
         self.store.put_runtime(account, receipt, b"1")
+    }
+}
+
+/// Whether an incoming voice note is complete: neither still being recorded
+/// (`endflag` 0) nor cancelled.
+fn voice_finished(content: &[u8], peer: &str) -> bool {
+    std::str::from_utf8(content)
+        .ok()
+        .and_then(|text| crate::media::voice::parse_voice_xml(text, Some(peer)))
+        .is_some_and(|voice| voice.end_flag != Some(0) && voice.cancel_flag != Some(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::voice_finished;
+
+    #[test]
+    fn only_a_complete_voice_note_is_finished() {
+        let note =
+            |attrs: &str| format!("<msg><voicemsg voiceformat='4' length='6000' {attrs}/></msg>");
+        // A later chunk of a note still being recorded, and a cancelled one,
+        // update the row but have not finished.
+        assert!(!voice_finished(note("endflag='0'").as_bytes(), "peer"));
+        assert!(!voice_finished(
+            note("endflag='1' cancelflag='1'").as_bytes(),
+            "peer"
+        ));
+        assert!(voice_finished(note("endflag='1'").as_bytes(), "peer"));
+        assert!(voice_finished(note("").as_bytes(), "peer"));
+        assert!(!voice_finished(b"not a voice note", "peer"));
     }
 }

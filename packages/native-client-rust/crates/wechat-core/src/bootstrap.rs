@@ -5,6 +5,45 @@ use wechat_error::codes;
 use wechat_profile::{
     KeyFile, OfficialHomeBootstrap, ProfileLocation, ReadOptions, SavedLoginProjection,
 };
+
+/// Creates a managed account's new official home and returns its location,
+/// database keys and creation report. The daemon always creates it with
+/// [`initialize_managed_home`]; test fixtures may copy a prepared one.
+pub(super) type CreateManagedHome<'a> = &'a dyn Fn(
+    &Path,
+    &OfficialHomeBootstrap,
+    &[u8],
+    &[u8],
+    &SavedLoginProjection<'_>,
+) -> Result<(ProfileLocation, KeyFile, Value)>;
+
+/// Where a managed account's official home goes and the key of its identity
+/// store.
+struct ManagedHome<'a> {
+    path: &'a Path,
+    /// The account directory under `xwechat_files`.
+    directory: &'a str,
+    format_key: &'a [u8],
+}
+
+/// [`wechat_profile::initialize_official_home_with_login`] as a
+/// [`CreateManagedHome`].
+pub(super) fn initialize_managed_home(
+    home: &Path,
+    input: &OfficialHomeBootstrap,
+    password: &[u8],
+    format_key: &[u8],
+    saved_login: &SavedLoginProjection<'_>,
+) -> Result<(ProfileLocation, KeyFile, Value)> {
+    let (location, keys, report) = wechat_profile::initialize_official_home_with_login(
+        home,
+        input,
+        password,
+        format_key,
+        saved_login,
+    )?;
+    Ok((location, keys, serde_json::to_value(report)?))
+}
 impl Core {
     pub fn configure_profile_format_key(&self, key: &[u8]) -> Result<()> {
         if key.len() != 16 {
@@ -52,12 +91,7 @@ impl Core {
                 Err(_) => {
                     self.store
                         .put_runtime(&account.id, "profile-recovery-pending", b"1")?;
-                    self.store.append_event_once(
-                        &account.id,
-                        "profile-recovery-pending",
-                        "profile.recovery-pending",
-                        &json!({"reason":"profile_recovery_requires_attention"}),
-                    )?;
+                    self.count_sync(crate::SyncWork::ProfileRecoveryPending);
                 }
             }
         }
@@ -69,9 +103,10 @@ impl Core {
     /// imported official profiles keep whatever mode their client chose. This
     /// runs from startup recovery, before any worker, reader or projection opens
     /// the profile, and only while the account lock is held. Failures never
-    /// stop the account: they are logged and retried on the next start.
+    /// stop the account: they are counted in `/wx-dev/counts` and retried on
+    /// the next start.
     fn convert_created_profile_to_wal(&self, account: &str) {
-        let result = (|| -> Result<Value> {
+        let result = (|| -> Result<wechat_profile::WalConversionReport> {
             let Some(gate) = self.gate(account)?.try_lock() else {
                 bail!(codes::ACCOUNT_BUSY);
             };
@@ -79,37 +114,19 @@ impl Core {
             let options = self.write_options(account, "managed-wal-conversion")?;
             let report = wechat_profile::convert_profile_to_wal(&location, &keys, &options)?;
             drop(gate);
-            Ok(report.into())
+            Ok(report)
         })();
         match result {
             Ok(report) => {
-                let changed = report["converted"].as_u64().unwrap_or(0) > 0
-                    || report["skipped"].as_array().is_some_and(|s| !s.is_empty());
-                if changed {
-                    // A database that stays skipped (for example, missing) would
-                    // otherwise repeat the same event on every start.
-                    let digest = serde_json::to_vec(&report)
-                        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-                        .unwrap_or_default();
-                    let _ = self.store.append_event_once(
-                        account,
-                        &format!("profile-wal-conversion:{digest}"),
-                        "profile.wal-conversion",
-                        &report,
-                    );
+                if !report.converted.is_empty() {
+                    self.count_sync(crate::SyncWork::ProfileWalConverted);
+                }
+                if !report.skipped.is_empty() {
+                    self.count_sync(crate::SyncWork::ProfileWalConversionSkipped);
                 }
             }
-            Err(error) => {
-                // Events are the daemon's only account log; a no-op pass stays
-                // silent, and each distinct failure reason is recorded once.
-                let reason = error.to_string();
-                let digest = format!("{:x}", Sha256::digest(reason.as_bytes()));
-                let _ = self.store.append_event_once(
-                    account,
-                    &format!("profile-wal-conversion-skipped:{digest}"),
-                    "profile.wal-conversion-skipped",
-                    &json!({"reason":reason}),
-                );
+            Err(_) => {
+                self.count_sync(crate::SyncWork::ProfileWalConversionSkipped);
             }
         }
     }
@@ -117,6 +134,15 @@ impl Core {
         &self,
         account: &str,
         state: &AccountState,
+    ) -> Result<Value> {
+        self.ensure_managed_profile_with(account, state, &initialize_managed_home)
+    }
+    /// `ensure_managed_profile`, creating a missing home with `create`.
+    pub(super) fn ensure_managed_profile_with(
+        &self,
+        account: &str,
+        state: &AccountState,
+        create: CreateManagedHome<'_>,
     ) -> Result<Value> {
         let record = self.store.account(account)?;
         let pending = self.store.runtime(account, "profile-bootstrap")?.is_some();
@@ -155,52 +181,12 @@ impl Core {
         let directory = wechat_profile::official_account_directory(&state.own_username, state.uin)?;
         self.store
             .put_runtime(account, "profile-bootstrap", b"initializing")?;
-        let mut report = None;
-        let (location, keys) = if !self.populated_profile(account)? {
-            let (location, keys, value) = wechat_profile::initialize_official_home_with_login(
-                &record.profile_path,
-                &OfficialHomeBootstrap {
-                    username: state.own_username.clone(),
-                    uin: state.uin,
-                    device_id: state.device.device_id.clone(),
-                    global_values: vec![],
-                },
-                &state.database_password,
-                &format_key,
-                &SavedLoginProjection {
-                    auto_auth_key: &state.auto_auth_key,
-                    cookie: &state.cookie,
-                    key_info: &state.key_info,
-                    auto_login_flag: 3,
-                    pc_account_name: None,
-                    local_device_id64: None,
-                },
-            )?;
-            report = Some(value);
-            (location, keys)
-        } else {
-            // Resume a published bootstrap only after independently checking its
-            // protected account identity. Never replace a partially present tree.
-            let saved =
-                wechat_profile::read_profile_saved_login(&record.profile_path, &format_key, true)?;
-            if saved.identity.username != state.own_username
-                || saved.identity.uin != state.uin
-                || saved.identity.request_device_id()? != state.device.device_id
-            {
-                bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
-            }
-            let location =
-                ProfileLocation::new(record.profile_path.join("xwechat_files").join(&directory))?;
-            let keys = wechat_profile::keys_from_password(
-                location.clone(),
-                &state.database_password,
-                ReadOptions {
-                    stopped_or_consistent_snapshot: true,
-                    ..Default::default()
-                },
-            )?;
-            (location, keys)
+        let home = ManagedHome {
+            path: &record.profile_path,
+            directory: &directory,
+            format_key: &format_key,
         };
+        let (location, keys, report) = self.managed_home(account, &home, state, create)?;
         let keys_path = self
             .store
             .root
@@ -247,6 +233,57 @@ impl Core {
         Ok(
             json!({"state":"created","databases":keys.databases.len(),"encrypted":true,"savedLogin":true,"officialStartupVerified":false,"layout":report}),
         )
+    }
+    /// Create the managed account's official home with `create`, or resume
+    /// one an interrupted bootstrap already published, after independently
+    /// checking its protected account identity. A partially present tree is
+    /// never replaced. Returns the creation report only for a new home.
+    fn managed_home(
+        &self,
+        account: &str,
+        home: &ManagedHome<'_>,
+        state: &AccountState,
+        create: CreateManagedHome<'_>,
+    ) -> Result<(ProfileLocation, KeyFile, Option<Value>)> {
+        if !self.populated_profile(account)? {
+            let (location, keys, report) = create(
+                home.path,
+                &OfficialHomeBootstrap {
+                    username: state.own_username.clone(),
+                    uin: state.uin,
+                    device_id: state.device.device_id.clone(),
+                    global_values: vec![],
+                },
+                &state.database_password,
+                home.format_key,
+                &SavedLoginProjection {
+                    auto_auth_key: &state.auto_auth_key,
+                    cookie: &state.cookie,
+                    key_info: &state.key_info,
+                    auto_login_flag: 3,
+                    pc_account_name: None,
+                    local_device_id64: None,
+                },
+            )?;
+            return Ok((location, keys, Some(report)));
+        }
+        let saved = wechat_profile::read_profile_saved_login(home.path, home.format_key, true)?;
+        if saved.identity.username != state.own_username
+            || saved.identity.uin != state.uin
+            || saved.identity.request_device_id()? != state.device.device_id
+        {
+            bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
+        }
+        let location = ProfileLocation::new(home.path.join("xwechat_files").join(home.directory))?;
+        let keys = wechat_profile::keys_from_password(
+            location.clone(),
+            &state.database_password,
+            ReadOptions {
+                stopped_or_consistent_snapshot: true,
+                ..Default::default()
+            },
+        )?;
+        Ok((location, keys, None))
     }
     pub(super) fn ensure_account_sync_store(
         &self,
@@ -351,13 +388,8 @@ mod tests {
                 .unwrap();
         }
     }
-    fn conversion_events(store: &Store) -> usize {
-        store
-            .events("one", 0, 200)
-            .unwrap()
-            .iter()
-            .filter(|e| e.kind == "profile.wal-conversion")
-            .count()
+    fn wal_count(core: &Core, work: crate::SyncWork) -> u64 {
+        core.sync_counts().get(&work).copied().unwrap_or(0)
     }
 
     async fn created_profile() -> (tempfile::TempDir, Arc<Core>, Arc<Store>) {
@@ -393,7 +425,7 @@ mod tests {
         // Startup recovery runs before workers.
         core.recover_managed_profiles().unwrap();
         assert!(modes(&location, &keys).iter().all(|m| m == "wal"));
-        assert_eq!(conversion_events(&store), 1);
+        assert_eq!(wal_count(&core, crate::SyncWork::ProfileWalConverted), 1);
         let (_, timing) = core
             .read_timed("one", |view| {
                 view.catalog_page("one", "threads", None, &Default::default())
@@ -402,8 +434,9 @@ mod tests {
             .unwrap();
         assert!(timing.parallel);
         core.recover_managed_profiles().unwrap();
-        assert_eq!(conversion_events(&store), 1);
+        assert_eq!(wal_count(&core, crate::SyncWork::ProfileWalConverted), 1);
         assert!(modes(&location, &keys).iter().all(|m| m == "wal"));
+        assert!(store.events("one", 0, 200).unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -452,30 +485,14 @@ mod tests {
         core.recover_managed_profiles().unwrap();
         core.recover_managed_profiles().unwrap();
         assert!(modes(&location, &keys).iter().all(|m| m == "delete"));
-        let skipped = store
-            .runtime_prefix("one", "event:profile-wal-conversion-skipped:", 10)
-            .unwrap();
-        let expected_key = format!(
-            "event:profile-wal-conversion-skipped:{:x}",
-            Sha256::digest(b"account_busy")
-        );
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].0, expected_key);
-        assert!(matches!(
-            wechat_store::runtime_keys::runtime_kind(&skipped[0].0),
-            wechat_store::runtime_keys::RuntimeLookup::Kind(_)
-        ));
         assert_eq!(
-            store
-                .events("one", 0, 200)
-                .unwrap()
-                .iter()
-                .filter(|e| e.kind == "profile.wal-conversion-skipped")
-                .count(),
-            1
+            wal_count(&core, crate::SyncWork::ProfileWalConversionSkipped),
+            2
         );
+        assert!(store.events("one", 0, 200).unwrap().is_empty());
         drop(guard);
         core.recover_managed_profiles().unwrap();
         assert!(modes(&location, &keys).iter().all(|m| m == "wal"));
+        assert_eq!(wal_count(&core, crate::SyncWork::ProfileWalConverted), 1);
     }
 }

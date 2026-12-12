@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use wechat_core::LoopKind;
-use wechat_store::{Database, Label, TransactionKind};
+use wechat_store::{AdmissionCounts, Database, Label, TransactionKind};
 
 const TOKEN: &str = "synthetic-local-token-01234567890123456789";
 
@@ -76,6 +76,8 @@ async fn the_hub_reports_its_counts_to_its_token_and_writes_nothing() {
     // No loop has run: this core started no workers.
     assert_eq!(report.loops, LoopReport::default());
     assert_eq!(report.loops_before, LoopReport::default());
+    // Nor has any sync work.
+    assert!(report.sync.is_empty());
 
     // Every other path reaches the daemon's API, which checks its own token.
     let health = client
@@ -141,8 +143,8 @@ fn transactions_say_whether_they_took_the_write_lock() {
     assert_eq!(report.account_locks, [count("locker", 4)]);
 }
 
-/// The names `scripts/smoke/soak.mjs` reads, with one entry of each kind so
-/// the fields inside an entry are pinned too.
+/// The names `scripts/smoke/soak.mjs` and `simulator.mjs` read, with one
+/// entry of each kind so the fields inside an entry are pinned too.
 #[test]
 fn the_report_keeps_the_field_names_the_soak_reads() {
     let label = Label {
@@ -165,7 +167,15 @@ fn the_report_keeps_the_field_names_the_soak_reads() {
         rows_changed: one.clone(),
         empty_writes: one.clone(),
         rollbacks: one.clone(),
-        abandoned: one,
+        abandoned: one.clone(),
+        fullscan_steps: one.clone(),
+        autoindex_rows: one.clone(),
+        admission: AdmissionCounts {
+            raw_fd_opens: one.clone(),
+            raw_fd_closes_while_open: one.clone(),
+            validation_copies: one.clone(),
+            control_evictions: one,
+        },
     };
     let loops = BTreeMap::from([(LoopKind::EventStream, 1)]);
     let loops = LoopSnapshot {
@@ -180,7 +190,12 @@ fn the_report_keeps_the_field_names_the_soak_reads() {
         running: before,
     };
     let locks = BTreeMap::from([("crates/wechat-core/src/push.rs:174:34", 1)]);
-    let report = CountsReport::new(&before, &store, &locks, &loops);
+    let mut report = CountsReport::new(&before, &store, &locks, &loops);
+    // `scripts/smoke/simulator.mjs` reads the sync batches.
+    report.sync = vec![Count {
+        label: "syncBatch".into(),
+        count: 1,
+    }];
     let report = serde_json::to_value(report).unwrap();
     let entry = json!([{"label": "registry.sqlite outside a store call", "count": 1}]);
     let transaction = json!([{
@@ -189,10 +204,20 @@ fn the_report_keeps_the_field_names_the_soak_reads() {
         "writes": true,
         "count": 1,
     }]);
+    let admission = json!({
+        "rawFdOpens": entry, "rawFdClosesWhileOpen": entry,
+        "validationCopies": entry, "controlEvictions": entry,
+    });
     let store = json!({
         "opens": entry, "snapshotOpens": entry, "closes": entry, "statements": entry,
         "transactions": transaction, "rowsChanged": entry, "emptyWrites": entry,
         "rollbacks": entry, "abandoned": entry,
+        "queries": {
+            "fullscanSteps": entry,
+            "autoindexRows": entry,
+            "executedSql": [],
+        },
+        "admission": admission,
     });
     let lock = json!([{"label": "crates/wechat-core/src/push.rs:174:34", "count": 1}]);
     let stream = json!([{"label": "eventStream", "count": 1}]);
@@ -200,7 +225,8 @@ fn the_report_keeps_the_field_names_the_soak_reads() {
     let worker = json!([{"label": "worker", "count": 2}]);
     let before = json!({"started": worker, "busy": worker, "running": worker});
     let expected = json!({
-        "loopsBefore": before, "store": store, "accountLocks": lock, "loops": loops,
+        "loopsBefore": before, "store": store, "accountLocks": lock,
+        "sync": [{"label": "syncBatch", "count": 1}], "loops": loops,
     });
     assert_eq!(report, expected);
 }

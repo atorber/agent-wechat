@@ -1,6 +1,8 @@
+mod contact_labels_cli;
 mod contact_requests_cli;
 use anyhow::{bail, Context, Result};
 use clap::{Args, FromArgMatches, Parser, Subcommand};
+use contact_requests_cli::{ContactPrivacyOptions, ContactRemarkOptions};
 use serde_json::{json, Value};
 #[cfg(all(unix, test))]
 use std::os::unix::fs::MetadataExt;
@@ -16,19 +18,27 @@ mod cli_help;
 mod client_actions;
 mod media_cli;
 use media_cli::private_media_output;
+mod article_cli;
 mod completions;
 mod config;
 mod connection;
+mod ctrl_c;
 mod daemon;
 mod doctor;
 mod doctor_discovery;
 mod downloads_cli;
 mod events;
+mod favorites_cli;
+mod groups_cli;
+use groups_cli::GroupCommand;
+mod chats_cli;
+use chats_cli::ChatCommand;
 mod feedback;
 mod job_commands;
 use job_commands::{MediaJobAction, MediaJobsCommand, OperationAction};
 mod login;
 mod messages_send_args;
+mod moments_cli;
 mod outcome;
 mod output;
 mod parent_watch;
@@ -42,10 +52,12 @@ mod run_startup;
 mod service;
 mod settings;
 mod stickers_cli;
+mod transfer_commands;
 mod wait;
 use messages_send_args::MessageSendArgs;
 use outcome::{failure, set_exit};
 use output::Output;
+use wait::{wait_operation, wait_operation_checked};
 
 #[derive(Parser)]
 #[command(
@@ -114,6 +126,11 @@ enum Command {
     Stickers {
         #[command(subcommand)]
         command: stickers_cli::StickerCommand,
+    },
+    /// Read saved Favorites and their tags; add chat messages, remove favorites and change tags.
+    Favorites {
+        #[command(subcommand)]
+        command: favorites_cli::FavoriteCommand,
     },
     /// Show the CLI version, build target and API capabilities.
     Version,
@@ -190,6 +207,11 @@ enum Command {
         #[arg(long, default_value_t = 30, conflicts_with = "detach")]
         wait: u64,
     },
+    /// List transfers still waiting for their receiver.
+    Transfers {
+        #[command(subcommand)]
+        command: transfer_commands::TransfersCommand,
+    },
     /// Find chats and change their read state and settings.
     Chats {
         #[command(subcommand)]
@@ -226,7 +248,7 @@ enum Command {
     Contacts {
         #[command(subcommand)]
         command: Option<ContactCommand>,
-        /// Only list contacts whose name or ID contains this text.
+        /// Only list contacts whose name, remark, ID, label, description or name/remark pinyin (full or initials) contains this text.
         #[arg(long)]
         search: Option<String>,
         /// Continue from the next-page cursor of the previous result.
@@ -237,12 +259,18 @@ enum Command {
     Groups {
         #[command(subcommand)]
         command: Option<GroupCommand>,
-        /// Only list groups whose name or ID contains this text.
+        /// Only list groups whose name, remark, ID or name/remark pinyin (full or initials) contains this text.
         #[arg(long)]
         search: Option<String>,
         /// Continue from the next-page cursor of the previous result.
         #[arg(long)]
         cursor: Option<String>,
+    },
+    /// Read the Moments feed, albums, posts and notices, save their photos and
+    /// videos, like or comment on posts, and post and delete your own posts.
+    Moments {
+        #[command(subcommand)]
+        command: moments_cli::MomentsCommand,
     },
     /// Read or send messages and retrieve their attachments.
     Messages {
@@ -389,32 +417,44 @@ enum ContactCommand {
 
     /// Discover a person on WeChat by WeChat ID. Phone lookup is unverified.
     Search {
-        /// Discovery query, distinct from local contacts find.
+        /// Discovery query, distinct from local contacts find. A WeCom person's ID ends in `@openim`.
         query: String,
+        /// Group (`@chatroom`) the WeCom person is a member of, to find them there.
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// List, refresh, create, rename or delete the account's contact labels (tags).
+    Labels {
+        #[command(subcommand)]
+        command: contact_labels_cli::ContactLabelCommand,
     },
     /// Inspect, send, accept or locally delete friend-request conversations.
     Requests {
         #[command(subcommand)]
         command: ContactRequestCommand,
     },
-    /// Change a contact's privacy settings or remark; keep omitted settings.
-    #[command(group(clap::ArgGroup::new("contact_change").args(["chats_only", "hide_my_posts", "hide_their_posts", "remark", "clear_remark"]).required(true).multiple(true)))]
+    /// Change a contact's privacy settings, remark, labels, star or block; keep omitted settings.
+    #[command(group(clap::ArgGroup::new("contact_change").args(["chats_only", "hide_my_posts", "hide_their_posts", "remark", "clear_remark", "labels", "clear_labels", "starred", "blocked"]).required(true).multiple(true)))]
     Set {
         /// Exact existing contact ID.
         id: String,
+        #[command(flatten)]
+        marks: contact_requests_cli::ContactMarkOptions,
         #[command(flatten)]
         privacy: ContactPrivacyOptions,
         #[command(flatten)]
         remark: ContactRemarkOptions,
         #[command(flatten)]
-        options: MutationOptions,
+        labels: contact_labels_cli::ContactLabelOptions,
+        #[command(flatten)]
+        options: SettingOptions,
     },
     /// Remove this account's contact relationship while preserving chat history.
     Remove {
-        /// Exact existing ordinary contact ID.
+        /// Exact existing contact ID, ordinary or WeCom.
         id: String,
         #[command(flatten)]
-        options: MutationOptions,
+        options: SettingOptions,
     },
 
     #[command(flatten)]
@@ -425,29 +465,6 @@ enum ContactCommand {
         #[arg(required = true, num_args = 1..=2)]
         ids: Vec<String>,
     },
-}
-
-#[derive(Args, Clone, Default)]
-struct ContactRemarkOptions {
-    /// Set your private name for this contact; outer spaces are removed. Change privacy in a separate command.
-    #[arg(long, conflicts_with_all = ["clear_remark", "chats_only", "hide_my_posts", "hide_their_posts"])]
-    remark: Option<String>,
-    /// Clear your private name for this contact.
-    #[arg(long, conflicts_with_all = ["chats_only", "hide_my_posts", "hide_their_posts"])]
-    clear_remark: bool,
-}
-
-#[derive(Args, Clone, Copy, Default)]
-struct ContactPrivacyOptions {
-    /// Whether to restrict this relationship to chats (true or false).
-    #[arg(long, action = clap::ArgAction::Set)]
-    chats_only: Option<bool>,
-    /// Whether to hide your posts from this contact (true or false).
-    #[arg(long, action = clap::ArgAction::Set)]
-    hide_my_posts: Option<bool>,
-    /// Whether to hide this contact's posts (true or false).
-    #[arg(long, action = clap::ArgAction::Set)]
-    hide_their_posts: Option<bool>,
 }
 
 #[derive(Subcommand)]
@@ -509,7 +526,7 @@ enum ContactRequestCommand {
         #[arg(long)]
         expected_version: String,
         #[command(flatten)]
-        options: MutationOptions,
+        options: SettingOptions,
     },
 }
 
@@ -537,9 +554,9 @@ enum CatalogCommand {
         /// ID of the contact or group, from the matching list command.
         id: String,
     },
-    /// Find saved entries matching a name or ID.
+    /// Find saved entries matching a name, remark, pinyin or ID; contacts also match label names and description.
     Find {
-        /// Name or ID text to search for.
+        /// Text to search for: a name, remark, pinyin (full or initials) or ID.
         query: String,
     },
     /// Refresh one entry from WeChat.
@@ -568,77 +585,6 @@ enum CatalogCommand {
         wait: u64,
     },
 }
-#[derive(Subcommand)]
-enum ChatCommand {
-    /// Pin an ordinary direct chat or group to the top of the thread list.
-    Pin {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Unpin an ordinary direct chat or group.
-    Unpin {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Mute a direct chat or group.
-    Mute {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Unmute a direct chat or group.
-    Unmute {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// List chats with optional pagination and kind filtering.
-    List {
-        /// Return at most this many items.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Continue from the next-page cursor of the previous result.
-        #[arg(long)]
-        cursor: Option<String>,
-        /// Only list chats of this kind: direct, group or system.
-        #[arg(long)]
-        kind: Option<String>,
-    },
-    /// Show one chat and its current read-state version.
-    Get {
-        /// Chat ID from wx chats list.
-        id: String,
-    },
-    /// Find chats matching a name or ID.
-    Find {
-        /// Name or ID text to search for.
-        query: String,
-        /// Only find chats of this kind: direct, group or system.
-        #[arg(long)]
-        kind: Option<String>,
-    },
-    /// Mark the whole chat read using its current read-state version.
-    Read {
-        /// Chat ID from wx chats list.
-        id: String,
-        /// Read-state version from wx chats get; refused if the chat changed since.
-        #[arg(long)]
-        expected_version: String,
-    },
-    /// Retained for compatibility; opening a native GUI is unsupported.
-    #[command(hide = true)]
-    Open {
-        /// Chat ID from wx chats list.
-        id: String,
-    },
-}
-
 #[derive(Args)]
 struct MutationOptions {
     /// Reuse this key when retrying so the daemon applies the request only once.
@@ -651,71 +597,16 @@ struct MutationOptions {
     #[arg(long, default_value_t = 30, conflicts_with = "detach")]
     wait: u64,
 }
-#[derive(Subcommand)]
-enum GroupCommand {
-    /// List saved entries with optional pagination.
-    List {
-        /// Return at most this many items.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Continue from the next-page cursor of the previous result.
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-
-    #[command(flatten)]
-    Catalog(CatalogCommand),
-    /// Fetch the member roster for a known group ID live from WeChat without saving it.
-    Lookup {
-        /// Group ID, ending in @chatroom, to fetch the member roster for.
-        room: String,
-        /// Roster version to request from WeChat; the reply shows the current version.
-        #[arg(long, default_value_t = 0)]
-        version: u32,
-    },
-    /// Create a group with two to forty initial members.
-    Create {
-        /// Contact IDs of the initial members, from wx contacts list; two to forty.
-        #[arg(required = true, num_args = 2..=40)]
-        members: Vec<String>,
-        /// Shared name for the new group.
-        #[arg(long)]
-        name: Option<String>,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Change a group's shared name.
-    Rename {
-        /// Group ID from wx groups list.
-        id: String,
-        /// New shared name for the group.
-        name: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Leave a group while retaining local history.
-    Leave {
-        /// Group ID from wx groups list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Change your display name in a group.
-    MyName {
-        /// Group ID from wx groups list.
-        id: String,
-        /// Your new display name in this group.
-        display_name: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Clear a group's announcement when permitted.
-    ClearAnnouncement {
-        /// Group ID from wx groups list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
+/// Options for a change that sets a value. Repeating it leaves the same
+/// result, so it takes no idempotency key: run the command again to retry.
+#[derive(Args)]
+struct SettingOptions {
+    /// Return as soon as the work is queued instead of waiting for it.
+    #[arg(long)]
+    detach: bool,
+    /// Seconds to wait for completion; the work keeps running after the wait ends.
+    #[arg(long, default_value_t = 30, conflicts_with = "detach")]
+    wait: u64,
 }
 #[derive(Subcommand)]
 enum MemberCommand {
@@ -911,6 +802,9 @@ enum MessageCommand {
         #[arg(long, default_value_t = 30, conflicts_with = "detach")]
         wait: u64,
     },
+    /// Accept or send back a transfer you received.
+    #[command(subcommand)]
+    Transfer(transfer_commands::TransferCommand),
     /// Stream message events, optionally saving a resume cursor.
     Watch {
         /// Start after this event cursor, such as the last one you processed. Without it, the watch resumes from --cursor-file or starts from the newest event.
@@ -973,7 +867,12 @@ enum MessageCommand {
         /// Message ID from wx messages list, checked to belong to the chat.
         id: Option<String>,
     },
-    /// Send text, a URL share, a contact card, an image, a file, a video, a voice note, a Group Note entry or a pat.
+    /// Print the Official Account article a message links to, as Markdown. The daemon fetches the page with the account's web session; only mp.weixin.qq.com links are read.
+    Article {
+        /// Message ID from wx messages list (the id field).
+        id: String,
+    },
+    /// Send text, a URL share, a music card, a contact card, an image, a file, a video, a voice note, a Group Note entry or a pat.
     Send(Box<MessageSendArgs>),
     /// Forward one or more stored messages to a chat, individually or combined into a chat-history record.
     Forward {
@@ -1301,12 +1200,8 @@ async fn main() {
     }
     std::process::exit(outcome::exit());
 }
-async fn shutdown(core: Arc<Core>, parent: Option<parent_watch::ParentWatch>) {
-    async fn requested(core: &Core) {
-        while !core.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
+/// Waits for a signal to stop the daemon, or for the process that started it to exit.
+async fn stop_requested(parent: Option<parent_watch::ParentWatch>) {
     // A parent that exits during startup is noticed once the daemon is ready,
     // because the watch keeps reporting the exit.
     async fn orphaned(parent: Option<parent_watch::ParentWatch>) {
@@ -1321,11 +1216,10 @@ async fn shutdown(core: Arc<Core>, parent: Option<parent_watch::ParentWatch>) {
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("signal registration");
-        tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{}, _=requested(&core)=>{}, _=orphaned(parent)=>{} }
+        tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{}, _=orphaned(parent)=>{} }
     }
     #[cfg(windows)]
-    tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=requested(&core)=>{}, _=orphaned(parent)=>{} }
-    core.shutdown_gracefully().await;
+    tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=orphaned(parent)=>{} }
 }
 
 struct AutoStart {
@@ -1645,22 +1539,7 @@ impl Remote {
                 return Box::pin(retry).await;
             }
             let error_code = error["error"]["code"].as_str().unwrap_or("request_failed");
-            let exit = if code.as_u16() == 401 || code.as_u16() == 403 {
-                4
-            } else if matches!(
-                error_code,
-                "auth_required"
-                    | "needs_login"
-                    | "not_authenticated"
-                    | "saved_device_unavailable"
-                    | "upstream_unavailable"
-            ) {
-                5
-            } else if code.is_client_error() {
-                9
-            } else {
-                3
-            };
+            let exit = outcome::daemon_failure_exit(code.as_u16(), error_code);
             return Err(failure(
                 exit,
                 error_code,
@@ -1870,122 +1749,39 @@ async fn serve(
     } else {
         None
     };
-    let store = Arc::new(wechat_store::Store::open(&config.data_dir)?);
     let token = match supplied {
         Some(token) => token,
         None => wechat_api::provision_token(&config.token_file, !config.token_explicit)?,
     };
-    let core = Core::new(store.clone(), config.storage_key_file.as_deref())?;
-    if let Some(path) = &config.profile_format_key_file {
-        core.configure_profile_format_key(&private_input(path, 16)?)?;
+    let mut options = wechat_hub::Options::new(&config.data_dir)
+        .listen(config.listen)
+        .token(token);
+    if let Some(path) = &config.storage_key_file {
+        options = options.storage_key_file(path);
     }
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let network = if let Some(address) = config.network_listen {
+    if let Some(path) = &config.profile_format_key_file {
+        let key: [u8; 16] = private_input(path, 16)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid profile format key"))?;
+        options = options.profile_format_key(key);
+    }
+    if let Some(address) = config.network_listen {
         let certificate = private_input(config.tls_cert_file.as_deref().unwrap(), 64 * 1024)?;
         let key = private_input(config.tls_key_file.as_deref().unwrap(), 64 * 1024)?;
-        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(certificate, key).await?;
-        let socket = std::net::TcpListener::bind(address)?;
-        socket.set_nonblocking(true)?;
-        Some((socket, tls))
-    } else {
-        None
-    };
-    core.start_workers()?;
-    let listen = listener.local_addr()?;
+        options = options.network_listener(address, certificate, key);
+    }
+    let hub = wechat_hub::start(options).await?;
+    let listen = hub.address();
     if json {
         eprintln!(
             "{}",
-            json!({"state":"ready","listen":listen.to_string(),"serverId":store.server_id,"nativeLogin":true})
+            json!({"state":"ready","listen":listen.to_string(),"serverId":hub.server_id(),"nativeLogin":true})
         );
     } else {
-        eprintln!("Daemon ready on {listen} (server ID {}).", store.server_id);
+        eprintln!("Daemon ready on {listen} (server ID {}).", hub.server_id());
     }
-    let router = wechat_api::router(core.clone(), &token);
-    let local = axum::serve(listener, router.clone())
-        .with_graceful_shutdown(shutdown(core.clone(), parent));
-    let serve_result: Result<()> = async {
-        if let Some((socket, tls)) = network {
-            let handle = axum_server::Handle::new();
-            let stop_handle = handle.clone();
-            let stopping = core.clone();
-            let watcher = tokio::spawn(async move {
-                while !stopping.stopping.load(std::sync::atomic::Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                stop_handle.graceful_shutdown(Some(Duration::from_secs(30)));
-            });
-            let tls_server = axum_server::tls_rustls::from_tcp_rustls(socket, tls)?
-                .handle(handle)
-                .serve(router.into_make_service());
-            let result = tokio::try_join!(async { local.await }, tls_server);
-            watcher.abort();
-            result?;
-        } else {
-            local.await?;
-        }
-        Ok(())
-    }
-    .await;
-    core.shutdown();
-    let close_result = store.close();
-    serve_result?;
-    close_result?;
-    Ok(())
-}
-async fn wait_operation(r: &Remote, op: Value, wait: u64) -> Result<Value> {
-    wait_operation_checked(r, op, wait, |_| Ok(())).await
-}
-async fn wait_operation_checked(
-    r: &Remote,
-    mut op: Value,
-    wait: u64,
-    validate: impl Fn(&Value) -> Result<()>,
-) -> Result<Value> {
-    validate(&op)?;
-    if wait == 0 {
-        return Ok(op);
-    }
-    if wait > 900 {
-        bail!("wait must be at most900seconds");
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(wait);
-    while matches!(
-        op["state"].as_str(),
-        Some(
-            "queued"
-                | "running"
-                | "starting"
-                | "submitting"
-                | "resuming"
-                | "awaiting_scan"
-                | "awaiting_approval"
-                | "authenticating"
-        )
-    ) {
-        if std::time::Instant::now() >= deadline {
-            op["clientWaitExpired"] = json!(true);
-            return Ok(op);
-        }
-        let id = op["id"]
-            .as_str()
-            .context("operation identity missing")?
-            .to_string();
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let next = tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);op["clientInterrupted"]=json!(true);return Ok(op);},next=tokio::time::timeout(remaining,async{tokio::time::sleep(Duration::from_millis(250)).await;r.get(&r.path(&format!("account-operations/{}",encode(&id)))?).await})=>next};
-        match next {
-            Ok(result) => {
-                op = result.with_context(|| {
-                    format!("operation {id} remains owned by the daemon; inspect its status")
-                })?;
-                validate(&op)?;
-            }
-            Err(_) => {
-                op["clientWaitExpired"] = json!(true);
-                return Ok(op);
-            }
-        }
-    }
-    Ok(op)
+    tokio::select! { _=stop_requested(parent)=>{}, _=hub.stopped()=>{} }
+    hub.shutdown().await
 }
 
 fn offline(

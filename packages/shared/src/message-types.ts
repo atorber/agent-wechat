@@ -1,4 +1,4 @@
-import type { NativeMessage } from "./native.generated.js";
+import type { MessageChange, NativeMessage } from "./native.generated.js";
 
 /** Named WeChat message `type` codes shared across UI and SDK helpers. */
 export const WECHAT_MESSAGE_TYPE = {
@@ -67,10 +67,38 @@ export function isDownloadableMessage(message: Pick<NativeMessage, "type" | "rec
   return !isSystemMessageType(message.type);
 }
 
+/**
+ * Whether a stored chat message can be saved to Favorites via `POST /favorites`.
+ * Matches the backend's 5 supported kinds (non-empty text, link, location, image, video)
+ * for non-recalled messages that WeChat has assigned a positive server ID.
+ */
+export function isFavoritableMessage(message: Pick<NativeMessage, "type" | "appMessageType" | "body" | "recall" | "serverId">): boolean {
+  if (message.recall) return false;
+  if (!message.serverId || !/^[1-9]\d*$/.test(message.serverId)) return false;
+  switch (message.type) {
+    case WECHAT_MESSAGE_TYPE.TEXT:
+      return typeof message.body === "string" && message.body.length > 0;
+    case WECHAT_MESSAGE_TYPE.APP:
+      return message.appMessageType === WECHAT_APP_SUBTYPE.LINK;
+    case WECHAT_MESSAGE_TYPE.LOCATION:
+    case WECHAT_MESSAGE_TYPE.IMAGE:
+    case WECHAT_MESSAGE_TYPE.VIDEO:
+      return true;
+    default:
+      return false;
+  }
+}
+
 /** Why a saved message changed, sent as `change` in the data of a `message.updated` event. */
 export const NATIVE_MESSAGE_CHANGE = {
   /** An upload notice became the file it announced; the message ID stays the same. */
   FILE_UPLOAD_COMPLETED: "file_upload_completed",
   /** An upload notice was deleted because its file was already saved or recalled; the message no longer exists. */
   FILE_UPLOAD_REMOVED: "file_upload_removed",
-} as const;
+  /** A transfer or red packet changed status, such as accepted, refused or expired. */
+  PAYMENT_STATUS_CHANGED: "payment_status_changed",
+  /** A voice note that was still being recorded finished. */
+  VOICE_NOTE_FINISHED: "voice_note_finished",
+  /** A forwarded chat history's full content was fetched and saved. */
+  CHAT_HISTORY_EXPANDED: "chat_history_expanded",
+} as const satisfies Record<string, MessageChange>;

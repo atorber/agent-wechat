@@ -27,6 +27,11 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 use wechat_store::{DatabaseInspection, WalInspection};
+#[path = "doctor_storage.rs"]
+mod storage;
+#[path = "doctor_trim.rs"]
+mod trim;
+pub(crate) use trim::AccountTrimEntry;
 
 const TROUBLESHOOTING_DAEMON_URL: &str =
     "https://thisnick.github.io/agent-wechat/reference/troubleshooting/#starting-the-daemon";
@@ -34,7 +39,6 @@ const DOCKER_HINT: &str =
     "For daemons running in Docker, run `docker exec <container> wx daemon doctor`.";
 const WARN_FREE_BYTES: u64 = 256 * 1024 * 1024;
 const FAIL_FREE_BYTES: u64 = 32 * 1024 * 1024;
-const WARN_CONTROL_BYTES: i64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +134,10 @@ pub(crate) struct OtherDaemonEntry {
     pub(crate) checks: Option<Vec<Check>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bug_report: Option<BugReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) store_trims: Vec<AccountTrimEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fix: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,6 +208,10 @@ pub(crate) struct DoctorReport {
     pub(crate) docker_hint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bug_report: Option<BugReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) store_trims: Vec<AccountTrimEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fix: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -328,7 +340,7 @@ pub(crate) async fn diagnose(
         official_profiles_by_dir.insert(target_dir.clone(), target_profiles);
     }
 
-    let (target_summary, mut checks, bug_report) = inspect_folder(
+    let (target_summary, mut checks, bug_report, store_trims) = inspect_folder(
         &config,
         source,
         config_error.as_deref(),
@@ -359,7 +371,7 @@ pub(crate) async fn diagnose(
         if item_dir == target_dir {
             continue;
         }
-        let (other_checks, other_bug_report) = if options.all {
+        let (other_checks, other_bug_report, other_trims) = if options.all {
             let other_cfg = ServerConfig {
                 schema_version: 1,
                 config_file: item
@@ -382,7 +394,7 @@ pub(crate) async fn diagnose(
                 tls_cert_file: None,
                 tls_key_file: None,
             };
-            let (_, cs, br) = inspect_folder(
+            let (_, cs, br, trims) = inspect_folder(
                 &other_cfg,
                 DataDirSource::Default,
                 None,
@@ -395,9 +407,9 @@ pub(crate) async fn diagnose(
                 options.fix,
             )
             .await;
-            (Some(cs), br)
+            (Some(cs), br, trims)
         } else {
-            (None, None)
+            (None, None, Vec::new())
         };
         others.push(OtherDaemonEntry {
             owner: item.owner,
@@ -407,6 +419,8 @@ pub(crate) async fn diagnose(
             pid: item.pid,
             checks: other_checks,
             bug_report: other_bug_report,
+            store_trims: other_trims,
+            fix: options.fix,
         });
     }
 
@@ -416,6 +430,8 @@ pub(crate) async fn diagnose(
         others,
         docker_hint: DOCKER_HINT.into(),
         bug_report,
+        store_trims,
+        fix: options.fix,
     })
 }
 
@@ -432,7 +448,12 @@ async fn inspect_folder(
     discovered: &[DiscoveredDaemon],
     official_profiles_by_dir: &BTreeMap<PathBuf, Vec<PathBuf>>,
     fix: bool,
-) -> (TargetSummary, Vec<Check>, Option<BugReport>) {
+) -> (
+    TargetSummary,
+    Vec<Check>,
+    Option<BugReport>,
+    Vec<AccountTrimEntry>,
+) {
     let raw_data_dir = &config.data_dir;
     let raw_data_dir_meta = fs::symlink_metadata(raw_data_dir);
     let data_dir = canonical_or_original(raw_data_dir);
@@ -440,6 +461,7 @@ async fn inspect_folder(
     let mut db_reports = Vec::new();
     let mut unrecognized_errors = Vec::new();
     let mut need_bug_report = false;
+    let mut store_trims = Vec::new();
 
     // 1. Server configuration check
     if let Some(err) = config_error {
@@ -594,6 +616,11 @@ async fn inspect_folder(
         }
     };
 
+    let data_dir_ok = checks
+        .last()
+        .is_some_and(|c| c.id == "data_dir" && c.status == CheckStatus::Ok);
+    let config_ok = config_error.is_none();
+
     // 3. Token file owner, permissions & format (never prints token value)
     checks.push(check_token_file(
         &active_token_file,
@@ -604,11 +631,11 @@ async fn inspect_folder(
 
     // 4. Process record (`daemon/process.json`)
     check_process_record(
-        &data_dir,
+        raw_data_dir,
         &process_record_res,
         daemon_running,
         daemon_pid,
-        fix,
+        fix && !daemon_running && config_ok && data_dir_ok,
         &mut checks,
     );
 
@@ -684,6 +711,10 @@ async fn inspect_folder(
     let mut registered_accounts = Vec::new();
     let mut redaction_account_ids: BTreeSet<String> = BTreeSet::new();
     let registry_path = data_dir.join("registry.sqlite");
+    let mut registry_ok = false;
+    let mut registered_ids = BTreeSet::new();
+    let mut account_ids = BTreeSet::new();
+    let mut healthy_account_ids = BTreeSet::new();
     if data_dir_exists {
         let reg_inspect = wechat_store::inspect_database_readonly(
             &registry_path,
@@ -704,6 +735,7 @@ async fn inspect_folder(
         if let Some(rep) = redacted {
             db_reports.push(rep);
         }
+        registry_ok = check.status == CheckStatus::Ok;
         checks.push(check);
 
         // Read registered accounts strictly read-only (`immutable=1`) if registry header is valid.
@@ -716,8 +748,8 @@ async fn inspect_folder(
         // Collect all account IDs from both filesystem (`accounts/*`) and registry.
         // Every non-dot folder name under `accounts/` is added to `redaction_account_ids`
         // so WAL-only or unreadable-registry accounts are still scrubbed from bug reports.
-        let mut account_ids: BTreeSet<String> =
-            registered_accounts.iter().map(|a| a.id.clone()).collect();
+        registered_ids = registered_accounts.iter().map(|a| a.id.clone()).collect();
+        account_ids = registered_ids.clone();
         redaction_account_ids.extend(account_ids.iter().cloned());
         let accounts_root = data_dir.join("accounts");
         if let Ok(entries) = fs::read_dir(&accounts_root) {
@@ -751,6 +783,9 @@ async fn inspect_folder(
                 &inspect,
                 daemon_running,
             );
+            if check.status == CheckStatus::Ok && inspect.exists && inspect.valid_sqlite_header {
+                healthy_account_ids.insert(account_id.clone());
+            }
             if is_problem {
                 need_bug_report = true;
             }
@@ -760,6 +795,23 @@ async fn inspect_folder(
             checks.push(check);
         }
     }
+    trim::run_folder_trim(
+        raw_data_dir,
+        data_dir_exists,
+        config_ok,
+        data_dir_ok,
+        config.storage_key_file.as_deref(),
+        daemon_running,
+        daemon_pid,
+        daemon_owner,
+        fix,
+        registry_ok,
+        &account_ids,
+        &registered_ids,
+        &healthy_account_ids,
+        &mut checks,
+        &mut store_trims,
+    );
 
     // 8. Disk space, inodes & filesystem type
     let fs_report = inspect_filesystem(&data_dir);
@@ -831,7 +883,7 @@ async fn inspect_folder(
         None
     };
 
-    (target_summary, checks, bug_report)
+    (target_summary, checks, bug_report, store_trims)
 }
 
 fn check_private_path(path: &Path, id: &str, label: &str, expect_dir: bool) -> Check {
@@ -2577,7 +2629,7 @@ async fn check_running_daemon(
         let storage_path = format!("v1/accounts/{}/storage", crate::encode(id));
         match tokio::time::timeout(Duration::from_secs(3), remote.get(&storage_path)).await {
             Ok(Ok(usage)) => {
-                evaluate_live_storage(id, &usage, checks);
+                storage::evaluate_live_storage(id, &usage, checks);
             }
             Ok(Err(err)) => {
                 let err_text = err.to_string();
@@ -2618,66 +2670,6 @@ async fn check_running_daemon(
     }
 }
 
-fn evaluate_live_storage(account_id: &str, usage: &Value, checks: &mut Vec<Check>) {
-    let file_bytes = usage["fileBytes"].as_i64().unwrap_or(0);
-    let free_bytes = usage["freeBytes"].as_i64().unwrap_or(0);
-    let unresolved = &usage["unresolved"];
-    let blocked = unresolved["syncBatchesBlocked"].as_i64().unwrap_or(0);
-    let sends_review = unresolved["sendsNeedReview"].as_i64().unwrap_or(0);
-    let media_review = unresolved["mediaJobsNeedReview"].as_i64().unwrap_or(0);
-    let group_review = unresolved["groupMutationsNeedReview"].as_i64().unwrap_or(0);
-    let contact_review = unresolved["contactMutationsNeedReview"]
-        .as_i64()
-        .unwrap_or(0);
-    let recall_review = unresolved["recallsNeedReview"].as_i64().unwrap_or(0);
-    let total_review = sends_review + media_review + group_review + contact_review + recall_review;
-
-    let mut warnings = Vec::new();
-    let mut next = Vec::new();
-    if file_bytes >= WARN_CONTROL_BYTES {
-        warnings.push(format!(
-            "control.sqlite is large ({}, {} reclaimable free pages)",
-            format_bytes(file_bytes.max(0) as u64),
-            format_bytes(free_bytes.max(0) as u64)
-        ));
-        next.push(format!(
-            "Inspect table sizes with `wx --account {account_id} store usage` while stopped."
-        ));
-    }
-    if blocked > 0 {
-        warnings.push(format!("{blocked} blocked sync batch(es)"));
-        next.push(format!(
-            "Inspect blocked controls with `wx --account {account_id} store usage` or upgrade wx."
-        ));
-    }
-    if total_review > 0 {
-        warnings.push(format!(
-            "{total_review} item(s) in needs_review (sends: {sends_review}, media jobs: {media_review}, groups: {group_review}, contacts: {contact_review}, recalls: {recall_review})"
-        ));
-        next.push("Check the chat on your phone before retrying any needs_review send.".into());
-    }
-
-    if !warnings.is_empty() {
-        checks.push(Check::warn(
-            format!("account.{account_id}.storage"),
-            format!(
-                "Account {account_id} control.sqlite ({}): {}",
-                format_bytes(file_bytes.max(0) as u64),
-                warnings.join("; ")
-            ),
-            Some(next.join(" ")),
-        ));
-    } else {
-        checks.push(Check::ok(
-            format!("account.{account_id}.storage"),
-            format!(
-                "Account {account_id} control.sqlite {}, 0 blocked sync batches, 0 needs_review items",
-                format_bytes(file_bytes.max(0) as u64)
-            ),
-        ));
-    }
-}
-
 fn format_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
@@ -2709,6 +2701,8 @@ pub(crate) fn format_human(report: &DoctorReport) -> String {
                 .daemon_pid
                 .map_or(String::new(), |p| format!(", PID {p}"))
         )
+    } else if report.fix {
+        "stopped (--fix)".into()
     } else {
         "stopped (read-only check)".into()
     };
@@ -2727,6 +2721,7 @@ pub(crate) fn format_human(report: &DoctorReport) -> String {
     let _ = writeln!(out);
 
     render_checks_table(&mut out, &report.checks);
+    trim::render_store_trims(&mut out, &report.store_trims);
 
     if !report.others.is_empty() {
         let _ = writeln!(out);
@@ -2753,6 +2748,7 @@ pub(crate) fn format_human(report: &DoctorReport) -> String {
                     other.data_dir.display()
                 );
                 render_checks_table(&mut out, checks);
+                trim::render_store_trims(&mut out, &other.store_trims);
             }
             if let Some(br) = &other.bug_report {
                 render_bug_report(&mut out, br);

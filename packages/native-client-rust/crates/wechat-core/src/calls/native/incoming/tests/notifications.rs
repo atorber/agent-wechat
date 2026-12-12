@@ -66,7 +66,7 @@ impl Fixture {
     }
     pub(super) fn stage(&self, cancel: bool, member: u32) {
         self.core
-            .commit_sync_batch("one", self.batch(cancel, member), "synthetic", "synthetic")
+            .commit_sync_batch("one", self.batch(cancel, member))
             .unwrap();
     }
     /// The notification `after_sync_staged` builds from `batch(cancel, member)`,
@@ -75,7 +75,7 @@ impl Fixture {
         let batch = self.batch(cancel, member);
         let raw = batch.commands[0].payload.clone();
         let message = wechat_protocol::wire::decode_add_message(&raw, OWN).unwrap();
-        let control = crate::calls::incoming::decode_system_control(&message)
+        let control = wechat_protocol::calls::system_message::decode_system_control(&message)
             .unwrap()
             .unwrap();
         let kind = if cancel { "cancel" } else { "invite" };

@@ -131,7 +131,7 @@ fn parse_i32_text(raw: &str) -> Option<i32> {
     raw.trim().parse::<i32>().ok()
 }
 
-fn parse_xml_bounded(xml: &str, max_bytes: usize) -> Option<roxmltree::Document<'_>> {
+pub(crate) fn parse_xml_bounded(xml: &str, max_bytes: usize) -> Option<roxmltree::Document<'_>> {
     if xml.len() > max_bytes {
         return None;
     }
@@ -170,8 +170,8 @@ fn map_call_media(raw: Option<&str>) -> CallMedia {
 
 fn map_wording_type(code: u32) -> CallOutcome {
     match code {
-        0x0 | 0x1000 => CallOutcome::Connected,
-        0x1100 => CallOutcome::NotConnected,
+        0x0 | 0x1000 => CallOutcome::NotConnected,
+        0x1100 => CallOutcome::UnsupportedByPeer,
         0x1200 => CallOutcome::Canceled,
         0x1201 => CallOutcome::CanceledByPeer,
         0x1300 => CallOutcome::Declined,
@@ -182,13 +182,15 @@ fn map_wording_type(code: u32) -> CallOutcome {
         0x1501 => CallOutcome::NotAnsweredByPeer,
         0x1600 => CallOutcome::AnsweredElsewhere,
         0x2000 | 0x2001 => CallOutcome::Ended,
-        0x3000 | 0x3001 => CallOutcome::UnsupportedByPeer,
-        0x10000 => CallOutcome::DeclinedElsewhere,
+        0x3000 => CallOutcome::DeclinedElsewhere,
+        0x3001 => CallOutcome::AnsweredElsewhere,
+        // The bubble shows "Duration" and the call's length.
+        0x10000 => CallOutcome::Connected,
         _ => CallOutcome::Unknown,
     }
 }
 
-fn strip_xml_prolog(content: &str) -> &str {
+pub(crate) fn strip_xml_prolog(content: &str) -> &str {
     let trimmed = content.trim();
     if let Some(rest) = trimmed.strip_prefix("<?xml") {
         if let Some(end) = rest.find("?>") {
@@ -534,7 +536,10 @@ pub(crate) fn is_supported_quoted_subtype(subtype: i32) -> bool {
         || subtype == crate::group_notes::SUBTYPE
 }
 
+/// `content` is the message XML that `app` was parsed from; the Channels card reader in
+/// `wechat-protocol` reads it again rather than taking a `roxmltree` node.
 pub(crate) fn parse_extended_app_message(
+    content: &str,
     app: roxmltree::Node<'_, '_>,
     subtype: i32,
     title: Option<&str>,
@@ -546,7 +551,7 @@ pub(crate) fn parse_extended_app_message(
         24 => parse_note_summary(app, title),
         33 | 36 => parse_mini_program_summary(app, subtype, title),
         crate::contact_cards::CHANNELS_CARD_SUBTYPE => {
-            crate::contact_cards::parse_channels_card(app).map(|card| card.summary)
+            crate::contact_cards::parse_channels_card(content).map(|card| card.summary)
         }
         crate::group_notes::SUBTYPE => crate::group_notes::parse(app, title),
         63 => parse_channels_live_summary(app),
@@ -680,9 +685,9 @@ mod tests {
         );
 
         for (code, expected) in [
-            (0x0, CallOutcome::Connected),
-            (0x1000, CallOutcome::Connected),
-            (0x1100, CallOutcome::NotConnected),
+            (0x0, CallOutcome::NotConnected),
+            (0x1000, CallOutcome::NotConnected),
+            (0x1100, CallOutcome::UnsupportedByPeer),
             (0x1200, CallOutcome::Canceled),
             (0x1201, CallOutcome::CanceledByPeer),
             (0x1300, CallOutcome::Declined),
@@ -693,8 +698,9 @@ mod tests {
             (0x1501, CallOutcome::NotAnsweredByPeer),
             (0x1600, CallOutcome::AnsweredElsewhere),
             (0x2000, CallOutcome::Ended),
-            (0x3001, CallOutcome::UnsupportedByPeer),
-            (0x10000, CallOutcome::DeclinedElsewhere),
+            (0x3000, CallOutcome::DeclinedElsewhere),
+            (0x3001, CallOutcome::AnsweredElsewhere),
+            (0x10000, CallOutcome::Connected),
         ] {
             let xml = format!(
                 "<voipinvitemsg><invitetype>0</invitetype></voipinvitemsg><voiplocalinfo><wording_type>{code}</wording_type><duration>45</duration></voiplocalinfo>"

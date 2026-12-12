@@ -1,6 +1,6 @@
 ---
 title: Read and follow chats
-description: List and search chats and messages, pin chats, follow new messages as they arrive, and mark chats read.
+description: List and search chats and messages, read shared articles, pin and fold chats, follow new messages as they arrive, mark chats read, read and organize your Favorites, and read Moments and their notices.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -25,7 +25,7 @@ Read your chats from the CLI or the HTTP API. Add `--json` to a `wx` command whe
 
    If another page is available, the output shows a cursor. Pass it with `--cursor CURSOR`.
 
-2. Read one chat, including its muted and pinned settings:
+2. Read one chat, including its muted, pinned and folded settings:
 
    ```bash
    wx chats get CHAT_ID
@@ -42,7 +42,7 @@ Read your chats from the CLI or the HTTP API. Add `--json` to a `wx` command whe
 </TabItem>
 <TabItem label="HTTP API">
 
-1. List chats. Each item includes `muted`, `pinned` and a `lastMessage` preview:
+1. List chats. Each item includes `muted`, `pinned`, `folded` and a `lastMessage` preview:
 
    ```bash
    curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/threads?limit=20"
@@ -88,17 +88,68 @@ curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/messages?query=inv
 
 Search ignores letter case, and every word must match, so `invoice march` finds messages containing both words.
 
+## Read a shared article
+
+When a message carries a link to an Official Account article (`mp.weixin.qq.com`), you can read the article itself: in the app, or as Markdown from the CLI and the API.
+
+<Tabs syncKey="client">
+<TabItem label="App">
+
+Select **Read** under the article's card. The article opens in the app with its title, account, author and publish time. **Open original** opens the page in your browser, as clicking the card does.
+
+</TabItem>
+<TabItem label="CLI">
+
+Use the message ID from `wx messages list --json`.
+
+```bash
+wx messages article MESSAGE_ID
+```
+
+```text
+# Weekend opening hours
+
+Book Club News · 2026-01-01T00:00:00+00:00
+
+We are open on **Saturday** from 10:00.
+
+![](https://mmbiz.qpic.cn/…)
+```
+
+Add `--json` for the title, author, account name, publish time and Markdown as separate fields.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/messages/MESSAGE_ID/article"
+```
+
+The response has `url` (the link as the message carries it), `title`, `markdown`, and `author`, `accountName` and `publishedAt` when the page gives them. The token needs `read` scope.
+
+</TabItem>
+</Tabs>
+
+The daemon opens the page the way WeChat does, signed in as your account, and reads it without running any scripts. Text, headings, lists, quotes, code, simple tables and links are kept; pictures appear as image links; videos, audio and Mini Program cards are left out. Nothing is saved, so each request fetches the page again.
+
+<Aside title="Good to know">
+- **Only article links are read.** A message with no link, or a link to another site, answers `article_link_required` (HTTP 409).
+- **A page with no article answers `article_unavailable` (HTTP 502):** a deleted article, a page that asks for verification, or a site that can't be reached. `article_upstream_rejected` means WeChat refused to open the page for this account.
+- **Each read asks WeChat once per page**, the same request the app makes when you tap the link.
+- **In the app, pictures load directly over HTTPS from WeChat's image hosts (`mmbiz.qpic.cn`, `mmbiz.qlogo.cn`)**, without sending a referrer. Pictures on other hosts in the desktop app, or any picture that doesn't load, are shown as links to open in your browser.
+</Aside>
+
 ## Pin chats
 
 <Tabs syncKey="client">
 <TabItem label="CLI">
 
 ```bash
-wx chats pin CHAT_ID --idempotency-key pin-001
-wx chats unpin CHAT_ID --idempotency-key unpin-001
+wx chats pin CHAT_ID
+wx chats unpin CHAT_ID
 ```
 
-If the response is lost, run the same command again with the same key.
+A pin sets a value, so it takes no idempotency key. If the response is lost, run the command again.
 
 </TabItem>
 <TabItem label="HTTP API">
@@ -114,7 +165,43 @@ The token needs `admin` scope. The response is an operation. Pinned chats appear
 </TabItem>
 </Tabs>
 
-Pinning works on ordinary direct chats and groups already in your chat list. To mute a direct chat, use `wx chats mute` or `wx chats unmute` with the same key option; for groups, see [Manage groups](/use/groups/).
+Pinning works on direct chats, including WeCom (`@openim`) chats, and groups already in your chat list. A WeCom chat's pin or mute finishes when WeChat syncs the contact back. To mute a direct chat, use `wx chats mute` or `wx chats unmute` with the same key option; for groups, see [Manage groups](/use/groups/).
+
+## Fold chats
+
+Folding moves a muted chat into "Minimized Groups", as the official client's Minimize option does. It works on direct chats, groups and WeCom (`@openim`) chats.
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx chats mute CHAT_ID
+wx chats fold CHAT_ID
+wx chats unfold CHAT_ID
+wx chats list --folded true
+```
+
+A fold sets a value, so it takes no idempotency key. If the response is lost, run the command again.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"folded": true}' "$WX/accounts/$ACCOUNT/threads/CHAT_ID/fold"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/threads?folded=true"
+```
+
+The token needs `admin` scope to fold. The response is an operation. `folded=false` lists the other chats; a chat whose `folded` is `null` counts as not folded.
+
+</TabItem>
+</Tabs>
+
+- **Only a muted chat can be folded.** Folding an unmuted chat fails with `fold_requires_mute` (HTTP 409). Unfolding always works. Unmuting a folded direct chat or group also unfolds it; a WeCom chat stays folded. A WeCom chat can be folded as soon as its mute is accepted, before sync brings it back.
+- **Folding a pinned chat also unpins it,** as the official client does. For a WeCom chat the unpin is a second request, sent only after WeChat accepts the fold.
+- **The new setting is saved once WeChat accepts it.** The official client saves it before WeChat replies. A WeCom chat's fold finishes when WeChat syncs the contact back.
+- **WeCom groups (`@im.chatroom`) can't be folded,** as in the official client.
+- **The profile's "Minimized Groups" row stays current.** Each message saved into a folded chat updates it, as the official client does, but chat lists leave it out.
 
 ## Follow new messages
 
@@ -187,3 +274,171 @@ Add `--json` for one JSON event per line. The first run starts from the newest e
 </Tabs>
 
 This marks the whole chat read on your other devices too. If the chat changed since you read it, the request is refused. Read the chat again and retry.
+
+## Read your Favorites
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx favorites list
+wx favorites list --type link --tag Work
+wx favorites get FAVORITE_ID
+wx favorites media FAVORITE_ID --output ./saved-photo.jpg
+wx favorites download FAVORITE_ID --output ./favorite.zip
+wx favorites tags list
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites?type=link"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID/items/DATA_ID/media"
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"assetId":null,"quality":"original"}' \
+  "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID/items/DATA_ID/media-transfers"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorite-tags"
+```
+
+</TabItem>
+</Tabs>
+
+Favorites are read from WeChat after the account connects, whenever WeChat reports a change, and in the background each time you list the first page, so a list can be a moment behind your phone. A favorite shows `status: "pending"` until its details arrive. Each entry in `dataItems` carries its `dataId` and `htmlId`; in the CLI, use `wx favorites media` to inspect or save a single attachment (pass `--item DATA_ID` when a favorite has more than one) and `wx favorites download` to download every attachment from one or more favorites (including note bodies) as a raw file, ZIP archive or directory. Over the HTTP API, list and download pictures, videos, short videos (sights), files and note bodies (`htmlId: "WeNoteHtmlFile"`, served as `text/html` or `text/markdown`) through `/favorites/FAVORITE_ID/items/DATA_ID/media` and `/media-transfers`, then poll `/media-jobs/JOB_ID` and read verified bytes from `/media/ASSET_ID/content` (including byte-range requests). Note bodies are prefetched in the background after details arrive; other attachments download on request and are cached in the official profile's Favorites cache when the profile key is available.
+
+### Add, edit, remove and tag favorites
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx favorites add MESSAGE_ID
+wx favorites add --text "Buy oat milk"
+wx favorites add --note $'Packing list\nTent\nStove'
+wx favorites add --note "Trip photos" --image ./camp.jpg --file ./map.pdf
+wx favorites set FAVORITE_ID --note $'Packing list\nTent\nStove\nLamp'
+wx favorites set FAVORITE_ID --note "Updated trip" --keep DATA_ID --image ./view.jpg
+wx favorites remove FAVORITE_ID
+wx favorites set FAVORITE_ID --add-tag Recipes --remove-tag Work
+wx favorites tags rename TAG_ID Office
+wx favorites tags remove TAG_ID
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"messageId":"MESSAGE_ID"}' "$WX/accounts/$ACCOUNT/favorites"
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"text":"Buy oat milk"}' "$WX/accounts/$ACCOUNT/favorites"
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"note":{"text":"Packing list\nTent\nStove"}}' "$WX/accounts/$ACCOUNT/favorites"
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"note":{"blocks":[{"kind":"text","text":"Trip photos"},{"kind":"image","sourceId":"UPLOAD_ID"},{"kind":"message","messageId":"MESSAGE_ID"}]}}' \
+  "$WX/accounts/$ACCOUNT/favorites"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"addTags":["Recipes"],"removeTags":["Work"]}' \
+  "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"text":"Packing list\nTent\nStove\nLamp"}' \
+  "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID/note"
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"blocks":[{"kind":"text","text":"Updated trip"},{"kind":"existing","dataId":"DATA_ID"}]}' \
+  "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID/note"
+```
+
+</TabItem>
+</Tabs>
+
+Adding takes a message ID from the message list and works for texts, links, locations, pictures and videos. A picture or video is uploaded to Favorites first, downloading it from the chat if it isn't saved yet. The result includes the new favorite. Adding a message that is already a favorite moves that favorite to the top instead of saving it twice.
+
+You can also save a piece of text that isn't in any chat: give `text` instead of `messageId` (`--text` in the CLI). It is saved as a text favorite from your own account, the way WeChat saves text that doesn't come from a chat. Adding the exact same text again moves its favorite to the top.
+
+To make a note, give `note` with `text` for plain text, or `blocks` to mix text, pictures, videos and files in order (`--note`, `--image`, `--video`, `--file`, `--from-message` in the CLI; flags keep their order on the command line). Local media for the HTTP API is staged first with `POST /v1/accounts/{account}/uploads` and passed by `sourceId`; chat pictures, videos and files can be referenced by `messageId`. A note can hold up to 100,000 characters of text (10,000 per line) and up to 30 media attachments, with WeChat's official 200 MiB per-file limit (files above 25 MiB stream through chunked Favorites upload). Adding or editing favorites with large files can make `POST .../favorites` and `PUT .../favorites/FAVORITE_ID/note` take several minutes while media uploads, so configure a generous HTTP client timeout when calling the API directly (`wx` and the SDK use a one-hour upload timeout). Unlike a message or `text`, every add makes a new note, even with the same content.
+
+To edit a note, send `PUT .../favorites/FAVORITE_ID/note` with `text` or `blocks` (`wx favorites set FAVORITE_ID` with `--note`, `--keep`, `--image`, `--video`, `--file`, `--from-message`). Sending `text` replaces the note's text and keeps any stored pictures, videos and files after it; sending `blocks` sets the text and media in order, keeping stored items with `existing` (`--keep DATA_ID`, using the `dataId` from `GET .../favorites/FAVORITE_ID`) and dropping any that are omitted. The note keeps its ID, creation time and tags and moves to the top of the list. Before uploading, the daemon refreshes the note from WeChat so its tags and version are current; if the note's details are still incomplete, it refuses with `favorite_details_incomplete`. Only untitled notes of text, pictures, videos and files can be edited; notes that have a title (including the conflict copies described below) or contain voice recordings, locations, Markdown bodies or other unmodeled items are refused with `unsupported_favorite_note`, and any other favorite with `favorite_not_a_note`. If the note was changed elsewhere since the daemon last read it (on your phone, say, so WeChat returns `-435`), the daemon follows the official client: it leaves the original note untouched and saves your version as a new conflict-copy note titled `Conflicting edit(YYYY-M-D)`, returning `outcome: "conflict_copy"` with `conflictCopyId`. If the copy can't be saved at all, the edit fails with `favorite_note_conflict_unsaved`: the note changed elsewhere and nothing was saved, so read it again before retrying. Once the copy exists, repeating the same edit finishes or returns it. With `wx`, exit status 0 also covers `conflict_copy`, so check `outcome`. Repeating a conflicting edit with the same content within the temporary retry window (1 hour after the copy is confirmed, or up to 24 hours while pending) returns the same copy (or resends it if still pending) instead of overwriting the original or creating another copy; editing the original later with different content, after deleting the conflict copy, or once the retry window expires works normally.
+
+The token needs `admin` scope. Each result says whether WeChat `applied` the change, saved a `conflict_copy` (note edits only, with `conflictCopyId`), `refused` it (with WeChat's code), or left it `unconfirmed` because the reply didn't mention that favorite or tag; the daemon reads Favorites again right after a change, and that sync shows whether it happened. Tagging a favorite with a name no tag has creates the tag (at most 28 characters), and removing a tag from its last favorite deletes it. A favorite's tag list updates a moment later, when the daemon reads the change back from WeChat.
+
+<Aside title="Good to know">
+- A change is sent once and never retried on its own. If the reply is lost, the result is `favorite_change_uncertain`, and the next sync shows what WeChat holds. Sending the same change again is safe: a removed favorite is then not found, adding or removing an existing tag again changes nothing, and before creating a tag the daemon checks WeChat's tag list, so a tag an earlier lost request created is reused rather than created twice.
+- If the reply to a note edit or its conflict copy is lost, the daemon reads Favorites once before answering: the edit is `applied` (or `conflict_copy` with `conflictCopyId`) if WeChat now holds it, and `unconfirmed` otherwise. A pending conflict copy stays stored so repeating the edit resends it with the same client ID instead of creating a second copy.
+- If the reply to an add is lost, the daemon reads Favorites once before answering: the add is `applied` if the favorite has arrived, and `unconfirmed` otherwise. Adding the same message again doesn't save it twice: if the favorite has arrived by then, its time moves; otherwise the daemon sends the same request again. A note is the exception: adding it again makes a second note, so check the list before you repeat an `unconfirmed` note.
+- Only favorites and tags already read from WeChat can be changed. Files, voice messages and other kinds of message can't be added as standalone favorites yet (file messages can be placed inside a note), and notes with voice notes, locations or Markdown bodies can't be edited yet.
+</Aside>
+
+## Read Moments
+
+List the Moments feed, or one person's album, newest first. Each post shows its text, photos or video, shared link, likes and comments.
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+1. List the feed, or an album with `--author`:
+
+   ```bash
+   wx moments list --limit 10
+   wx moments list --author WXID
+   ```
+
+2. Pass the page's `next` value as `--before` to read older posts. Save a photo or video with its post ID and position:
+
+   ```bash
+   wx moments media POST_ID 0 -o photo.jpg
+   ```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moments?limit=10"
+curl -H "Authorization: Bearer $TOKEN" -o photo.jpg \
+  "$WX/accounts/$ACCOUNT/moments/POST_ID/media/0/content"
+```
+
+Add `author=WXID` for an album and `before=NEXT` for older posts.
+
+</TabItem>
+</Tabs>
+
+The first page comes from WeChat; older pages come from the profile until it runs out of stored posts. To read an older page from WeChat again, for example to see new likes and comments, add `--refresh` (`refresh=true` in the HTTP API). Posts, photos and videos are saved in the profile in the official client's format. To like or comment, see [React to Moments](/use/send/#react-to-moments); to post or delete your own post, see [Post to Moments](/use/send/#post-to-moments).
+
+Photos and videos are downloaded only over encrypted connections, with the server's certificate checked. As in the official client, a video on one of WeChat's video servers comes through the Moments CDN; anything else comes from its own server over HTTPS. Where the official client would fall back to an unencrypted connection, agent-wechat uses HTTPS or refuses. If a server presents a certificate that isn't valid for its name, the download fails with `moments_media_certificate_mismatch` and the daemon log names the host and the names the certificate covers.
+
+A shared link or article shows only its cover's thumbnail, as in the official client: download it with `--thumb` (`variant=thumb`). Its full photo answers `moment_media_full_not_offered` unless it's already saved, and each media item's `full` field says whether the full photo or video is offered. A cover without a thumbnail falls back to the full photo's address, as in the official client, and WeChat's image server may refuse it.
+
+### Moments notices
+
+When someone likes or comments on your posts, replies to your comments or mentions you, WeChat tells the daemon, which stores the notice in the profile as the official client does. List them newest first:
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx moments notices --unread
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moment-notices?unread=true"
+```
+
+</TabItem>
+</Tabs>
+
+Each notice says whether it is a `like`, `comment`, `reply` or `mention`, who sent it, the post's ID and whether it is unread. Pass `next` as `--before` (`before=` in the HTTP API) for older notices. Notices of a post you muted arrive already read, and a deleted comment's notice disappears.
+
+To mark all unread Moments notices read and sync that read state to your other devices (with `read-state` scope):
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moment-notices/read"
+```
+
+Repeating the request is safe and takes no idempotency key. When another device marks Moments notices read, the daemon updates the profile too.
+
+To react as notices arrive instead of listing them again, follow the [event stream](#follow-new-messages). Each stored notice arrives once as a `moment_notice.committed` event whose `data` is the notice as the list shows it, with the same `id`. When a deleted comment takes a notice off the list, a `moment_notice.removed` event names its `id`, `momentId` and `commentId`; ignore an `id` you haven't seen. When Moments notices are marked read locally (with unread notices updated) or from another device, `moment_notice.read` carries `origin`, `upTo` and `updated`. To answer a comment, see [React to Moments](/use/send/#react-to-moments).

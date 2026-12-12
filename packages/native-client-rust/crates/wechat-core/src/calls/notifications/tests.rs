@@ -193,9 +193,7 @@ impl Fixture {
             "{:x}",
             sha2::Sha256::digest(serde_json::to_vec(&batch).unwrap())
         );
-        self.core
-            .commit_sync_batch("one", batch, "fixture", "fixture")
-            .unwrap();
+        self.core.commit_sync_batch("one", batch).unwrap();
         id
     }
     async fn client(&self, control: bool) -> ControlConnection {
@@ -659,7 +657,7 @@ fn cancellation_note(
         own_username: "synthetic_self".into(),
         caller_username: String::new(),
         original_message: Arc::from(raw.commands[0].payload.clone()),
-        control: crate::calls::incoming::decode_system_control(&message)
+        control: wechat_protocol::calls::system_message::decode_system_control(&message)
             .unwrap()
             .unwrap(),
         core: Arc::downgrade(&f.core),
@@ -824,34 +822,4 @@ async fn unregistered_synchronous_preparation_ignores_or_ends_without_false_canc
             .mark_registered());
         assert_eq!(f.backend.stopped.load(Ordering::SeqCst), 0);
     }
-}
-
-#[tokio::test]
-async fn incoming_video_invite_admits_video_offer_when_direct_video_enabled() {
-    let mut f = Fixture::new();
-    f.backend.direct_video.store(true, Ordering::Release);
-    f.live();
-    let mut client = f.client(true).await;
-    f.stage(batch(55, false, 1, "synthetic_self"));
-    let snapshot = f
-        .core
-        .call_service("one")
-        .unwrap()
-        .current("one", "fixture")
-        .await
-        .unwrap();
-    let pending = snapshot.current_pending_offer.unwrap();
-    assert_eq!(pending.call_type, CallType::Video);
-    assert_eq!(
-        ready(&f, &mut client, CallReadyScope::All).await,
-        CallCommandStatus::Accepted
-    );
-    let attempt = tokio::time::timeout(Duration::from_secs(1), f.attempts.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    attempt.reply.send(IncomingPreparation::Acked).unwrap();
-    let offer = offered(&f).await;
-    assert_eq!(offer.call_id, pending.call_id);
-    assert_eq!(offer.call_type, CallType::Video);
 }

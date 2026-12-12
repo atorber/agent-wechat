@@ -55,14 +55,13 @@ async fn receiving_one_text_costs_a_fixed_number_of_writes_and_no_opens() {
     // The first batch after start-up also records what the account has
     // seen; measure the second.
     let first = add(1, "peer", "synthetic_self", b"First text", 100, 100);
-    core.commit_sync_batch("one", batch(1, vec![first]), "fixture", "fixture")
+    core.commit_sync_batch("one", batch(1, vec![first]))
         .unwrap();
     let before = core.store.counts();
     let text = add(1, "peer", "synthetic_self", b"Counted text", 101, 101);
-    core.commit_sync_batch("one", batch(2, vec![text]), "fixture", "fixture")
-        .unwrap();
+    core.commit_sync_batch("one", batch(2, vec![text])).unwrap();
     let work = core.store.counts().since(&before);
-    assert_cost(&work, 0, 7);
+    assert_cost(&work, 0, 6);
 }
 
 /// Accepts every plain text send and says when it did.
@@ -146,7 +145,7 @@ fn one_group_metadata_refresh_costs_a_fixed_number_of_writes_and_no_opens() {
 fn receive_texts(count: u32) -> StoreCounts {
     let (_directory, core) = sync_fixture();
     let first = add(1, "peer", "synthetic_self", b"First text", 100, 100);
-    core.commit_sync_batch("one", batch(1, vec![first]), "fixture", "fixture")
+    core.commit_sync_batch("one", batch(1, vec![first]))
         .unwrap();
     let texts = (0..count)
         .map(|index| {
@@ -156,8 +155,7 @@ fn receive_texts(count: u32) -> StoreCounts {
         })
         .collect();
     let before = core.store.counts();
-    core.commit_sync_batch("one", batch(2, texts), "fixture", "fixture")
-        .unwrap();
+    core.commit_sync_batch("one", batch(2, texts)).unwrap();
     core.store.counts().since(&before)
 }
 
@@ -170,16 +168,16 @@ async fn receiving_twice_the_texts_costs_at_most_twice_the_statements() {
     // The rule: at most twice plus a constant. The constant is zero because
     // twice the smaller batch already counts its fixed per-batch work twice.
     assert!(at_ten <= 2 * at_five, "{described}");
-    // Today's numbers, so a change shows in the diff: 32 statements per
+    // Today's numbers, so a change shows in the diff: 31 statements per
     // added text.
-    assert_eq!((at_five, at_ten), (249, 409), "{described}");
+    assert_eq!((at_five, at_ten), (237, 392), "{described}");
     // And two write transactions per added text: the profile write's
     // started marker, and the event with its receipt.
     let writes = (
         five.write_transaction_count(),
         ten.write_transaction_count(),
     );
-    assert_eq!(writes, (15, 25), "{described}");
+    assert_eq!(writes, (14, 24), "{described}");
 }
 
 /// Marks the account's push connection healthy, so worker passes leave
@@ -320,11 +318,20 @@ async fn an_idle_hour_without_push_writes_only_for_heartbeats() {
 async fn a_held_command_adds_no_store_work_to_later_worker_passes() {
     let (_held_directory, held) = sync_fixture();
     connect_push(&held);
+    // The batch below catches the account up; its one-time contact profile
+    // lookup is already done, so no pass runs it.
+    held.store
+        .put_runtime(
+            "one",
+            super::super::contact_profile_backfill::DONE_KEY,
+            b"1",
+        )
+        .unwrap();
     // A location the projection can't parse holds its batch (see
     // `each_replay_reports_the_batch_it_left_held`).
     let location = b"<msg><location x='NaN' y='1'/></msg>";
     let command = add(48, "peer", "synthetic_self", location, 47, 105);
-    let _ = held.commit_sync_batch("one", batch(1, vec![command]), "fixture", "fixture");
+    let _ = held.commit_sync_batch("one", batch(1, vec![command]));
     assert_eq!(held.store.pending_sync_count("one").unwrap(), 1);
     let passes = worker_passes(&held, 30).await;
     assert_eq!(passes.len(), 6);

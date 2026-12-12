@@ -31,15 +31,7 @@ fn read(db: &Connection, account: &str, id: &str) -> Result<StoredMessageRecall>
     })
 }
 fn event(tx: &rusqlite::Transaction<'_>, op: &Operation) -> Result<()> {
-    tx.execute(
-        "INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",
-        params![
-            serde_json::to_string(
-                &serde_json::json!({"id":op.id,"kind":op.kind,"state":op.state})
-            )?,
-            op.updated_at
-        ],
-    )?;
+    crate::insert_event(tx, &OperationUpdatedEvent::of(op), &op.updated_at)?;
     crate::trim_events(tx)?;
     Ok(())
 }
@@ -580,7 +572,7 @@ mod tests {
         store
             .control("a", |db| {
                 db.execute_batch(
-                    "ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE group_mutations;DROP TABLE recall_keys;DROP TABLE outgoing_recalls;DROP TABLE contact_mutations;DROP TABLE retired_keys;DROP TABLE message_forwards;PRAGMA user_version=5;",
+                    "ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE group_mutations;DROP TABLE recall_keys;DROP TABLE outgoing_recalls;DROP TABLE contact_mutations;DROP TABLE retired_keys;DROP TABLE message_forwards;DROP TABLE moment_comments;DROP TABLE moment_posts;PRAGMA user_version=5;",
                 )?;
                 Ok(())
             })

@@ -16,25 +16,17 @@ pub(super) enum NoLocalEffectStatus {
     EmptyHandOffMaster,
     EmptyHandOffMasterList,
     DeleteMessagesWithoutHandler,
-    /// Every op names an ID without a registered handler, in document order.
-    UnregisteredOperations(Vec<u32>),
+    /// Every op names an ID without a registered handler.
+    UnregisteredOperations,
 }
 
 impl NoLocalEffectStatus {
-    pub(super) fn operation_ids(&self) -> Vec<u32> {
-        match self {
-            Self::EmptyHandOffMaster | Self::EmptyHandOffMasterList => vec![11],
-            Self::DeleteMessagesWithoutHandler => vec![9],
-            Self::UnregisteredOperations(ids) => ids.clone(),
-        }
-    }
-
     pub(super) fn classification(&self) -> &'static str {
         match self {
             Self::EmptyHandOffMaster => "empty_handoff_master",
             Self::EmptyHandOffMasterList => "empty_handoff_master_list",
             Self::DeleteMessagesWithoutHandler => "delete_messages_without_handler",
-            Self::UnregisteredOperations(_) => "unregistered_operation",
+            Self::UnregisteredOperations => "unregistered_operation",
         }
     }
 }
@@ -124,8 +116,8 @@ pub(super) fn parse_no_local_effect_status(
             document.descendants().count() <= 4096,
             codes::UNSUPPORTED_STATUS_CONTROL
         );
-        if let Ok(ids) = unregistered_operations(&document) {
-            return Ok(NoLocalEffectStatus::UnregisteredOperations(ids));
+        if unregistered_operations(&document).is_ok() {
+            return Ok(NoLocalEffectStatus::UnregisteredOperations);
         }
         let identity = |value: &str| {
             !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
@@ -247,75 +239,6 @@ pub(super) fn parse_no_local_effect_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn unregistered(value: &AddMessage) -> Option<Vec<u32>> {
-        match parse_no_local_effect_status(value, "self")? {
-            NoLocalEffectStatus::UnregisteredOperations(ids) => Some(ids),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn controls_without_a_registered_handler_complete_whatever_their_contents_or_sender() {
-        let last = |opcode, server, time| {
-            format!("<msg><op id='{opcode}'><name>lastMessage</name><arg><![CDATA[{{\"messageSvrId\":\"{server}\",\"MsgCreateTime\":\"{time}\"}}]]></arg></op></msg>")
-        };
-        for (xml, ids) in [
-            // Recorded forms.
-            (
-                "<msg><op id='3'><username>self</username></op></msg>".into(),
-                vec![3],
-            ),
-            (last(15, "0", "0"), vec![15]),
-            (last(16, "18446744073709551615", "1700000000123"), vec![16]),
-            (PACKAGES.into(), vec![23]),
-            // Forms this parser used to leave blocked.
-            (PACKAGES.replace("newPackage", "update"), vec![23]),
-            (PACKAGES.replace("id=\"23\"", "id=\"24\""), vec![24]),
-            (last(99, "1", "90"), vec![99]),
-            (
-                "<msg><op id='24'><private>unknown</private><arg/><arg/></op></msg>".into(),
-                vec![24],
-            ),
-            (
-                "<msg><op id='23' extra='1'/><op id='24'>text</op></msg>".into(),
-                vec![23, 24],
-            ),
-            (
-                "<msg extra='1'>\n <op id='0'/><!-- note -->\n</msg>".into(),
-                vec![0],
-            ),
-            (
-                format!("<msg><op id='{}'/></msg>", i32::MAX),
-                vec![i32::MAX as u32],
-            ),
-            (EMPTY.replace("id=\"11\"", "id=\"23\""), vec![23]),
-        ] {
-            for mutation in 0..5 {
-                let mut value = message_to(&xml, "peer");
-                match mutation {
-                    0 => {}
-                    1 => value.from = "foreign".into(),
-                    2 => value.outgoing = false,
-                    3 => value.created_at = 0,
-                    _ => {
-                        value.to = "self".into();
-                        value.peer = "self".into();
-                    }
-                }
-                assert_eq!(unregistered(&value), Some(ids.clone()), "{xml}");
-            }
-        }
-        let many = "<op id='23'/>".repeat(MAX_OPERATIONS);
-        assert_eq!(
-            unregistered(&message(&format!("<msg>{many}</msg>"))),
-            Some(vec![23; MAX_OPERATIONS])
-        );
-        assert_eq!(
-            NoLocalEffectStatus::UnregisteredOperations(vec![23, 24]).operation_ids(),
-            vec![23, 24]
-        );
-    }
 
     #[test]
     fn registered_ambiguous_or_mixed_operation_ids_stay_blocked() {

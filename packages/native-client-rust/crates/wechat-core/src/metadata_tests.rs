@@ -1,4 +1,5 @@
 use super::*;
+use wechat_protocol::protobuf as p;
 fn synthetic_record(name: &str) -> ContactRecord {
     wechat_protocol::wire::decode_contact_record(&p::bytes(1, &p::bytes(1, name.as_bytes())))
         .unwrap()
@@ -46,13 +47,20 @@ fn catalog_checkpoint_accepts_legacy_progress_and_preserves_explicit_rejections(
 }
 #[test]
 fn catalog_drain_is_separate_from_successful_contact_hydration() {
-    let result = contact_catalog_result(99, 1, true, 1);
+    let result = contact_catalog_result(99, 1, true, 1, 0);
     assert_eq!(result["catalogComplete"], true);
     assert_eq!(result["complete"], false);
     assert_eq!(result["unavailableCount"], 1);
     assert_eq!(result["profileProjection"], "partial");
     assert_eq!(result["resumeAvailable"], true);
-    assert_eq!(contact_catalog_result(100, 1, true, 0)["complete"], true);
+    assert_eq!(contact_catalog_result(100, 1, true, 0, 0)["complete"], true);
+    // A record given up as unreadable leaves the pass partial with nothing to
+    // resume.
+    let result = contact_catalog_result(100, 1, true, 0, 1);
+    assert_eq!(result["complete"], false);
+    assert_eq!(result["failedItems"], 1);
+    assert_eq!(result["reason"], "contact_record_unreadable");
+    assert_eq!(result["resumeAvailable"], false);
 }
 #[test]
 fn malformed_raw_contact_receipt_and_rejection_rotation_survive_restart() {
@@ -77,6 +85,7 @@ fn malformed_raw_contact_receipt_and_rejection_rotation_survive_restart() {
                 service_code: 1,
             })
             .collect(),
+        unreadable: vec![],
     };
     core.record_contact_hydration("one", &failed).unwrap();
     let retry = contact_hydration(
@@ -232,7 +241,7 @@ async fn openim_operation_reports_only_the_numeric_service_failure() {
     store.create_account("one").unwrap();
     let core = Core::new(store.clone(), None).unwrap();
     let op = core
-        .start_operation("one", "metadata", |_, _| async {
+        .start_operation("one", wechat_store::OperationKind::Metadata, |_, _| async {
             Err(wechat_protocol::openim::OpenImServiceError { service_code: -42 }.into())
         })
         .unwrap();
@@ -254,23 +263,6 @@ async fn openim_operation_reports_only_the_numeric_service_failure() {
     assert!(auth_rejected(
         &wechat_protocol::openim::OpenImServiceError { service_code: -13 }.into()
     ));
-}
-#[test]
-fn sparse_contacts_preserve_absence_and_explicit_empty() {
-    let raw = p::message(&[
-        p::bytes(1, &p::bytes(1, b"synthetic")),
-        p::bytes(2, &p::bytes(1, b"")),
-        p::uint(7, u64::from(u32::MAX)),
-        p::uint(8, 1),
-        p::uint(24, 4),
-    ])
-    .unwrap();
-    let record = wechat_protocol::wire::decode_contact_record(&raw).unwrap();
-    let patch = contact_patch(&record).unwrap();
-    assert_eq!(patch.fields["nick_name"], SqlValue::Text(String::new()));
-    assert!(!patch.fields.contains_key("remark"));
-    assert_eq!(patch.fields["flag"], SqlValue::Integer("1".into()));
-    assert_eq!(patch.fields["local_type"], SqlValue::Integer("1".into()));
 }
 fn direct_contact(mask: u64, flag: u64, controlled: bool) -> wechat_protocol::wire::SyncCommand {
     let mut fields = vec![
@@ -295,6 +287,13 @@ fn direct_contact(mask: u64, flag: u64, controlled: bool) -> wechat_protocol::wi
         id: 2,
         payload: p::message(&fields).unwrap(),
     }
+}
+/// A record whose field controls this build can't read (the list count is
+/// text): acknowledged unapplied, with its contact looked up instead.
+fn unreadable_contact(mask: u64, flag: u64) -> wechat_protocol::wire::SyncCommand {
+    let mut command = direct_contact(mask, flag, false);
+    command.payload.extend(p::bytes(89, &p::bytes(1, b"x")));
+    command
 }
 fn direct_muted(core: &Core) -> Value {
     let mut rows = vec![json!({"id":"peer"}), json!({"id":"missing"})];
@@ -345,18 +344,18 @@ fn saved_sort(core: &Core) -> SqlValue {
         .clone()
 }
 #[test]
-fn received_pin_masks_preserve_other_bits_and_order_before_event_and_replay() {
+fn received_pins_replace_the_flag_and_order_before_event_and_replay() {
     let (_temp, core) = pin_fixture();
-    for (receipt, mask, value, timestamp, pinned, muted) in [
-        ("pin-first", 0x800, 0x800, 200, true, false),
-        ("pin-clear", 0x800, 0, 250, false, false),
-        ("pin-and-mute", 0xa00, 0xa00, 300, true, true),
+    for (receipt, value, timestamp, pinned, muted) in [
+        ("pin-first", 259 | 0x800, 200, true, false),
+        ("pin-clear", 259, 250, false, false),
+        ("pin-and-mute", 259 | 0xa00, 300, true, true),
     ] {
         core.contact_pin_time("one", receipt, Some(timestamp))
             .unwrap();
         core.apply_sync_command(
             "one",
-            &direct_contact(mask, value, false),
+            &direct_contact(u64::from(u32::MAX), value, false),
             receipt,
             "contact_sync",
         )
@@ -373,10 +372,9 @@ fn received_pin_masks_preserve_other_bits_and_order_before_event_and_replay() {
             .into_iter()
             .find(|contact| contact.username == "peer")
             .unwrap();
-        let expected = 259 | if pinned { 0x800 } else { 0 } | if muted { 0x200 } else { 0 };
         assert_eq!(
             contact.raw_fields["flag"],
-            SqlValue::Integer(expected.to_string())
+            SqlValue::Integer(value.to_string())
         );
         assert!(core
             .store
@@ -389,9 +387,10 @@ fn received_pin_masks_preserve_other_bits_and_order_before_event_and_replay() {
                     && event.data["pinned"] == pinned
             }));
     }
+    // Replaying an applied receipt changes nothing.
     core.apply_sync_command(
         "one",
-        &direct_contact(0x800, 0x800, false),
+        &direct_contact(u64::from(u32::MAX), 259 | 0x800, false),
         "pin-first",
         "catchup",
     )
@@ -414,56 +413,6 @@ fn received_pin_masks_preserve_other_bits_and_order_before_event_and_replay() {
     );
 }
 #[test]
-fn pin_unknown_masks_and_controls_stay_unapplied_and_old_settlement_keeps_new_unknown() {
-    let (_temp, core) = pin_fixture();
-    for (receipt, command) in [
-        ("pin-controlled", direct_contact(0x800, 0x800, true)),
-        ("pin-unknown-mask", direct_contact(0x801, 0x801, false)),
-    ] {
-        core.apply_sync_command("one", &command, receipt, "contact_sync")
-            .unwrap();
-        assert!(direct_pinned(&core).is_null());
-        // Acknowledged unapplied; a background lookup supplies the pin.
-        assert!(core.store.runtime("one", receipt).unwrap().is_some());
-        assert!(core.remark_refresh_pending("one", "peer").unwrap());
-    }
-    let known = wechat_protocol::wire::decode_contact_record(
-        &direct_contact(u64::from(u32::MAX), 259, false).payload,
-    )
-    .unwrap();
-    core.settle_contact_pinning(
-        "one",
-        &known,
-        &contact_patch(&known).unwrap(),
-        true,
-        "pin-controlled",
-    )
-    .unwrap();
-    assert_eq!(
-        core.store
-            .runtime("one", "contact-pinning-unresolved:peer")
-            .unwrap()
-            .as_deref(),
-        Some(b"pin-unknown-mask".as_slice())
-    );
-    core.apply_sync_command(
-        "one",
-        &direct_contact(0x800, 0, false),
-        "pin-fresh",
-        "contact_sync",
-    )
-    .unwrap();
-    assert_eq!(direct_pinned(&core), false);
-    core.apply_sync_command(
-        "one",
-        &direct_contact(0x801, 0x801, false),
-        "pin-unknown-mask",
-        "catchup",
-    )
-    .unwrap();
-    assert_eq!(direct_pinned(&core), false);
-}
-#[test]
 fn unchanged_contact_pin_refresh_does_not_emit_thread_events_or_advance_order() {
     let (_temp, core) = pin_fixture();
     for (id, pinned, flag) in [
@@ -474,7 +423,7 @@ fn unchanged_contact_pin_refresh_does_not_emit_thread_events_or_advance_order() 
             core.contact_pin_time("one", "pin-set", Some(200)).unwrap();
             core.apply_sync_command(
                 "one",
-                &direct_contact(0x800, 0x800, false),
+                &direct_contact(u64::from(u32::MAX), 259 | 0x800, false),
                 "pin-set",
                 "contact_sync",
             )
@@ -535,7 +484,7 @@ fn interrupted_pin_invalidation_cannot_reset_a_newer_revision_or_unknown_marker(
         .unwrap();
     core.apply_sync_command(
         "one",
-        &direct_contact(0x800, 0x800, false),
+        &direct_contact(u64::from(u32::MAX), 259 | 0x800, false),
         "pin-current",
         "contact_sync",
     )
@@ -554,7 +503,7 @@ fn interrupted_pin_invalidation_cannot_reset_a_newer_revision_or_unknown_marker(
         .unwrap();
     core.apply_sync_command(
         "one",
-        &direct_contact(0x801, 0x801, false),
+        &unreadable_contact(u64::from(u32::MAX), 259),
         "pin-new-unknown",
         "contact_sync",
     )
@@ -665,7 +614,7 @@ fn metadata_pin_uses_received_time_and_stale_full_receipt_cannot_replace_newer_f
         .unwrap();
     core.apply_sync_command(
         "one",
-        &direct_contact(0x800, 0x800, false),
+        &direct_contact(u64::from(u32::MAX), 259 | 0x800, false),
         "pin-newer",
         "contact_sync",
     )
@@ -826,216 +775,61 @@ fn unrequested_contact_metadata_receipt_retires_instead_of_looping_in_recovery()
         .is_none());
 }
 #[test]
-fn received_direct_mute_is_saved_before_event_and_replay_preserves_newer_state() {
+fn an_older_flag_version_keeps_the_saved_flag_and_the_mute_stays_known() {
     let (_temp, core) = super::super::groups::tests::fixture();
-    let baseline = direct_contact(u64::from(u32::MAX), 259, false);
-    core.apply_sync_command("one", &baseline, "baseline", "live")
-        .unwrap();
-    assert_eq!(direct_muted(&core), false);
-    let muted = direct_contact(0x200, 0x200, false);
-    core.apply_sync_command("one", &muted, "mute", "live")
+    let all = u64::from(u32::MAX);
+    // The first version seen for the group is accepted.
+    core.apply_sync_command(
+        "one",
+        &direct_contact(all, 259 | 0x200, true),
+        "v14",
+        "live",
+    )
+    .unwrap();
+    assert_eq!(direct_muted(&core), true);
+    // The same version again keeps the saved flag; the state is still known.
+    core.apply_sync_command("one", &direct_contact(all, 259, true), "v14-again", "live")
         .unwrap();
     assert_eq!(direct_muted(&core), true);
-    let contacts = core
-        .profile_reader("one")
-        .unwrap()
-        .contacts(&Default::default())
-        .unwrap();
-    let contact = contacts
-        .items
-        .iter()
-        .find(|c| c.username == "peer")
-        .unwrap();
-    assert_eq!(contact.raw_fields["flag"], SqlValue::Integer("771".into()));
-    assert!(core.store.runtime("one", "mute").unwrap().is_some());
-    assert!(core
-        .store
-        .events("one", 0, 200)
-        .unwrap()
-        .iter()
-        .any(|event| event.kind == "contacts.updated" && event.data["contactId"] == "peer"));
-    core.apply_sync_command("one", &direct_contact(0x200, 0, false), "unmute", "live")
-        .unwrap();
-    assert_eq!(direct_muted(&core), false);
-    core.apply_sync_command("one", &muted, "mute", "live")
-        .unwrap();
-    assert_eq!(direct_muted(&core), false);
-    core.store
-        .put_runtime("one", "contact-mute:interrupted-mute", b"1")
-        .unwrap();
-    core.apply_sync_command("one", &muted, "interrupted-mute", "live")
-        .unwrap();
-    assert_eq!(direct_muted(&core), false);
-    let contacts = core
-        .profile_reader("one")
-        .unwrap()
-        .contacts(&Default::default())
-        .unwrap();
-    assert_eq!(
-        contacts
-            .items
-            .iter()
-            .find(|c| c.username == "peer")
-            .unwrap()
-            .raw_fields["flag"],
-        SqlValue::Integer("259".into())
-    );
-}
-#[test]
-fn unresolved_or_legacy_direct_flag_controls_do_not_overwrite_saved_preferences() {
-    let (_temp, core) = super::super::groups::tests::fixture();
-    for (receipt, command) in [
-        ("controlled-mute", direct_contact(0x200, 0x200, true)),
-        ("other-mask", direct_contact(0x201, 0x201, false)),
-        ("legacy-mute", direct_contact(0x200, 0x200, false)),
-    ] {
-        if receipt == "legacy-mute" {
-            core.store
-                .put_runtime("one", "contact-fields:legacy-mute", b"1")
-                .unwrap();
-        }
-        // Acknowledged without applying the uncertain mute; a background
-        // lookup supplies the current value.
-        core.apply_sync_command("one", &command, receipt, "live")
-            .unwrap();
-        assert!(direct_muted(&core).is_null());
-        assert!(core.store.runtime("one", receipt).unwrap().is_some());
-        assert!(core.remark_refresh_pending("one", "peer").unwrap());
-    }
+    assert!(!core.remark_refresh_pending("one", "peer").unwrap());
 }
 #[test]
 fn uncertain_mute_suppresses_notifications_until_a_newer_known_update() {
     let (_temp, core) = super::super::groups::tests::fixture();
     assert_eq!(direct_muted(&core), false);
-    let unresolved = direct_contact(0x200, 0x200, true);
-    core.apply_sync_command("one", &unresolved, "uncertain", "contact_sync")
+    // Field controls this build can't read (the list count is text): the
+    // record is acknowledged unapplied and the mute is uncertain.
+    let mut unreadable = direct_contact(u64::from(u32::MAX), 3 | 0x200, false);
+    unreadable.payload.extend(p::bytes(89, &p::bytes(1, b"x")));
+    core.apply_sync_command("one", &unreadable, "uncertain", "contact_sync")
         .unwrap();
     assert!(direct_muted(&core).is_null());
+    assert!(core.remark_refresh_pending("one", "peer").unwrap());
     core.apply_sync_command(
         "one",
-        &direct_contact(0x200, 0, false),
+        &direct_contact(u64::from(u32::MAX), 3, false),
         "fresh",
         "contact_sync",
     )
     .unwrap();
     assert_eq!(direct_muted(&core), false);
-    core.apply_sync_command("one", &unresolved, "uncertain", "contact_sync")
+    // The old receipt replayed doesn't make it uncertain again.
+    core.apply_sync_command("one", &unreadable, "uncertain", "contact_sync")
         .unwrap();
     assert_eq!(direct_muted(&core), false);
-    // An unknown field control also prevents stale saved flags becoming a
-    // known unmuted state, without replacing the original profile flag.
-    let raw = p::message(&[p::uint(1, 999)]).unwrap();
-    let info = p::message(&[p::uint(3, 1), p::bytes(4, &raw)]).unwrap();
-    let control = p::message(&[p::uint(1, 1), p::bytes(2, &info)]).unwrap();
-    let mut command = direct_contact(u64::from(u32::MAX), 3, false);
-    command.payload.extend(p::bytes(89, &control));
-    core.apply_sync_command("one", &command, "unknown-control", "contact_sync")
-        .unwrap();
-    assert!(direct_muted(&core).is_null());
+    // An older marker can't clear one a later receipt set.
     let record = wechat_protocol::wire::decode_contact_record(
         &direct_contact(u64::from(u32::MAX), 3, false).payload,
     )
     .unwrap();
     core.invalidate_contact_notifications("one", &record, "lookup")
         .unwrap();
-    let patch = contact_patch(&record).unwrap();
-    core.settle_contact_notifications("one", &record, &patch, false, "lookup")
+    core.settle_contact_notifications("one", &record.username, "older")
+        .unwrap();
+    assert!(direct_muted(&core).is_null());
+    core.settle_contact_notifications("one", &record.username, "lookup")
         .unwrap();
     assert_eq!(direct_muted(&core), false);
-}
-#[test]
-fn a_background_lookup_keeps_a_controlled_flag_and_the_mute_stays_uncertain() {
-    let (_temp, mut core) = super::super::groups::tests::fixture();
-    // The pushed update controls the flag (field 8), so it is acknowledged
-    // without applying the mute and an exact lookup is queued.
-    let controlled = direct_contact(u64::from(u32::MAX), 3 | 0x200, true);
-    core.apply_sync_command("one", &controlled, "pushed", "contact_sync")
-        .unwrap();
-    assert!(direct_muted(&core).is_null());
-    assert!(core.remark_refresh_pending("one", "peer").unwrap());
-    struct CurrentContact(Vec<u8>);
-    impl crate::upstream::Upstream for CurrentContact {
-        fn kind(&self) -> crate::upstream::UpstreamKind {
-            crate::upstream::UpstreamKind::Native
-        }
-        fn lookup_contacts_raw(&self, _: &mut AccountState, ids: &[String]) -> Result<Vec<u8>> {
-            assert_eq!(ids, ["peer"]);
-            p::message(&[
-                p::bytes(1, &p::int32(1, 0)),
-                p::uint(2, 1),
-                p::bytes(3, &self.0),
-                p::uint(4, 0),
-            ])
-        }
-    }
-    // The lookup reply carries the same control. Without the stored field
-    // versions the official client compares, its flag can't be ordered, so
-    // the saved flag is kept, as the official client does when its stored
-    // version is at least the reply's. The mute stays uncertain, which
-    // keeps notifications suppressed, and the lookup is done.
-    Arc::get_mut(&mut Arc::get_mut(&mut core).unwrap().shared)
-        .unwrap()
-        .upstream = Arc::new(CurrentContact(controlled.payload.clone()));
-    assert_eq!(core.refresh_contact_remarks("one", true).unwrap(), 1);
-    assert!(direct_muted(&core).is_null());
-    assert!(!core.remark_refresh_pending("one", "peer").unwrap());
-    assert!(core
-        .store
-        .runtime("one", "contact-notifications-unresolved:peer")
-        .unwrap()
-        .is_some());
-}
-#[test]
-fn missing_flag_baseline_is_not_overwritten_by_an_old_incomplete_mute() {
-    let (_temp, core) = super::super::groups::tests::fixture();
-    let (loc, keys) = core.profile_location_keys("one").unwrap();
-    wechat_profile::apply_contact_patch(
-        &loc,
-        &keys,
-        &ContactProjection {
-            username: "peer".into(),
-            fields: [("flag".into(), SqlValue::Null)].into_iter().collect(),
-        },
-        &core.write_options("one", "incomplete").unwrap(),
-    )
-    .unwrap();
-    let command = direct_contact(0x200, 0x200, false);
-    core.apply_sync_command("one", &command, "incomplete-mute", "live")
-        .unwrap();
-    assert!(direct_muted(&core).is_null());
-    core.apply_sync_command(
-        "one",
-        &direct_contact(u64::from(u32::MAX), 3, false),
-        "fresh-contact",
-        "live",
-    )
-    .unwrap();
-    core.apply_sync_command("one", &command, "incomplete-mute", "live")
-        .unwrap();
-    assert_eq!(direct_muted(&core), false);
-}
-#[test]
-fn partial_masks_do_not_replace_flags_or_hide_independent_group_fields() {
-    let raw = p::message(&[
-        p::bytes(1, &p::bytes(1, b"synthetic@chatroom")),
-        p::uint(7, 3),
-        p::uint(8, 1),
-        p::uint(17, 0),
-        p::uint(85, 2),
-    ])
-    .unwrap();
-    let record = wechat_protocol::wire::decode_contact_record(&raw).unwrap();
-    let patch = contact_patch(&record).unwrap();
-    assert!(!patch.fields.contains_key("flag"));
-    assert!(!patch.fields.contains_key("local_type"));
-    assert_eq!(
-        patch.fields["chat_room_notify"],
-        SqlValue::Integer("0".into())
-    );
-    assert_eq!(
-        patch.fields["is_in_chat_room"],
-        SqlValue::Integer("2".into())
-    );
 }
 #[test]
 fn project_metadata_roster_clears_stale_pinyin_only_on_nickname_change() {
@@ -1142,4 +936,202 @@ fn project_metadata_roster_clears_stale_pinyin_only_on_nickname_change() {
         added.raw_fields.get("pin_yin_initial"),
         Some(&SqlValue::Null)
     );
+}
+
+/// A looked-up record for "peer" whose field controls this build can't read
+/// (the list count is text). Made-up values.
+fn unreadable_peer() -> Vec<u8> {
+    super::super::contact_remarks::tests::unreadable("Name").payload
+}
+
+#[test]
+fn an_unreadable_record_is_failed_rather_than_settled() {
+    let requested = vec!["peer".into(), "friend".into()];
+    let reply = ContactLookup {
+        contacts: vec![synthetic_record("peer"), synthetic_record("friend")],
+        results: vec![0, 0],
+    };
+    let mut outcome = contact_hydration(&requested, &reply, 1);
+    outcome.take_unreadable(vec!["peer".into()]);
+    assert_eq!(outcome.settled, vec!["friend"]);
+    assert_eq!((outcome.failed, outcome.unresolved), (1, 0));
+    assert_eq!(outcome.unreadable, vec!["peer"]);
+}
+
+#[test]
+fn the_contact_refresh_reports_an_unreadable_record_as_a_failed_item() {
+    let (_temp, mut core) = super::super::groups::tests::fixture();
+    super::super::contact_remarks::tests::answer(&mut core, unreadable_peer());
+    let report = core
+        .run_metadata(
+            "one",
+            "refresh",
+            MetadataAction::Contact {
+                contact_id: "peer".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(report["recordCount"], 0);
+    assert_eq!(report["failedItems"], 1);
+    assert_eq!(report["profileProjection"], "partial");
+}
+
+#[test]
+fn a_refused_contact_whose_answer_cant_be_read_stays_unavailable_and_rotates() {
+    let (_temp, core) = super::super::groups::tests::fixture();
+    let refused = contact_hydration(
+        &["peer".into(), "other".into()],
+        &ContactLookup {
+            contacts: vec![],
+            results: vec![1, 1],
+        },
+        0,
+    );
+    core.record_contact_hydration("one", &refused).unwrap();
+    let mut unreadable = contact_hydration(
+        &["peer".into()],
+        &ContactLookup {
+            contacts: vec![synthetic_record("peer")],
+            results: vec![0],
+        },
+        0,
+    );
+    unreadable.take_unreadable(vec!["peer".into()]);
+    core.record_contact_hydration("one", &unreadable).unwrap();
+    let ledger = core.contact_unavailable("one").unwrap();
+    let names: Vec<_> = ledger.iter().map(|r| r.username.as_str()).collect();
+    assert_eq!(names, ["other", "peer"]);
+}
+
+/// Stage a catalog page holding only "peer". Returns its receipt id.
+fn stage_peer_page(core: &Core) -> String {
+    let page = MetadataReply {
+        value: InitContactPage {
+            contact_sequence: 7,
+            room_sequence: 0,
+            more: false,
+            usernames: vec!["peer".into()],
+        },
+        raw: vec![],
+    };
+    core.stage_metadata_body("one", ReceiptBody::ContactCatalog(page))
+        .unwrap()
+}
+fn catalog_pass(core: &Core) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    core.sync_metadata_contacts("one", "catalog", 1, deadline)
+        .unwrap()
+}
+
+#[test]
+fn the_catalog_retries_an_unreadable_record_then_gives_it_up() {
+    let (_temp, mut core) = super::super::groups::tests::fixture();
+    let lookups = super::super::contact_remarks::tests::answer(&mut core, unreadable_peer());
+    let id = stage_peer_page(&core);
+    let checkpoint = format!("metadata-hydrated:{id}");
+    let attempts = usize::from(super::super::contact_remarks::MAX_ATTEMPTS);
+    // Each pass asks again and leaves the page unfinished.
+    for pass in 1..attempts {
+        let result = catalog_pass(&core);
+        assert_eq!(result["reason"], "unreadable_contact_records");
+        assert_eq!(result["unreadableCount"], 1);
+        assert_eq!(result["resumeAvailable"], true);
+        assert!(core.store.runtime("one", &checkpoint).unwrap().is_some());
+        let passes = core
+            .catalog_unreadable("one", &id, &["peer".into()])
+            .unwrap();
+        assert_eq!(passes["peer"], u8::try_from(pass).unwrap());
+        assert!(core
+            .store
+            .runtime("one", "metadata-contacts-cursor")
+            .unwrap()
+            .is_none());
+        assert_eq!(lookups.load(Ordering::SeqCst), pass);
+    }
+    // The last pass gives the record up, finishes the page and reports it.
+    let result = catalog_pass(&core);
+    assert_eq!(lookups.load(Ordering::SeqCst), attempts);
+    assert_eq!(result["catalogComplete"], true);
+    assert_eq!(result["complete"], false);
+    assert_eq!(result["failedItems"], 1);
+    assert_eq!(result["unreadableCount"], 1);
+    assert_eq!(result["reason"], "contact_record_unreadable");
+    assert!(core.store.runtime("one", &checkpoint).unwrap().is_none());
+    assert!(core
+        .catalog_unreadable("one", &id, &["peer".into()])
+        .unwrap()
+        .is_empty());
+    assert!(core
+        .store
+        .runtime("one", "metadata-contacts-cursor")
+        .unwrap()
+        .is_some());
+    // Counted, not logged as an event.
+    let dropped = core
+        .sync_counts()
+        .get(&crate::SyncWork::ContactLookupDropped)
+        .copied();
+    assert_eq!(dropped, Some(1));
+    assert!(!core
+        .store
+        .events("one", 0, 200)
+        .unwrap()
+        .iter()
+        .any(|event| event.kind == "contacts.lookup"));
+}
+
+#[test]
+fn a_record_read_on_a_later_pass_finishes_the_page_with_nothing_given_up() {
+    let (_temp, mut core) = super::super::groups::tests::fixture();
+    super::super::contact_remarks::tests::answer(&mut core, unreadable_peer());
+    stage_peer_page(&core);
+    assert_eq!(catalog_pass(&core)["reason"], "unreadable_contact_records");
+    let readable = super::super::contact_remarks::tests::record("Name", 13, &[10, 11, 12]);
+    super::super::contact_remarks::tests::answer(&mut core, readable);
+    let result = catalog_pass(&core);
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["unreadableCount"], 0);
+    assert_eq!(result["failedItems"], 0);
+}
+
+#[test]
+fn two_unreadable_records_for_one_contact_count_one_pass() {
+    let (_temp, core) = super::super::groups::tests::fixture();
+    let catalog = vec!["peer".to_string()];
+    let mut progress = catalog_hydration(None, &catalog).unwrap();
+    let mut outcome = contact_hydration(
+        &catalog,
+        &ContactLookup {
+            contacts: vec![synthetic_record("peer")],
+            results: vec![0],
+        },
+        0,
+    );
+    outcome.take_unreadable(vec!["peer".into(), "peer".into()]);
+    let given_up = core
+        .record_catalog_lookup("one", ("page", &catalog), &mut progress, &outcome)
+        .unwrap();
+    assert_eq!(given_up, 0);
+    let passes = core.catalog_unreadable("one", "page", &catalog).unwrap();
+    assert_eq!(passes["peer"], 1);
+}
+
+#[test]
+fn contact_wire_receipt_writes_base64_and_reads_legacy_byte_arrays() {
+    let raw: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+    let receipt = ContactWireReceipt {
+        requested: vec!["peer".into()],
+        raw: raw.clone(),
+    };
+    let encoded = serde_json::to_value(&receipt).unwrap();
+    assert!(encoded["raw"].is_string());
+    let decoded: ContactWireReceipt = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.raw, raw);
+    // Legacy 4.4.0 format stored raw bytes as a JSON number array.
+    let legacy = serde_json::json!({
+        "requested": ["peer"],
+        "raw": raw,
+    });
+    let from_legacy: ContactWireReceipt = serde_json::from_value(legacy).unwrap();
+    assert_eq!(from_legacy.raw, raw);
 }

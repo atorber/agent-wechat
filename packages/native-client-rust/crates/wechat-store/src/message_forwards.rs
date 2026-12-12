@@ -75,15 +75,7 @@ fn write(tx: &rusqlite::Transaction<'_>, op: &Operation) -> Result<()> {
             op.updated_at
         ],
     )?;
-    tx.execute(
-        "INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",
-        params![
-            serde_json::to_string(
-                &serde_json::json!({"id":op.id,"kind":op.kind,"state":op.state})
-            )?,
-            op.updated_at
-        ],
-    )?;
+    crate::insert_event(tx, &OperationUpdatedEvent::of(op), &op.updated_at)?;
     crate::trim_events(tx)?;
     Ok(())
 }
@@ -258,6 +250,30 @@ impl Store {
                 bail!(codes::FORWARD_STEP_CONFLICT);
             }
             Ok(())
+        })
+    }
+
+    /// Replace the sealed plan while step `step` is still queued, before it is fenced for
+    /// submission. A combined record with WeCom items gets its final XML only once their media
+    /// is uploaded; saving it here means a later echo match, projection or repair reads the XML
+    /// that was submitted. Returns false when the operation has moved on.
+    pub fn update_forward_request(
+        &self,
+        account: &str,
+        id: &str,
+        step: usize,
+        request: &[u8],
+    ) -> Result<bool> {
+        if request.is_empty() {
+            bail!(codes::INVALID_FORWARD_OPERATION);
+        }
+        self.control(account, |db| {
+            let n = db.execute(
+                "UPDATE message_forwards SET encrypted_request=?3 \
+                 WHERE operation_id=?1 AND phase='queued' AND step=?2",
+                params![id, step, request],
+            )?;
+            Ok(n == 1)
         })
     }
 

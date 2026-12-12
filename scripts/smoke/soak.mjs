@@ -1,6 +1,7 @@
 // Repeats ordinary activity against the local upstream simulator and checks that
 // the hub's own storage stops growing. All accounts, data and the upstream are
-// synthetic; nothing reaches WeChat.
+// synthetic; nothing reaches WeChat. Besides messages, group changes and pins,
+// rounds post a text Moment only the account sees and delete it again.
 //
 // At each checkpoint the hub is stopped and `wx-dev audit` reads its data folder:
 // - every runtime note has a registered kind and a bounded key;
@@ -8,7 +9,8 @@
 // - notes kept forever stop growing once the contacts and groups are fixed;
 // - notes that grow with traffic grow at a steady rate per operation;
 // - no `.sqlite-admission-*` copy is left after a start;
-// - graceful shutdown checkpoints and removes `-wal`/`-shm` for both registry and control stores.
+// - graceful shutdown checkpoints and removes `-wal`/`-shm` for both registry and control stores;
+// - no staged sync reply, of messages or Moments, is left unapplied.
 // Before each checkpoint the hub must also stay quiet: while idle (with an active
 // SSE `/events/stream` consumer) it sends the simulator nothing but its notification
 // polls and heartbeats, keeps `control.sqlite-shm` mapped without inode churn, and
@@ -29,6 +31,12 @@
 //   functions in LIMITS, within their caps.
 // Every failure names the store call and its count.
 //
+// Each round also runs Moments activity (soak-moments.mjs): contacts' likes and
+// comments reach the hub through the Moments sync, and the account likes and
+// comments through the API. Each checkpoint compares the hub's Moments requests
+// with what the soak did: one sync per Moments notice, one post read per
+// notice, one request per reaction, and no sync key behind one already returned.
+//
 // SOAK_ROUNDS (default 6), SOAK_CHECKPOINT_EVERY (2), SOAK_IDLE_SECONDS (12) and
 // SOAK_SEED (1) size the run. SOAK_DATA_DIR keeps the data folder, and
 // SOAK_REPORT writes the checkpoint measurements as JSON.
@@ -40,6 +48,8 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { NativeWeChatClient } from "../../packages/shared/src/native-client.ts";
 import * as counted from "./soak-counts.mjs";
+import { MomentsActivity, findings as momentsFindings } from "./soak-moments.mjs";
+import { formatUnknownFamilies, queryScanFindings, RETENTION_ADVANCE_DAYS, retentionFindings } from "./soak-retention.mjs";
 
 const repository = resolve(import.meta.dirname, "../..");
 const binary =
@@ -88,7 +98,21 @@ const LIMITS = {
 };
 const processes = new Set();
 const checkpoints = [];
-const totals = { operations: 0, groupChanges: 0, races: 0, crashes: 0, restarts: 0, starts: 0, pins: 0, media: 0 };
+const totals = {
+  operations: 0,
+  groupChanges: 0,
+  races: 0,
+  crashes: 0,
+  restarts: 0,
+  starts: 0,
+  pins: 0,
+  folds: 0,
+  mutes: 0,
+  sends: 0,
+  media: 0,
+  sidecarOnlyMedia: 0,
+};
+let retentionReport;
 let remote;
 let hub;
 let hubToken;
@@ -96,6 +120,7 @@ let a;
 let controlToken;
 let room;
 let random = mulberry32(seed);
+let moments;
 // The hub's work counts (#960): the whole run's, summed over hub processes,
 // and the activity since the last checkpoint.
 const ledger = new counted.Ledger();
@@ -231,7 +256,15 @@ async function stopHub({ checkShutdown = false } = {}) {
   console.error(
     `shutdown: ${counted.total(shutdown.store.statements)} statements, ${counted.total(counted.writes(shutdown))} write transactions, ${counted.total(shutdown.store.opens)} opens, empty writes ${counted.describe(empty)}`,
   );
-  if (checkShutdown) assert.deepEqual(empty, [], "empty write transactions while shutting down");
+  if (checkShutdown) {
+    assert.deepEqual(empty, [], "empty write transactions while shutting down");
+    const admissionShutdown = counted.admissionFindings(
+      shutdown,
+      { maxRawFdClosesWhileOpen: 0, maxValidationCopies: 0, maxControlEvictions: 0, maxControlOwnOpens: 0 },
+      nativeRoot,
+    );
+    assert.deepEqual(admissionShutdown, [], "store admission invariant violated while shutting down");
+  }
   ledger.retire(final);
 }
 async function crashHub() {
@@ -240,8 +273,24 @@ async function crashHub() {
   await waitFor("hub killed", () => hub.child.exitCode !== null || hub.child.signalCode !== null);
   totals.crashes += 1;
 }
+// Checks the hub's Moments requests so far against what the soak did.
+async function checkMoments() {
+  const current = await state();
+  const simulated = current.accounts.find((item) => item.id === account)?.moments;
+  const asked = Object.keys(moments.expected).map((op) => `${op} ${current.requests?.[op] ?? 0}/${moments.expected[op]}`);
+  console.error(`  moments: ${asked.join(", ")} (requests/expected), ${JSON.stringify(simulated)}`);
+  const problems = momentsFindings(current.requests ?? {}, simulated, moments.expected, totals.crashes);
+  assert.deepEqual(problems, [], "Moments requests differ from the soak's activity");
+}
 async function audit() {
   const { stdout } = await execute(binary, ["audit", "--data-dir", data], { timeout: 60000, maxBuffer: 16 << 20 });
+  return JSON.parse(stdout);
+}
+async function retain(advanceDays = RETENTION_ADVANCE_DAYS) {
+  const { stdout } = await execute(binary, ["retain", "--data-dir", data, "--advance-days", advanceDays.join(",")], {
+    timeout: 60000,
+    maxBuffer: 16 << 20,
+  });
   return JSON.parse(stdout);
 }
 async function finishOperation(label, operation) {
@@ -301,26 +350,78 @@ async function round(index) {
     steps.push(() => control({ op: "inbound", account, peer: room, sender: peers[i % 2], body: `Soak group ${seed}.${index}.${i}` }));
   const sends = fixed ? 2 : between(0, 3);
   for (let i = 0; i < sends; i++)
-    steps.push(async () =>
-      settleSend(await a.sendText(account, peers[(index + i) % 2], `Soak reply ${seed}.${index}.${i}`, `soak-send-${seed}-${index}-${i}`)),
-    );
-  if (fixed || random() < 0.5)
+    steps.push(async () => {
+      totals.sends += 1;
+      return settleSend(await a.sendText(account, peers[(index + i) % 2], `Soak reply ${seed}.${index}.${i}`, `soak-send-${seed}-${index}-${i}`));
+    });
+  const mediaKinds = ["file", "image", "voice", "video", "sticker"];
+  if (fixed) {
+    // Cover every media kind (including sidecar-only sticker and failed advertised image) before checkpoint 0.
+    const kinds = index === 0 ? ["file", "image", "voice"] : ["video", "sticker"];
+    for (const kind of kinds) {
+      steps.push(() => {
+        totals.media += 1;
+        if (kind === "sticker") totals.sidecarOnlyMedia += 1;
+        return control(
+          kind === "sticker"
+            ? { op: "receive_media", account, peer: room, sender: peers[index % 2], kind }
+            : { op: "receive_media", account, peer: peers[index % 2], kind },
+        );
+      });
+    }
+    if (index === 1) {
+      steps.push(() => {
+        totals.media += 1;
+        return control({ op: "advertise_image", account, peer: peers[0] });
+      });
+    }
+  } else if (random() < 0.7) {
+    const kind = mediaKinds[index % mediaKinds.length];
     steps.push(() => {
       totals.media += 1;
-      return control({ op: "receive_media", account, peer: peers[index % 2], kind: "file" });
+      if (kind === "sticker") totals.sidecarOnlyMedia += 1;
+      return control(
+        kind === "sticker"
+          ? { op: "receive_media", account, peer: room, sender: peers[index % 2], kind }
+          : { op: "receive_media", account, peer: peers[index % 2], kind },
+      );
     });
+  }
   if (fixed || random() < 0.5)
     steps.push(async () => {
       totals.pins += 1;
       return finishOperation("pin", await a.setThreadPinned(account, peers[0], index % 2 === 0, `soak-pin-${seed}-${index}`));
     });
+  if (fixed || random() < 0.5)
+    steps.push(async () => {
+      const folded = index % 2 === 0;
+      if (folded) {
+        totals.mutes += 1;
+        await finishOperation("mute", await a.setThreadMuted(account, room, true, `soak-mute-${seed}-${index}`));
+      }
+      totals.folds += 1;
+      return finishOperation("fold", await a.setThreadFolded(account, room, folded));
+    });
+  if (fixed || random() < 0.5) steps.push(() => control({ op: "status_notification", account, operation_id: index % 2 === 0 ? 2 : 11 }));
+  steps.push(...moments.steps(index, fixed, random));
   if (!fixed)
     for (let i = steps.length - 1; i > 0; i--) {
       const j = Math.floor(random() * (i + 1));
       [steps[i], steps[j]] = [steps[j], steps[i]];
     }
   for (const step of steps) await step();
-  totals.operations += steps.length;
+  // Drive concurrent read_snapshot-backed reads alongside a write so -shm read
+  // marks update under active Store::control traffic (#1209).
+  await Promise.all([
+    a.sendText(account, peers[0], `Soak concurrent ${seed}.${index}`, `soak-concurrent-${seed}-${index}`).then(settleSend),
+    a.account(account),
+    a.thread(account, peers[0]),
+    a.thread(account, peers[1]),
+    a.messages(account, peers[0], { limit: 10 }),
+    a.group(account, room),
+  ]);
+  // A Moments post and its deletion are one step but two operations.
+  totals.operations += steps.length + 1 + moments.takeExtraOperations();
   let last;
   if (index % 2 === 1) last = await racedGroupChange(index);
   else {
@@ -506,9 +607,91 @@ function checkCost(index, activity) {
     assert.deepEqual(grew, [], "store work per operation grew after the first checkpoint");
   }
 }
+// Store admission and WAL-lock invariants (#1209), kept separate from
+// LIMITS.idle and retention bounds. Every failure names the counter and caller.
+const TRACK_RAW_FD_OPENS = process.platform !== "win32";
+async function probeHubWalLocks() {
+  const hubDir = join(data, "hub");
+  const controlDb = join(hubDir, "accounts", account, "agent", "control.sqlite");
+  const registryDb = join(hubDir, "registry.sqlite");
+  const targets = [controlDb, registryDb];
+
+  const before = await hubCounts();
+  for (const database of targets) {
+    const { stdout } = await execute(binary, ["wal-probe", "--database", database, "--pid", String(hub.child.pid)], {
+      timeout: 30000,
+    });
+    const probe = JSON.parse(stdout);
+    assert.ok(probe.shmBytes >= 32768, `wal-probe on ${database} reported unexpected shmBytes=${probe.shmBytes}`);
+  }
+  // Confirm the hub keeps serving reads on its cached connection after the
+  // second process joined WAL mode and closed.
+  await a.account(account);
+  await a.thread(account, peers[0]);
+  const after = await hubCounts();
+  const delta = counted.since(after, before);
+  const findings = counted.admissionFindings(
+    delta,
+    {
+      maxRawFdClosesWhileOpen: 0,
+      maxValidationCopies: 0,
+      maxControlEvictions: 0,
+      maxControlOwnOpens: 0,
+      ...(TRACK_RAW_FD_OPENS ? { maxRawFdOpens: 0 } : {}),
+    },
+    nativeRoot,
+  );
+  assert.deepEqual(findings, [], "second-process WAL probe disrupted hub admission invariants");
+}
+function checkAdmissionWindow(phase, report, { maxRawFdOpens = 0 } = {}) {
+  const findings = counted.admissionFindings(
+    report,
+    {
+      maxRawFdClosesWhileOpen: 0,
+      maxValidationCopies: 0,
+      maxControlEvictions: 0,
+      maxControlOwnOpens: 0,
+      ...(TRACK_RAW_FD_OPENS ? { maxRawFdOpens } : {}),
+    },
+    nativeRoot,
+  );
+  assert.deepEqual(findings, [], `store admission invariant violated during ${phase}`);
+}
+function checkRunAdmissionInvariants(run) {
+  const admission = run.store.admission;
+  console.error(
+    `admission over the run (${totals.starts} hub starts, ${totals.crashes} crashes): rawFdOpens ${counted.total(admission.rawFdOpens)}, rawFdClosesWhileOpen ${counted.total(admission.rawFdClosesWhileOpen)}, validationCopies ${counted.total(admission.validationCopies)}, controlEvictions ${counted.total(admission.controlEvictions)}, controlOwnOpens ${counted.total(counted.ownControlOpens(run))}`,
+  );
+  const findings = counted.admissionFindings(
+    run,
+    {
+      maxRawFdClosesWhileOpen: 0,
+      // Initial schema migration (registry + control = 2) plus at most one
+      // copy-validation per database after each SIGKILL crash; clean restarts
+      // open in place with zero validation copies.
+      maxValidationCopies: 2 + totals.crashes * 2,
+      maxControlEvictions: 0,
+      // Initial register() open (1) + one open per hub start + one validation
+      // probe open on initial migration (1) and each crash restart.
+      maxControlOwnOpens: totals.starts + 2 + totals.crashes,
+      // On Unix, raw descriptor opens happen only at start-up (probe + family
+      // members for registry and control, plus first-WAL -wal/-shm pin), never
+      // per call. On Windows, handles are reopened per remember() to avoid
+      // DELETE_PENDING, so skip the raw-open cap there.
+      ...(TRACK_RAW_FD_OPENS ? { maxRawFdOpens: totals.starts * 6 + totals.crashes * 4 } : {}),
+    },
+    nativeRoot,
+  );
+  assert.deepEqual(findings, [], "store admission invariants violated over the run");
+}
 async function checkpoint(afterRound) {
   const idleMetrics = await idle();
   const activity = ledger.takeActivity();
+  // A clean restart settles WAL before stopping; its first read_snapshot in
+  // the next round creates and pins -wal and -shm once (at most 2 raw opens).
+  checkAdmissionWindow(`checkpoint ${checkpoints.length} activity`, activity, { maxRawFdOpens: 2 });
+  checkAdmissionWindow(`checkpoint ${checkpoints.length} idle`, idleMetrics.work, { maxRawFdOpens: 0 });
+  await probeHubWalLocks();
   await stopHub({ checkShutdown: true });
   totals.restarts += 1;
   const hubDir = join(data, "hub");
@@ -525,6 +708,7 @@ async function checkpoint(afterRound) {
   const store = report.accounts[account];
   assert.ok(store, "audit found the account");
   assert.equal(store.walBytes, 0, `expected settled control.sqlite WAL (0 bytes) after graceful shutdown, got ${store.walBytes}`);
+  assert.equal(store.pendingSync, 0, "staged sync replies left unapplied after activity stopped");
   const point = { afterRound, operations: totals.operations, requests: await requests(), idle: idleMetrics, activity, store, leftovers: report.leftovers };
   checkpoints.push(point);
   const index = checkpoints.length - 1;
@@ -532,7 +716,8 @@ async function checkpoint(afterRound) {
     `checkpoint ${index} after round ${afterRound}: ${store.rows} notes, ${store.bytes} bytes, longest key ${store.maxKey}, file ${store.fileBytes} bytes (WAL ${store.walBytes}, journal ${store.journalBytes}), ${totals.operations} operations`,
   );
   checkCost(index, activity);
-  assert.equal(store.unknownRows, 0, `notes of no registered kind: ${JSON.stringify(store.unknownSamples)}`);
+  await checkMoments();
+  assert.equal(store.unknownRows, 0, `notes of no registered kind:\n  ${formatUnknownFamilies(store).join("\n  ")}`);
   assert.equal(store.oversizedRows, 0, "notes with oversized keys");
   assert.equal(store.malformedRows, 0, `notes whose key doesn't match its kind: ${JSON.stringify(store.malformedSamples)}`);
   const pending = Object.entries(store.families)
@@ -575,6 +760,138 @@ async function checkpoint(afterRound) {
   await beginActivity();
 }
 
+const largeRuntimeRows = setting("SOAK_LARGE_RUNTIME_ROWS", 200_000);
+const largeMediaRows = setting("SOAK_LARGE_MEDIA_ROWS", 20_000);
+let largeStoreReport = null;
+
+async function seedLargeStore() {
+  const { stdout } = await execute(
+    binary,
+    ["seed-large", "--data-dir", data, "--account", account, "--runtime-rows", String(largeRuntimeRows), "--media-rows", String(largeMediaRows)],
+    { timeout: 60000, maxBuffer: 16 << 20 },
+  );
+  return JSON.parse(stdout);
+}
+
+async function checkExecutedQueryPlans(executedSql) {
+  assert.ok(executedSql.length > 0, "expected #960 trace hook to record executed SQL queries");
+  const planFile = join(data, "observed-queries.json");
+  await writeFile(planFile, JSON.stringify(executedSql));
+  try {
+    const { stdout } = await execute(binary, ["check-plans", "--file", planFile], {
+      timeout: 60000,
+      maxBuffer: 16 << 20,
+    });
+    return JSON.parse(stdout);
+  } catch (error) {
+    const detail = error.stderr || error.stdout || error.message;
+    throw new Error(`query plan guard failed (${executedSql.length} distinct queries checked):\n${detail}`, { cause: error });
+  } finally {
+    await rm(planFile, { force: true }).catch(() => {});
+  }
+}
+
+// Wait until startup `spawn_media_storage_maintenance` finishes its initial
+// sweep/compaction/retention pass on the seeded large store so its one-time
+// startup scans don't race the steady-state workload measurement window.
+async function waitStartupMaintenanceSettled() {
+  const maintenanceFns = new Set([
+    "sweep_media_files",
+    "embedded_media_payloads",
+    "retention_step",
+    "recreatable_plan_candidates_after",
+    "voice_plans_after",
+    "reusable_sticker_acquisitions_after",
+    "old_blocked_batches_after",
+  ]);
+  const maintenanceCount = (report) => {
+    let sum = 0;
+    for (const entry of report.store.statements ?? []) {
+      const fnName = counted.functionOf(entry.label, nativeRoot);
+      if (fnName && maintenanceFns.has(fnName)) sum += entry.count;
+    }
+    return sum;
+  };
+  let prev = -1;
+  let stable = 0;
+  let sawRetention = false;
+  for (let i = 0; i < 60; i++) {
+    const snap = await hubCounts();
+    const cur = maintenanceCount(snap);
+    if (!sawRetention && (snap.store.statements ?? []).some((e) => counted.functionOf(e.label, nativeRoot) === "retention_step")) {
+      sawRetention = true;
+    }
+    if (sawRetention && cur === prev) {
+      stable++;
+      if (stable >= 2) return;
+    } else {
+      stable = 0;
+      prev = cur;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+// Seeds a stopped store to #1209 scale, runs one normal workload round plus
+// a short idle window so 1-second background loops execute against the large
+// tables, and asserts count bounds on SQLite FULLSCAN_STEP and AUTOINDEX plus
+// EXPLAIN QUERY PLAN checks on every SQL statement seen during the entire soak.
+async function checkLargeStoreQueries() {
+  const seeded = await seedLargeStore();
+  await startHub();
+  await waitConnected();
+  await waitStartupMaintenanceSettled();
+  const before = await hubCounts();
+  const largeRoundIndex = rounds % 3 === 2 ? rounds + 1 : rounds;
+  await round(largeRoundIndex);
+  await new Promise((resolve) => setTimeout(resolve, 4000));
+  const after = await hubCounts();
+  await stopHub();
+  const delta = counted.since(after, before);
+  const fullscan = counted.named(delta.store.queries.fullscanSteps, nativeRoot);
+  const autoindex = counted.named(delta.store.queries.autoindexRows, nativeRoot);
+  console.error(
+    `large-store soak (${seeded.runtimeRows} runtime, ${seeded.mediaRows} media): fullscanSteps=${counted.describe(fullscan, 10)}; autoindexRows=${counted.describe(autoindex, 10)}`,
+  );
+  const scanFindings = queryScanFindings(delta, nativeRoot);
+  const allSql = ledger.run.store.queries.executedSql;
+  let planError = null;
+  let planResult = null;
+  try {
+    planResult = await checkExecutedQueryPlans(allSql);
+    console.error(`query-plan guard: checked ${planResult.checked} distinct SQL queries across registry.sqlite and control.sqlite (0 findings)`);
+  } catch (error) {
+    planError = error;
+    console.error(error.message);
+  }
+  assert.deepEqual(scanFindings, [], `large-store SQLite scan/autoindex bounds exceeded:\n  ${scanFindings.join("\n  ")}`);
+  if (planError) throw planError;
+  largeStoreReport = {
+    seeded,
+    fullscanSteps: delta.store.queries.fullscanSteps,
+    autoindexRows: delta.store.queries.autoindexRows,
+    checkedQueries: planResult.checked,
+  };
+}
+
+// Runs count-based simulated-time retention passes on the stopped hub store
+// and checks that every runtime family and sidecar table drains to its
+// workload-derived bound.
+async function checkRetention() {
+  const report = await retain();
+  const passes = report.accounts?.[account] ?? [];
+  assert.ok(passes.length === RETENTION_ADVANCE_DAYS.length, `expected ${RETENTION_ADVANCE_DAYS.length} retention passes, got ${passes.length}`);
+  for (const pass of passes) {
+    const tables = Object.fromEntries((pass.audit.storage?.tables ?? []).map((t) => [t.name, t.rows]));
+    console.error(
+      `retention +${pass.days}d: finished=${pass.finished} steps=${pass.steps} compacted=${pass.compacted} runtime=${pass.audit.rows} (unknown=${pass.audit.unknownRows}) media_assets=${tables.media_assets ?? 0} media_jobs=${tables.media_jobs ?? 0} apply_intents=${tables.apply_intents ?? 0} operations=${tables.operations ?? 0} retired_keys=${pass.audit.storage?.retiredKeys ?? 0}`,
+    );
+  }
+  retentionReport = passes;
+  const findings = retentionFindings(passes, totals);
+  assert.deepEqual(findings, [], `sidecar retention bounds exceeded:\n  ${findings.join("\n  ")}`);
+}
+
 try {
   remote = await start("upstream");
   controlToken = (await readFile(remote.ready.controlTokenFile, "utf8")).trim();
@@ -582,6 +899,8 @@ try {
   await login();
   const created = await finishOperation("create soak group", await a.createGroup(account, { members: peers, name: "Soak group" }, `soak-group-${seed}`));
   room = created.result.groupId;
+  moments = new MomentsActivity({ client: () => a, control, requests, waitFor, finishOperation, account, peers, seed });
+  await moments.setup();
   await beginActivity();
   console.error(`soak: ${rounds} rounds, checkpoint every ${checkpointEvery}, idle ${idleSeconds}s, seed ${seed}`);
   for (let index = 0; index < rounds; index++) {
@@ -598,6 +917,7 @@ try {
   const units = { starts: totals.starts, pins: totals.pins, media: totals.media };
   const emptyFindings = counted.emptyWriteFindings(ledger.run, LIMITS.knownEmptyWrites, units, nativeRoot);
   assert.deepEqual(emptyFindings, [], "empty write transactions beyond LIMITS.knownEmptyWrites");
+  checkRunAdmissionInvariants(ledger.run);
   const counts = await requests();
   // Each change fetches the roster once, plus once per injected failure, and a
   // restart can interrupt a refresh after its roster lookup.
@@ -605,9 +925,15 @@ try {
     (counts.room ?? 0) <= totals.groupChanges + totals.races + totals.restarts + totals.crashes + 2,
     `roster lookups ${counts.room} for ${totals.groupChanges} group changes`,
   );
+  await checkRetention();
+  await checkLargeStoreQueries();
   console.log(JSON.stringify({ ok: true, rounds, seed, totals, checkpoints: checkpoints.length }));
 } finally {
-  if (process.env.SOAK_REPORT) await writeFile(process.env.SOAK_REPORT, JSON.stringify({ rounds, seed, totals, checkpoints, runCounts: ledger.run }, null, 2));
+  if (process.env.SOAK_REPORT)
+    await writeFile(
+      process.env.SOAK_REPORT,
+      JSON.stringify({ rounds, seed, totals, checkpoints, retention: retentionReport, largeStore: largeStoreReport, runCounts: ledger.run }, null, 2),
+    );
   if (remote && controlToken) {
     await fetch(`http://${remote.ready.upstream}/shutdown`, {
       method: "POST",

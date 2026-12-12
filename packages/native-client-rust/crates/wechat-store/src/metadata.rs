@@ -36,12 +36,21 @@ impl Store {
             Ok(())
         })
     }
-    /// Queued exact contact lookups for versioned personal remarks, oldest first.
-    pub fn contact_remark_refreshes(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    /// Queued contact lookups, oldest first: exact lookups for versioned
+    /// personal remarks (`contact-remark-refresh:`) and WeCom lookups and
+    /// label fetches (`openim-refresh:`, `openim-labels:`). One read serves
+    /// both queues, so an idle worker pass costs no extra statement.
+    pub fn queued_lookups(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
         self.control(account, |db| {
-            let mut q = db.prepare(
-                "SELECT key,value FROM runtime WHERE key GLOB 'contact-remark-refresh:*' ORDER BY rowid LIMIT 8",
-            )?;
+            // Each queue gets its own share of the one read, so neither can
+            // keep the other out.
+            let mut q = db.prepare(concat!(
+                "SELECT key,value FROM (SELECT key,value FROM runtime ",
+                "WHERE key GLOB 'contact-remark-refresh:*' ORDER BY rowid LIMIT 8) ",
+                "UNION ALL SELECT key,value FROM (SELECT key,value FROM runtime ",
+                "WHERE key GLOB 'openim-refresh:*' OR key GLOB 'openim-labels:*' ",
+                "ORDER BY rowid LIMIT 16)",
+            ))?;
             let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -56,17 +65,41 @@ impl Store {
         })
     }
     pub fn pending_metadata(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        self.control(account,|db|{let mut q=db.prepare("SELECT substr(p.key,18),r.value FROM runtime p JOIN runtime r ON r.key='metadata-receipt:'||substr(p.key,18) WHERE p.key LIKE 'metadata-pending:%' ORDER BY p.key LIMIT 1000")?;let rows=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?;Ok(rows.collect::<rusqlite::Result<_>>()?)})
+        self.control(account, |db| {
+            let mut q = db.prepare(crate::prefix_sql::PENDING_METADATA)?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
     pub fn finish_metadata(
         &self,
         account: &str,
         id: &str,
         cursor: Option<(&str, &[u8])>,
-        summary: &serde_json::Value,
+        summary: &MetadataChangedEvent,
     ) -> Result<()> {
-        self.control(account,|db|{let tx=db.transaction()?;let pending=format!("metadata-pending:{id}");let n=tx.execute("DELETE FROM runtime WHERE key=?1",[&pending])?;if n==0{return Ok(())};tx.execute("DELETE FROM runtime WHERE key=?1",[format!("metadata-hydrated:{id}")])?;if let Some((key,sealed))=cursor{if !matches!(key,"metadata-contacts-cursor"|"metadata-groups-cursor"){bail!("invalid metadata cursor key")};tx.execute("INSERT INTO runtime VALUES(?1,?2)ON CONFLICT(key)DO UPDATE SET value=excluded.value",params![key,sealed])?;}
-   let seq:i64=tx.query_row("SELECT COALESCE(MAX(sequence),0)+1 FROM events",[],|r|r.get(0))?;tx.execute("INSERT INTO events VALUES(?1,'metadata.changed',?2,?3)",params![seq,serde_json::to_string(summary)?,chrono::Utc::now().to_rfc3339()])?;crate::trim_events(&tx)?;tx.commit()?;Ok(())})
+        self.control(account, |db| {
+            let tx = db.transaction()?;
+            let pending = format!("metadata-pending:{id}");
+            let n = tx.execute("DELETE FROM runtime WHERE key=?1", [&pending])?;
+            if n == 0 {
+                return Ok(());
+            }
+            delete_page_progress(&tx, id)?;
+            if let Some((key, sealed)) = cursor {
+                if !matches!(key, "metadata-contacts-cursor" | "metadata-groups-cursor") {
+                    bail!("invalid metadata cursor key")
+                };
+                tx.execute(
+                    "INSERT INTO runtime VALUES(?1,?2)ON CONFLICT(key)DO UPDATE SET value=excluded.value",
+                    params![key, sealed],
+                )?;
+            }
+            crate::insert_event_now(&tx, summary)?;
+            crate::trim_events(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
     /// Retire a pending metadata receipt that can never apply (for example,
     /// because a newer revision superseded it) without advancing any cursor or
@@ -78,14 +111,23 @@ impl Store {
                 "DELETE FROM runtime WHERE key=?1",
                 [format!("metadata-pending:{id}")],
             )?;
-            tx.execute(
-                "DELETE FROM runtime WHERE key=?1",
-                [format!("metadata-hydrated:{id}")],
-            )?;
+            delete_page_progress(&tx, id)?;
             tx.commit()?;
             Ok(removed > 0)
         })
     }
+}
+
+/// Delete a metadata receipt's catalog progress: its hydration checkpoint and
+/// the pass counts of records that couldn't be read.
+fn delete_page_progress(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+    for prefix in ["metadata-hydrated:", "metadata-unreadable:"] {
+        tx.execute(
+            "DELETE FROM runtime WHERE key=?1",
+            [format!("{prefix}{id}")],
+        )?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -121,7 +163,11 @@ impl Store {
             let tx = db.transaction()?;
             let changed = tx.execute("UPDATE apply_intents SET state='projected' WHERE id=?1 AND stream='stickers' AND state!='projected'", [id])?;
             if changed != 0 {
-                tx.execute("INSERT INTO events(kind,data_json,created_at) VALUES('sticker-collections.changed',?1,?2)", params![serde_json::json!({"collectionId":"saved","revision":revision}).to_string(),chrono::Utc::now().to_rfc3339()])?;
+                let event = StickerCollectionsChangedEvent {
+                    collection_id: StickerCollectionId::Saved,
+                    revision: revision.to_owned(),
+                };
+                crate::insert_event_now(&tx, &event)?;
                 crate::trim_events(&tx)?;
             }
             tx.commit()?;
@@ -168,7 +214,11 @@ impl Store {
         self.control(account,|db| {
             let tx=db.transaction()?;
             if tx.execute("UPDATE apply_intents SET state='projected' WHERE id=?1 AND stream='sticker_packs' AND state!='projected'",[id])? != 0 {
-                tx.execute("INSERT INTO events(kind,data_json,created_at) VALUES('sticker-collections.changed',?1,?2)",params![serde_json::json!({"collectionId":"packs","revision":revision}).to_string(),chrono::Utc::now().to_rfc3339()])?;
+                let event = StickerCollectionsChangedEvent {
+                    collection_id: StickerCollectionId::Packs,
+                    revision: revision.to_owned(),
+                };
+                crate::insert_event_now(&tx, &event)?;
                 crate::trim_events(&tx)?;
             }tx.commit()?;Ok(())
         })
@@ -178,6 +228,15 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn empty_summary() -> MetadataChangedEvent {
+        MetadataChangedEvent {
+            failed_items: 0,
+            kind: MetadataKind::Contacts,
+            profile_projection: ProfileProjection::Complete,
+            receipt_id: "receipt-test".into(),
+            record_count: 0,
+        }
+    }
     #[test]
     fn staged_metadata_and_applied_cursor_are_separate_atomic_and_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -197,7 +256,7 @@ mod tests {
                 "one",
                 "receipt-test",
                 Some(("metadata-groups-cursor", b"sealed-cursor")),
-                &serde_json::json!({"recordCount":0})
+                &empty_summary()
             )
             .is_err());
         assert_eq!(store.pending_metadata("one").unwrap().len(), 1);
@@ -217,7 +276,7 @@ mod tests {
                     "one",
                     "receipt-test",
                     Some(("metadata-groups-cursor", b"sealed-cursor")),
-                    &serde_json::json!({"recordCount":0}),
+                    &empty_summary(),
                 )
                 .unwrap();
         }
@@ -246,12 +305,15 @@ mod tests {
             .put_runtime("one", "metadata-hydrated:finished-id", b"progress")
             .unwrap();
         store
-            .finish_metadata("one", "finished-id", None, &serde_json::json!({}))
+            .put_runtime("one", "metadata-unreadable:finished-id", b"passes")
             .unwrap();
-        assert!(store
-            .runtime("one", "metadata-hydrated:finished-id")
-            .unwrap()
-            .is_none());
+        store
+            .finish_metadata("one", "finished-id", None, &empty_summary())
+            .unwrap();
+        for prefix in ["metadata-hydrated:", "metadata-unreadable:"] {
+            let key = format!("{prefix}finished-id");
+            assert!(store.runtime("one", &key).unwrap().is_none());
+        }
         assert_eq!(store.events("one", 0, 100).unwrap().len(), 1);
 
         store
@@ -260,13 +322,16 @@ mod tests {
         store
             .put_runtime("one", "metadata-hydrated:superseded-id", b"progress")
             .unwrap();
+        store
+            .put_runtime("one", "metadata-unreadable:superseded-id", b"passes")
+            .unwrap();
         assert!(store.discard_metadata("one", "superseded-id").unwrap());
         assert!(!store.discard_metadata("one", "superseded-id").unwrap());
         assert!(store.pending_metadata("one").unwrap().is_empty());
-        assert!(store
-            .runtime("one", "metadata-hydrated:superseded-id")
-            .unwrap()
-            .is_none());
+        for prefix in ["metadata-hydrated:", "metadata-unreadable:"] {
+            let key = format!("{prefix}superseded-id");
+            assert!(store.runtime("one", &key).unwrap().is_none());
+        }
         // Discarding never emits metadata.changed.
         assert_eq!(store.events("one", 0, 100).unwrap().len(), 1);
     }

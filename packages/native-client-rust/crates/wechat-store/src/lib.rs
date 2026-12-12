@@ -2,8 +2,8 @@
 mod account_removal;
 mod admission;
 pub use admission::{
-    inspect_readonly as inspect_database_readonly, read_accounts_immutable, DatabaseInspection,
-    DatabaseMemberInspection, WalInspection,
+    inspect_readonly as inspect_database_readonly, probe_wal_locks, read_accounts_immutable,
+    DatabaseInspection, DatabaseMemberInspection, WalInspection, WalLockProbeReport,
 };
 mod authorization;
 mod call_actions;
@@ -11,48 +11,75 @@ pub use call_actions::{CallActionRecord, CallLocalEndReason, CallSessionStatus};
 mod checkpoint;
 mod contact_mutations;
 pub mod copy;
+mod event_catalogue;
 mod event_counts;
+mod event_payloads;
 mod event_receipts;
+pub(crate) use event_catalogue::{insert_event, insert_event_now};
+pub use event_catalogue::{Diagnostic, EventAudience, EventData, EventKind, EventPayload};
 pub use event_counts::{counts_since, describe_counts, EventCounts};
+pub use event_payloads::*;
 mod group_mutations;
 pub use contact_mutations::*;
 mod media;
 mod media_files;
 mod message_forwards;
 mod metadata;
+mod moment_comments;
+mod moment_posts;
+mod moment_sync;
+mod operation_kind;
 mod operations;
+pub use operation_kind::OperationKind;
 mod outbox;
 mod outgoing_recall;
 mod pagination;
 mod read_snapshot;
 mod recalls;
 mod registry;
+mod reliable_sync;
+pub use reliable_sync::ReliableStream;
 mod retention;
 pub mod runtime_keys;
+mod storage_usage;
 pub use runtime_keys::{audit_runtime, RuntimeAudit, MAX_RUNTIME_KEY};
+mod queries;
+pub mod query_plan_guard;
+pub(crate) use queries as prefix_sql;
+pub(crate) use queries::APPLY_INTENT_STREAMS_SQL;
 #[cfg(test)]
 mod schema_interface_tests;
 mod settings;
 mod store_counts;
-pub use store_counts::{Database, Label, StoreCounts, TransactionKind, TransactionLabel};
+pub use store_counts::{
+    AdmissionCounts, Database, ExecutedSql, Label, StoreCounts, TransactionKind, TransactionLabel,
+};
 pub mod vault;
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 pub use group_mutations::*;
 pub use media::*;
 pub use message_forwards::*;
+pub use moment_comments::*;
+pub use moment_posts::*;
 pub use operations::*;
 pub use outgoing_recall::*;
 pub use pagination::*;
 pub use recalls::*;
 pub use retention::{
-    aged_runtime, key_digest, BlockedControlCount, RetentionStep, RuntimeRetention,
-    SkippedControlCount, StorageCount, StorageUsage, IDLE_ASSET_DAYS, READ_NOTIFICATION,
-    RECENT_MESSAGE_BATCHES, REVIEW_DAYS, REVIEW_LIMIT,
+    aged_runtime, key_digest, AccountTrimReport, PreviewAccountStore, RecreatableAssetCandidate,
+    RetentionStep, RuntimeRetention, TrimCount, TrimOutcome, IDLE_ASSET_DAYS, PHASE_MARKER_DAYS,
+    READ_NOTIFICATION, RECENT_MESSAGE_BATCHES, REVIEW_DAYS, REVIEW_LIMIT, SIDECAR_MEDIA_DAYS,
+    SIDECAR_MEDIA_MAX_BYTES, SIDECAR_MEDIA_MAX_COUNT, SKIPPED_CONTROL_PER_FORM,
+    SKIPPED_CONTROL_TOTAL,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 pub use settings::AccountSettings;
+pub use storage_usage::{
+    read_storage_usage, runtime_family_name, BlockedControlCount, SkippedControlCount,
+    StorageCount, StorageUsage,
+};
 use wechat_error::codes;
 /// Events the log keeps, newest first.
 pub const EVENT_LIMIT: i64 = 10_000;
@@ -61,6 +88,18 @@ pub const EVENT_LIMIT: i64 = 10_000;
 /// keep fewer rows than the limit. A reader whose cursor is older than the
 /// oldest kept event gets `event_cursor_expired`.
 pub(crate) fn trim_events(db: &Connection) -> rusqlite::Result<usize> {
+    // Fast path: `sequence` is an INTEGER PRIMARY KEY, so when
+    // `MAX(sequence) - MIN(sequence) < EVENT_LIMIT` the table cannot hold more
+    // than `EVENT_LIMIT` rows. Each scalar subquery is an O(log N) B-Tree seek
+    // with zero full-table scan steps.
+    let span: Option<i64> = db.query_row(
+        "SELECT (SELECT MAX(sequence) FROM events) - (SELECT MIN(sequence) FROM events)",
+        [],
+        |r| r.get(0),
+    )?;
+    if span.is_none_or(|s| s < EVENT_LIMIT) {
+        return Ok(0);
+    }
     db.execute(
         "DELETE FROM events WHERE sequence<(SELECT sequence FROM events ORDER BY sequence DESC LIMIT 1 OFFSET ?1)",
         [EVENT_LIMIT - 1],
@@ -87,6 +126,24 @@ impl std::fmt::Display for MediaQueueFullError {
 }
 
 impl std::error::Error for MediaQueueFullError {}
+
+/// Smallest UTF-8 string strictly greater than every string starting with
+/// `prefix` under SQLite's `BINARY` collation, so `col >= prefix AND col < end`
+/// uses the primary-key index instead of a full-table `substr()` or `LIKE` scan.
+pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(ch) = chars.pop() {
+        let mut next = u32::from(ch) + 1;
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(upper) = char::from_u32(next) {
+            chars.push(upper);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
 
 /// Reject overlapping source/control roots before a caller initializes the store.
 pub fn validate_source_placement(data_dir: &Path, source: &Path) -> Result<()> {
@@ -196,6 +253,31 @@ pub struct Account {
 /// The `registry.sqlite` schema version after every migration.
 pub const REGISTRY_SCHEMA_VERSION: i64 = 4;
 
+/// An open `control.sqlite` SQLite connection paired with the pinned admission
+/// descriptors that must outlive it on Unix (field order closes `db` first).
+pub(crate) struct HeldControl {
+    pub(crate) db: Connection,
+    pub(crate) handles: Arc<admission::PinnedHandles>,
+}
+
+impl HeldControl {
+    pub(crate) fn close_without_checkpoint(self) {
+        let Self { db, handles } = self;
+        Store::close_without_checkpoint(db);
+        drop(handles);
+    }
+
+    pub(crate) fn close(self) -> rusqlite::Result<()> {
+        let Self { db, handles } = self;
+        let result = db.close().map_err(|(_, error)| error);
+        drop(handles);
+        result
+    }
+}
+
+type ActiveHandles =
+    Mutex<std::collections::BTreeMap<PathBuf, std::sync::Weak<admission::PinnedHandles>>>;
+
 pub struct Store {
     pub root: PathBuf,
     pub server_id: String,
@@ -203,9 +285,10 @@ pub struct Store {
     /// [`registry`]).
     db: Mutex<Option<registry::Registry>>,
     admitted: Mutex<admission::AdmissionCache>,
-    controls: Mutex<std::collections::BTreeMap<PathBuf, Connection>>,
+    controls: Mutex<std::collections::BTreeMap<PathBuf, HeldControl>>,
+    active_handles: Arc<ActiveHandles>,
     _lease: Arc<Lease>,
-    snapshot: Option<(String, Mutex<Option<Connection>>)>,
+    snapshot: Option<(String, Mutex<Option<HeldControl>>)>,
     counters: Arc<store_counts::Counters>,
 }
 
@@ -216,6 +299,20 @@ impl Drop for Store {
 }
 
 impl Store {
+    pub(crate) fn pinned_handles(&self, path: &Path) -> (Arc<admission::PinnedHandles>, bool) {
+        let mut active = self
+            .active_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = active.get(path).and_then(std::sync::Weak::upgrade) {
+            return (existing, true);
+        }
+        let handles = Arc::new(admission::PinnedHandles::default());
+        active.insert(path.to_owned(), Arc::downgrade(&handles));
+        (handles, false)
+    }
+
     pub(crate) fn close_without_checkpoint(db: Connection) {
         let _ = db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -226,24 +323,27 @@ impl Store {
 
     pub(crate) fn close_cached_control(
         path: &Path,
-        db: Connection,
+        held: HeldControl,
         admitted: &mut admission::AdmissionCache,
     ) -> rusqlite::Result<()> {
         let unchanged = admitted
             .get(path)
             .and_then(|known| known.unchanged(path).ok())
             .unwrap_or(false);
-        // Release held admission read handles before SQLite closes and unlinks
-        // `-wal`/`-shm` so Windows does not leave companions in DELETE_PENDING.
+        // On Windows, `PinnedHandles` holds nothing so removing from `admitted`
+        // releases all read handles before SQLite unlinks `-wal`/`-shm` (no
+        // DELETE_PENDING). On Unix, `held.handles` keeps `""`/`"-shm"` pinned
+        // until after `db.close()` (and until any active `read_snapshot` drops)
+        // so closing descriptors never strips POSIX WAL locks (#1209).
         admitted.remove(path);
         if !unchanged {
             // The on-disk family changed or failed validation externally; close
             // without checkpointing or unlinking `-wal`/`-shm` so admission can
             // inspect the untouched files.
-            Self::close_without_checkpoint(db);
+            held.close_without_checkpoint();
             return Ok(());
         }
-        let result = db.close().map_err(|(_, error)| error);
+        let result = held.close();
         if wechat_platform::use_current_user_default_owner().is_err() {
             let _ = admission::reclaim_companions(path);
         }
@@ -271,8 +371,8 @@ impl Store {
             let mut guard = snapshot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(conn) = guard.take() {
-                if let Err((_, error)) = conn.close() {
+            if let Some(held) = guard.take() {
+                if let Err(error) = held.close() {
                     record(error.into());
                 }
             }
@@ -341,17 +441,23 @@ impl Store {
             bail!("registry must be an owner-only regular file");
         }
         let counters = Arc::<store_counts::Counters>::default();
-        let counted = store_counts::Counted::new(counters.clone(), Database::Registry);
-        let (db, server_id) =
-            admission::open_prepared(&db_path, &counted, None, REGISTRY_SCHEMA_VERSION, |db| {
-                Self::prepare_registry(db, initialize)
-            })?;
+        let counted =
+            store_counts::Counted::new(counters.clone(), Database::Registry).for_path(&db_path);
+        let (db, server_id) = admission::open_prepared(
+            &db_path,
+            &counted,
+            None,
+            None,
+            REGISTRY_SCHEMA_VERSION,
+            |db| Self::prepare_registry(db, initialize),
+        )?;
         Ok(Self {
             root,
             server_id,
             db: Mutex::new(Some(registry::Registry::mirrored(db)?)),
             admitted: Mutex::new(Default::default()),
             controls: Mutex::new(Default::default()),
+            active_handles: Arc::default(),
             _lease: Arc::new(lease),
             snapshot: None,
             counters,
@@ -545,7 +651,11 @@ impl Store {
             .open(&control_path)?;
         let control = Connection::open(&control_path)?;
         self.counted(Database::Control).attach(&control);
-        control.execute_batch("CREATE TABLE copy_receipts(id INTEGER PRIMARY KEY,manifest_json TEXT NOT NULL); PRAGMA user_version=1;")?;
+        control.execute_batch(
+            "PRAGMA auto_vacuum=INCREMENTAL; \
+             CREATE TABLE copy_receipts(id INTEGER PRIMARY KEY,manifest_json TEXT NOT NULL); \
+             PRAGMA user_version=1;",
+        )?;
         if let Some(m) = manifest {
             control.execute(
                 "INSERT INTO copy_receipts(manifest_json) VALUES(?1)",

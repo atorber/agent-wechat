@@ -34,15 +34,7 @@ fn read(db: &Connection, account: &str, id: &str) -> Result<StoredGroupMutation>
 }
 fn write(tx: &rusqlite::Transaction<'_>, op: &Operation) -> Result<()> {
     tx.execute("UPDATE operations SET state=?2,result_json=?3,updated_at=?4 WHERE id=?1 AND kind='group_mutation'",params![op.id,op.state,serde_json::to_string(&op.result)?,op.updated_at])?;
-    tx.execute(
-        "INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",
-        params![
-            serde_json::to_string(
-                &serde_json::json!({"id":op.id,"kind":op.kind,"state":op.state})
-            )?,
-            op.updated_at
-        ],
-    )?;
+    crate::insert_event(tx, &OperationUpdatedEvent::of(op), &op.updated_at)?;
     crate::trim_events(tx)?;
     Ok(())
 }
@@ -210,7 +202,9 @@ impl Store {
             let prior = read(&tx, &op.account_id, &op.id)?;
             let allowed = match prior.phase.as_str() {
                 "queued" => matches!(phase, "failed" | "cancelled" | "needs_review"),
-                "submitting" => phase == "needs_review",
+                // A settings change whose reply was lost is safe to repeat,
+                // so the core ends it as failed rather than for review.
+                "submitting" => matches!(phase, "needs_review" | "failed"),
                 "received" => matches!(phase, "queued" | "projecting" | "failed" | "needs_review"),
                 "projecting" => matches!(
                     phase,

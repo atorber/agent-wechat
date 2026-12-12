@@ -506,7 +506,7 @@ pub(crate) fn render_for_read(
 }
 
 /// The chat-list summary our writer stores for a saved message, as for an
-/// incoming one: its text, notice, card label or app title.
+/// incoming one: its text, notice, card label, app title or call kind.
 fn stored_session_summary(msg: &wechat_profile::Message, own: Option<&str>) -> String {
     let content = msg.content.text.as_deref().unwrap_or_default();
     match msg.message_type {
@@ -533,6 +533,9 @@ fn stored_session_summary(msg: &wechat_profile::Message, own: Option<&str>) -> S
         APP_TYPE => crate::quotes::message_app_for(msg, own)
             .and_then(|app| app.title)
             .unwrap_or_default(),
+        kind if kind == i64::from(crate::call_records::CALL_RECORD_TYPE) => {
+            crate::call_records::stored_session_summary(content)
+        }
         _ => String::new(),
     }
 }
@@ -585,16 +588,16 @@ impl Core {
             return Ok(());
         };
         let id = message_id(&source)?;
-        let direction = if message.outgoing {
-            "outgoing"
-        } else {
-            "incoming"
-        };
+        let direction = crate::MessageDirection::of(message.outgoing);
         self.store.append_event_once_and_put(
             account,
             &format!("message:{id}"),
-            "message.committed",
-            &json!({"messageId":id,"threadId":pat.thread,"origin":origin,"direction":direction}),
+            &crate::MessageCommittedEvent {
+                direction,
+                message_id: id.to_owned(),
+                origin: origin.to_owned(),
+                thread_id: pat.thread.clone(),
+            },
             receipt,
             b"1",
         )?;
@@ -764,8 +767,10 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("pat-recall:{receipt}"),
-            "thread.updated",
-            &json!({"threadId":thread,"source":"pat_recall"}),
+            &crate::ThreadUpdatedEvent {
+                source: Some("pat_recall".into()),
+                ..crate::ThreadUpdatedEvent::of(thread)
+            },
         )?;
         Ok(deleting)
     }

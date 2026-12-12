@@ -6,7 +6,7 @@
 //! The router records every path it registers in test builds, so a route added
 //! without a table entry fails `http_interface_route_table_is_complete`.
 use crate::{
-    http_route_table::{Body, Idempotency, Route, Scope, ROUTES},
+    http_route_table::{all_routes, Body, Idempotency, Route, Scope},
     router,
     routing::{older_path, recorded_routes},
     schema_listing::{
@@ -53,7 +53,33 @@ payloads! {
     "StickerPackSticker" => wechat_core::StickerPackSticker,
     "StickerPackStickers" => wechat_core::StickerPackStickers,
     "StickerPackQuery" => crate::stickers::StickerPackQuery,
+    "FavoriteQuery" => crate::favorites::FavoriteQuery,
+    "FavoriteList" => wechat_core::FavoriteList,
+    "Favorite" => wechat_core::Favorite,
+    "FavoriteTags" => wechat_core::FavoriteTags,
+    "FavoriteAddInput" => crate::favorites::FavoriteAddInput,
+    "FavoriteNoteInput" => crate::favorites::FavoriteNoteInput,
+    "FavoriteAdd" => wechat_core::FavoriteAdd,
+    "FavoriteTagsUpdate" => crate::favorites::FavoriteTagsUpdate,
+    "FavoriteTagUpdate" => crate::favorites::FavoriteTagUpdate,
+    "FavoriteTagsChange" => wechat_core::FavoriteTagsChange,
+    "FavoriteChange" => wechat_core::FavoriteChange,
+    "FavoriteNoteChange" => wechat_core::FavoriteNoteChange,
     "StickerLanguageQuery" => crate::stickers::StickerLanguageQuery,
+    "MomentsQuery" => crate::moments::MomentsQuery,
+    "MomentQuery" => crate::moments::MomentQuery,
+    "MomentMediaQuery" => crate::moments::MomentMediaQuery,
+    "MomentPage" => wechat_core::MomentPage,
+    "MessageArticle" => wechat_core::MessageArticle,
+    "Moment" => wechat_core::Moment,
+    "MomentNoticesQuery" => crate::moments::MomentNoticesQuery,
+    "MomentNoticePage" => wechat_core::MomentNoticePage,
+    "MomentNoticesRead" => wechat_core::MomentNoticesRead,
+    "MomentCommentBody" => crate::moments::MomentCommentBody,
+    "MomentCommentOperation" => crate::moments::MomentCommentOperation,
+    "MomentPostRequest" => wechat_core::MomentPostRequest,
+    "MomentPostJob" => wechat_store::MomentPostJob,
+    "MomentDeletion" => wechat_core::MomentDeletion,
     "CustomSticker" => wechat_core::CustomSticker,
     "CustomStickerList" => wechat_core::CustomStickerList,
     "StickerPreparationRequest" => wechat_core::StickerPreparationRequest,
@@ -69,13 +95,13 @@ payloads! {
     "EventQuery" => crate::EventQuery,
     "SendKeyQuery" => crate::actions::SendKeyQuery,
     "ForwardKeyQuery" => crate::forwards::ForwardKeyQuery,
-    "GroupMutationKeyQuery" => crate::groups::GroupMutationKeyQuery,
     "ContentQuery" => crate::media::ContentQuery,
     "OfficialProfileRequest" => wechat_core::OfficialProfileRequest,
     "OfficialProfileSelection" => wechat_core::OfficialProfileSelection,
     "LoginRequest" => wechat_core::LoginRequest,
     "RefreshAvatarRequest" => crate::actions::RefreshAvatarRequest,
     "MediaTransferRequest" => wechat_core::MediaTransferRequest,
+    "FavoriteMediaTransferRequest" => wechat_core::FavoriteMediaTransferRequest,
     "MediaSendRequest" => wechat_core::MediaSendRequest,
     "StickerSendRequest" => wechat_core::StickerSendRequest,
     "ShareSendRequest" => wechat_core::ShareSendRequest,
@@ -103,6 +129,8 @@ payloads! {
     "NativeMediaBatchRequest" => crate::contracts::NativeMediaBatchRequest,
     "NativeMediaAssets" => crate::contracts::NativeMediaAssets,
     "NativeMediaBatch" => crate::contracts::NativeMediaBatch,
+    "NativeMediaTicketRequest" => crate::media_tickets::NativeMediaTicketRequest,
+    "NativeMediaTicket" => crate::media_tickets::NativeMediaTicket,
     "NativeMediaJobRetryRequest" => crate::contracts::NativeMediaJobRetryRequest,
     "NativeMediaWritebackRequest" => crate::contracts::NativeMediaWritebackRequest,
     "ContactMutationKeyQuery" => crate::contact_requests::ContactMutationKeyQuery,
@@ -110,6 +138,8 @@ payloads! {
     "NativeContactSearch" => crate::contracts::NativeContactSearch,
     "NativeContactPrivacySettings" => crate::contracts::NativeContactPrivacySettings,
     "NativeContactUpdate" => crate::contracts::NativeContactUpdate,
+    "NativeContactLabelList" => crate::contracts::NativeContactLabelList,
+    "NativeContactLabelName" => crate::contracts::NativeContactLabelName,
     "NativeContactRequestAccept" => crate::contracts::NativeContactRequestAccept,
     "NativeContactRequestSend" => crate::contracts::NativeContactRequestSend,
     "NativeContactRequestVersion" => crate::contracts::NativeContactRequestVersion,
@@ -118,12 +148,17 @@ payloads! {
     "NativeContactRequestPage" => crate::contracts::NativeContactRequestPage,
     "NativeContactRequestQuery" => crate::contracts::NativeContactRequestQuery,
     "NativeGroupCreateRequest" => crate::contracts::NativeGroupCreateRequest,
-    "NativeGroupNameRequest" => crate::contracts::NativeGroupNameRequest,
+    "NativeGroupUpdate" => crate::contracts::NativeGroupUpdate,
     "NativeGroupMembersRequest" => crate::contracts::NativeGroupMembersRequest,
     "NativeGroupMyNameRequest" => crate::contracts::NativeGroupMyNameRequest,
+    "NativeGroupAnnouncementRequest" => crate::contracts::NativeGroupAnnouncementRequest,
     "NativeThreadNotificationsRequest" => crate::contracts::NativeThreadNotificationsRequest,
     "NativeThreadPinRequest" => crate::contracts::NativeThreadPinRequest,
+    "NativeThreadFoldRequest" => crate::contracts::NativeThreadFoldRequest,
     "NativeRecallRequest" => crate::contracts::NativeRecallRequest,
+    "TransferActionResult" => wechat_core::TransferActionResult,
+    "NativeTransferQuery" => crate::contracts::NativeTransferQuery,
+    "NativeTransferPage" => crate::contracts::NativeTransferPage,
     "NativeForgetRequest" => crate::contracts::NativeForgetRequest,
     "NativeTextSendRequest" => crate::contracts::NativeTextSendRequest,
     "NativeSendIntent" => crate::contracts::NativeSendIntent,
@@ -163,7 +198,7 @@ fn body_types(body: &Body) -> Vec<String> {
 /// Types the daemon accepts, and types it returns, across every route.
 fn payload_types() -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut requests, mut responses) = (BTreeSet::new(), BTreeSet::new());
-    for route in ROUTES {
+    for route in all_routes() {
         requests.extend(body_types(&route.request));
         requests.extend(body_types(&route.query));
         responses.extend(body_types(&route.response));
@@ -278,7 +313,7 @@ const OLDER_IDS: &[(&str, &str)] = &[
 /// Each renamed route with the older path it still answers at and the
 /// operation ID that path keeps.
 fn older_routes() -> impl Iterator<Item = (&'static Route, &'static str, &'static str)> {
-    ROUTES.iter().filter_map(|route| {
+    all_routes().filter_map(|route| {
         let older = older_path(route.path)?;
         let (_, id) = OLDER_IDS
             .iter()
@@ -304,7 +339,7 @@ fn older_route_row(route: &Route, older: &str) -> Row {
 }
 
 fn listing() -> String {
-    let mut rows: Vec<Row> = ROUTES.iter().map(route_row).collect();
+    let mut rows: Vec<Row> = all_routes().map(route_row).collect();
     rows.extend(older_routes().map(|(route, older, _)| older_route_row(route, older)));
     rows.extend(payload_rows());
     rows.sort_by(|a, b| a.item.cmp(&b.item));
@@ -326,12 +361,16 @@ fn param_doc(path: &str, name: &str) -> String {
         "call" => "Call ID.",
         "stickerId" => "Stable content identity of an item in the selected pack.",
         "item" => "Item ID inside the message's forwarded chat history, from `chatHistory`, such as `3_0`.",
+        "dataId" => "Data item ID inside the favorite, from `dataItems[].dataId`.",
+        "index" => "Position of the photo or video in the post, from 0.",
+        "comment" => "Comment ID, as the post's comments give it.",
         "id" => {
             let before = path.split("/{id}").next().unwrap_or("");
             match before.rsplit('/').next().unwrap_or("") {
                 "tokens" => "Token ID.",
                 "account-operations" => "Account operation ID.",
                 "contact-requests" => "Opaque friend request conversation ID from list/get.",
+                "contact-labels" => "Contact label ID, from `GET /contact-labels`.",
                 "threads" => "Chat ID.",
                 "messages" => "Message ID.",
                 "avatars" | "contacts" => "Contact ID.",
@@ -344,6 +383,9 @@ fn param_doc(path: &str, name: &str) -> String {
                 "sticker-preparations" => "Preparation job ID.",
                 "uploads" => "Upload source ID.",
                 "downloads" => "Ephemeral download bundle ID.",
+                "moments" => "Moments post ID, an unsigned 64-bit number in decimal.",
+                "favorites" => "Favorite ID, from the Favorites list.",
+                "favorite-tags" => "Favorites tag ID, from the tag list.",
                 other => panic!("describe the {{id}} parameter after /{other}/"),
             }
         }
@@ -544,6 +586,10 @@ const TAGS: &[(&str, &str)] = &[
     ),
     ("contacts", "Saved contacts and their avatars."),
     ("events", "The replayable event log and stream."),
+    (
+        "favorites",
+        "Saved Favorites and their tags, read from the account's profile; adding messages, deleting and tagging them on WeChat.",
+    ),
     ("groups", "Saved groups, their members and group changes."),
     ("media", "Uploads, media assets, downloads and jobs."),
     (
@@ -551,6 +597,10 @@ const TAGS: &[(&str, &str)] = &[
         "Saved stickers, official packs and temporary media preparation.",
     ),
     ("messages", "Saved messages, sending and recall."),
+    (
+        "moments",
+        "Moments: the feed, albums, posts, their photos and videos, notices, likes and comments.",
+    ),
     ("system", "Daemon health, status and shutdown."),
     ("threads", "Chats, read state and chat settings."),
     (
@@ -588,7 +638,7 @@ fn openapi() -> Value {
         }),
     );
     let mut paths: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
-    for route in ROUTES {
+    for route in all_routes() {
         paths.entry(route.path).or_default().insert(
             route.method.to_ascii_lowercase(),
             operation(&components, route),
@@ -659,11 +709,11 @@ fn http_interface_listing_rows_have_unique_sorted_items() {
 
 #[test]
 fn http_interface_route_table_has_unique_routes_and_complete_docs() {
-    let mut routes = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut ids = BTreeSet::new();
-    for route in ROUTES {
+    for route in all_routes() {
         assert!(
-            routes.insert((route.method, route.path)),
+            seen.insert((route.method, route.path)),
             "{} {} is listed twice",
             route.method,
             route.path
@@ -687,7 +737,7 @@ fn http_interface_route_table_has_unique_routes_and_complete_docs() {
     }
     for (route, older, id) in older_routes() {
         assert!(
-            routes.insert((route.method, older)),
+            seen.insert((route.method, older)),
             "{older} is listed twice"
         );
         assert!(ids.insert(id), "operation id {id} is used twice");
@@ -697,8 +747,7 @@ fn http_interface_route_table_has_unique_routes_and_complete_docs() {
 }
 
 fn paths_in_table() -> BTreeSet<&'static str> {
-    ROUTES
-        .iter()
+    all_routes()
         .map(|route| route.path)
         .chain(older_routes().map(|(_, older, _)| older))
         .collect()
@@ -739,6 +788,7 @@ fn http_interface_routes_are_registered_through_the_recording_helper() {
     let sources = [
         ("lib.rs", include_str!("lib.rs")),
         ("media.rs", include_str!("media.rs")),
+        ("media_tickets.rs", include_str!("media_tickets.rs")),
         ("groups.rs", include_str!("groups.rs")),
         ("actions.rs", include_str!("actions.rs")),
         ("calls.rs", include_str!("calls.rs")),
@@ -764,7 +814,7 @@ async fn http_interface_table_methods_match_the_router() {
     use tower::ServiceExt;
     let (app, registered, _temp) = built_router();
     let mut by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for route in ROUTES {
+    for route in all_routes() {
         by_path.entry(route.path).or_default().insert(route.method);
     }
     for (route, older, _) in older_routes() {

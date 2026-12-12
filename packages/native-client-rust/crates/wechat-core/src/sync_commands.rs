@@ -8,6 +8,10 @@ use wechat_profile::{KeyFile, ProfileLocation, SourceMessageId, WriteOptions};
 use wechat_protocol::ContactRecord;
 use wechat_store::RecallMarker;
 
+#[path = "sync_call_records.rs"]
+mod call_records;
+#[path = "chatroom_deletion.rs"]
+mod chatroom_deletion;
 #[path = "message_commit.rs"]
 mod message_commit;
 #[path = "sync_upload_notices.rs"]
@@ -28,17 +32,6 @@ pub(super) struct ProfileTarget<'a> {
     pub(super) location: &'a ProfileLocation,
     pub(super) keys: &'a KeyFile,
     pub(super) options: &'a WriteOptions,
-}
-
-/// What a contact command applies besides its fields, and the receipts that
-/// record each part as applied.
-#[derive(Clone, Copy)]
-struct ContactParts<'a> {
-    mute: Option<bool>,
-    pin: Option<bool>,
-    fields_applied: &'a str,
-    mute_applied: &'a str,
-    pin_applied: &'a str,
 }
 
 /// A message command's decoded parts.
@@ -87,13 +80,17 @@ impl Core {
             receipt,
             origin,
         } = step;
-        // Native DelContact handler 0x6228370 calls 0x786f830. Lookup
-        // 0x786e260 returning no Contact jumps to 0x786fe54 without mutation.
-        // Ordinary existing rows use the supported membership/category transition.
-        // Other deletion paths remain blocked until their writer is supported.
+        // Official Linux DelContact handling leaves missing rows untouched,
+        // marks active `@chatroom` rows as left (no-op if already left), and
+        // clears membership/category on ordinary existing contacts.
         self.account_state(account)?;
-        let username = deleted_contact_username(&command.payload)?;
-        if self.apply_received_contact_removal(account, &username, receipt, origin)? {
+        let username = wechat_protocol::contact_fields::decode_deleted_contact(&command.payload)?;
+        let applied = if username.ends_with("@chatroom") {
+            self.apply_received_chatroom_removal(step, &username)?
+        } else {
+            self.apply_received_contact_removal(account, &username, receipt, origin)?
+        };
+        if applied {
             return Ok(());
         }
         if !contact_absent(&self.profile_reader(account)?, &username)? {
@@ -102,7 +99,10 @@ impl Core {
             return Err(blocked.into());
         }
         self.retain_control_raw(account, command, receipt)?;
-        self.store.append_event_once(account, &format!("control-observed:{receipt}"), "account.control_observed", &json!({"commandId":4,"classification":"delete_contact_absent","projection":"no_change","policy":"linux_4_1_13_26","origin":origin}))?;
+        self.count_sync(crate::SyncWork::ControlObserved {
+            projection: crate::ControlProjection::NoChange,
+            classification: "delete_contact_absent",
+        });
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(())
     }
@@ -164,12 +164,10 @@ impl Core {
             &state.own_username,
         ) {
             self.retain_control_raw(account, command, receipt)?;
-            self.store.append_event_once(
-                account,
-                &format!("control-no-local-effect:{receipt}"),
-                "account.control_observed",
-                &json!({"commandId":5,"messageType":51,"operationIds":control.operation_ids(),"classification":control.classification(),"projection":"no_local_effect","policy":"linux_4_1_13_26","origin":origin}),
-            )?;
+            self.count_sync(crate::SyncWork::ControlObserved {
+                projection: crate::ControlProjection::NoLocalEffect,
+                classification: control.classification(),
+            });
             self.store.put_runtime(account, receipt, b"1")?;
             return Ok(None);
         }
@@ -178,12 +176,10 @@ impl Core {
             &state.own_username,
         ) {
             self.retain_control_raw(account, command, receipt)?;
-            self.store.append_event_once(
-                account,
-                &format!("control-no-local-effect:{receipt}"),
-                "account.control_observed",
-                &json!({"commandId":5,"messageType":10002,"classification":control.classification(),"projection":"no_local_effect","policy":"linux_4_1_13_26","origin":origin}),
-            )?;
+            self.count_sync(crate::SyncWork::ControlObserved {
+                projection: crate::ControlProjection::NoLocalEffect,
+                classification: control.classification(),
+            });
             self.store.put_runtime(account, receipt, b"1")?;
             return Ok(None);
         }
@@ -210,6 +206,10 @@ impl Core {
                 crate::payments::PaymentOutcome::Unsupported => {}
             }
         }
+        if message.message_type == crate::call_records::CALL_RECORD_TYPE {
+            self.apply_call_record_command(step, &message)?;
+            return Ok(None);
+        }
         if ![1, 3, 34, 42, 43, 47, 48, 49, 66, 67, 10000].contains(&message.message_type) {
             // Skipped as handled; see `SKIPPED_BLOCKERS`.
             return Err(message_blocker(&message).into());
@@ -229,7 +229,7 @@ impl Core {
             account,
             command,
             receipt,
-            origin,
+            origin: _,
         } = step;
         if let Some(read) =
             crate::runtime::read_control::parse_remote_thread_read(message, &state.own_username)
@@ -247,10 +247,28 @@ impl Core {
             self.store.append_event_once(
                 account,
                 &format!("remote-thread-read:{receipt}"),
-                "thread.read-state",
-                &json!({"threadId":read.thread,"readScope":"thread","origin":"remote_read","throughTime":read.through_time,"projection":projection}),
+                &wechat_store::ThreadReadStateEvent {
+                    complete_control: None,
+                    message_ids: None,
+                    origin: Some("remote_read".into()),
+                    projection: Some(Some(crate::read_effect(&projection))),
+                    read_scope: Some("thread".into()),
+                    through_time: Some(read.through_time),
+                    thread_id: read.thread.clone(),
+                    version: None,
+                },
             )?;
             self.store.put_runtime(account, receipt, b"1")?;
+            return Ok(true);
+        }
+        if let Some(read) = crate::runtime::read_control::parse_remote_moment_notices_read(
+            message,
+            &state.own_username,
+        ) {
+            self.retain_control_raw(account, command, receipt)?;
+            if !self.apply_remote_moment_notices_read(account, &read, receipt)? {
+                return Err(message_blocker(message).into());
+            }
             return Ok(true);
         }
         if let Some(read) = crate::runtime::read_control::parse_remote_thread_entry_read(
@@ -272,12 +290,10 @@ impl Core {
             // and hidden sessions get an unread clear this writer skips,
             // so those stay blocked.
             if let Some(classification) = self.entry_read_completes(account, &read, receipt)? {
-                self.store.append_event_once(
-                    account,
-                    &format!("control-no-local-effect:{receipt}"),
-                    "account.control_observed",
-                    &json!({"commandId":5,"messageType":51,"operationIds":[2],"classification":classification,"projection":"no_further_effect","policy":"linux_4_1_13_26","origin":origin}),
-                )?;
+                self.count_sync(crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoFurtherEffect,
+                    classification,
+                });
                 self.store.put_runtime(account, receipt, b"1")?;
                 return Ok(true);
             }
@@ -300,7 +316,8 @@ impl Core {
         Ok(false)
     }
 
-    /// Command 2: a contact or group record.
+    /// Commands 2 and 17: a contact or group record. Linux rebuilds the
+    /// contact's whole row from it (see `contact_record`).
     pub(super) fn apply_contact_command(
         &self,
         step: SyncStep<'_>,
@@ -314,9 +331,20 @@ impl Core {
         } = step;
         let contact = wechat_protocol::wire::decode_contact_record(&command.payload)?;
         let fields_applied = format!("contact-fields:{receipt}");
-        let mute_applied = format!("contact-mute:{receipt}");
-        let pin_applied = format!("contact-pin:{receipt}");
         if self.store.runtime(account, &fields_applied)?.is_none() {
+            // Read the record before marking anything uncertain, so a record
+            // this build can't read is skipped without touching the
+            // contact's state.
+            let controls_readable =
+                wechat_protocol::contact_fields::contact_field_controls(&contact.raw).is_ok();
+            let projection = if controls_readable {
+                match self.contact_projection_or_skip(step, target, &contact)? {
+                    Some(projection) => Some(projection),
+                    None => return Ok(()),
+                }
+            } else {
+                None
+            };
             self.invalidate_contact_pinning(account, &contact, receipt)?;
             if self.contact_pin_superseded(account, &contact, receipt)? {
                 // A newer revision of this contact exists, so this
@@ -333,21 +361,14 @@ impl Core {
                 );
             }
             self.invalidate_contact_privacy(account, &contact, receipt)?;
-        }
-        if self.store.runtime(account, &fields_applied)?.is_none()
-            && self.store.runtime(account, &mute_applied)?.is_none()
-        {
             self.invalidate_contact_notifications(account, &contact, receipt)?;
-        }
-        let controlled = match wechat_protocol::controlled_contact_fields(&contact.raw) {
-            Ok(controlled) => controlled,
-            Err(_) => {
-                // Controls this build can't read (an unknown field ID or
-                // a malformed list) leave it unknown which fields they
-                // cover, so none of this record is applied. Its uncertain
-                // state stays marked above; an exact lookup supplies the
-                // contact's current values in the background instead of
-                // holding the batch. A group still gets its refresh.
+            let Some(projection) = projection else {
+                // Field controls this build can't read leave it unknown
+                // which saved values the record keeps, so none of it is
+                // applied. Its uncertain state stays marked above; a
+                // lookup supplies the contact's current values in the
+                // background instead of holding the batch. A group still
+                // gets its refresh.
                 if contact.username.ends_with("@chatroom") {
                     self.queue_incoming_group(account, &contact, receipt, origin)?;
                 }
@@ -359,27 +380,8 @@ impl Core {
                     &contact.username,
                     "contact_update_control_unreadable",
                 );
-            }
-        };
-        let mute = crate::runtime::metadata::contact_mute_patch(&contact)?;
-        let pin = crate::runtime::metadata::contact_pin_patch(&contact)?;
-        let wire = wechat_protocol::protobuf::decode(&contact.raw)?;
-        let partial_mask = match wechat_protocol::protobuf::optional(&wire, 7)? {
-            Some(wechat_protocol::protobuf::Value::Varint(n)) => *n != u64::from(u32::MAX),
-            None => false,
-            _ => true,
-        };
-        let parts = ContactParts {
-            mute,
-            pin,
-            fields_applied: &fields_applied,
-            mute_applied: &mute_applied,
-            pin_applied: &pin_applied,
-        };
-        if self.store.runtime(account, &fields_applied)?.is_none()
-            && !self.apply_contact_fields(step, target, &contact, parts)?
-        {
-            return Ok(());
+            };
+            self.apply_contact_fields(step, target, &contact, &projection, &fields_applied)?;
         }
         // A queued group refresh writes the group's details by itself
         // when it succeeds (`refresh_incoming_groups`); this command
@@ -387,152 +389,114 @@ impl Core {
         if contact.username.ends_with("@chatroom") {
             self.queue_incoming_group(account, &contact, receipt, origin)?;
         }
-        let known_partial_mask = match wechat_protocol::protobuf::optional(&wire, 7)? {
-            Some(wechat_protocol::protobuf::Value::Varint(0x200)) => {
-                mute.is_some() && self.store.runtime(account, &mute_applied)?.is_some()
-            }
-            Some(wechat_protocol::protobuf::Value::Varint(0x800)) => {
-                pin.is_some() && self.store.runtime(account, &pin_applied)?.is_some()
-            }
-            Some(wechat_protocol::protobuf::Value::Varint(0xa00)) => {
-                mute.is_some()
-                    && pin.is_some()
-                    && self.store.runtime(account, &mute_applied)?.is_some()
-                    && self.store.runtime(account, &pin_applied)?.is_some()
-            }
-            _ => false,
-        };
-        let unresolved_mask = partial_mask && !known_partial_mask;
-        if !controlled.is_empty() || unresolved_mask {
-            // Its other fields are saved above. Controlled fields, or an
-            // unresolved partial mask, aren't applied: the official client
-            // orders them against a stored field version agent-wechat
-            // doesn't map yet. An exact lookup refreshes the record in the
-            // background (a controlled remark included) instead of holding
-            // this batch; a controlled flag keeps its saved value.
-            // Uncertain notification and pin state stays marked
-            // unresolved, keeping notifications suppressed, until a newer
-            // known update settles it.
-            self.queue_remark_refresh(account, &contact.username, receipt)?;
-        }
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(())
     }
 
-    /// Write a contact record's fields, pin and mute, then settle its
-    /// uncertain state and announce it. Returns `false` when the record was
-    /// skipped instead, which finishes the command.
-    fn apply_contact_fields(
+    /// The row a record gives. A record the official parser couldn't read
+    /// either (a malformed nested message) is skipped as handled instead,
+    /// with its raw bytes kept, so the batch isn't held; a group still gets
+    /// its refresh. Returns `None` then, which finishes the command.
+    fn contact_projection_or_skip(
         &self,
         step: SyncStep<'_>,
         target: ProfileTarget<'_>,
         contact: &ContactRecord,
-        parts: ContactParts<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Option<wechat_profile::ContactRecordProjection>> {
         let SyncStep {
             account,
             command,
             receipt,
             origin,
         } = step;
+        match self.contact_record_projection(
+            account,
+            (target.location, target.keys, target.options),
+            contact,
+            crate::runtime::contact_record::RecordPath::Contacts,
+        ) {
+            Ok(projection) => Ok(Some(projection)),
+            Err(error) if codes::INVALID_CONTACT_RECORD.is_in(&error) => {
+                if contact.username.ends_with("@chatroom") {
+                    self.queue_incoming_group(account, contact, receipt, origin)?;
+                }
+                let mut blocked = command_blocker(command);
+                blocked.classification = "contact_update";
+                blocked.reason = "contact_record_unreadable";
+                self.skip_unsupported_command(account, command, receipt, origin, &blocked)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Replace a contact's row with a record's, after applying the pin
+    /// change it makes, then settle its uncertain state and announce it.
+    fn apply_contact_fields(
+        &self,
+        step: SyncStep<'_>,
+        target: ProfileTarget<'_>,
+        contact: &ContactRecord,
+        projection: &wechat_profile::ContactRecordProjection,
+        fields_applied: &str,
+    ) -> Result<()> {
+        let SyncStep {
+            account,
+            receipt,
+            origin,
+            ..
+        } = step;
         let ProfileTarget {
             location,
             keys,
             options,
         } = target;
-        let ContactParts {
-            mute,
-            pin,
-            fields_applied,
-            mute_applied,
-            pin_applied,
-        } = parts;
-        let patch = self.upstream.contact_patch(contact)?;
-        // The business-account writer needs a contact type of 0 to 4
-        // (from this record, else the saved row). Without one it
-        // refuses on every retry, so skip the record, with its raw
-        // bytes kept, before anything of it is written. The verify
-        // bit it also needs is the one that made this a business
-        // record. Any other refusal still blocks.
-        if crate::business_contacts::business_contact_patch(contact)?.is_some()
-            && !self.business_contact_type_known(account, &contact.username, &patch)?
-        {
-            let mut blocked = command_blocker(command);
-            blocked.classification = "contact_update";
-            blocked.reason = "business_contact_unwritable";
-            self.skip_unsupported_command(account, command, receipt, origin, &blocked)?;
-            return Ok(false);
-        }
-        let pin_phase = self.store.runtime(account, pin_applied)?;
-        let mut applied_pin = pin.is_some() && pin_phase.is_some();
+        let flag = crate::runtime::contact_record::written_flag(projection);
+        // Inspect the saved flag and update the chat's ordering before the
+        // row's replacement can erase evidence that pin state transitioned.
+        let pin = flag.map(|flag| flag & 0x800 != 0);
+        let pin_applied = format!("contact-pin:{receipt}");
+        let pin_phase = self.store.runtime(account, &pin_applied)?;
         let mut pin_changed = pin.is_some() && pin_phase.as_deref() == Some(b"changed");
-        if let Some(pinned) = pin {
-            if !applied_pin {
-                if let Some(projection) = wechat_profile::apply_contact_pin_patch(
-                    location,
-                    keys,
-                    &contact.username,
-                    pinned,
-                    false,
-                    self.contact_pin_time(account, receipt, None)?,
-                    options,
-                )? {
-                    pin_changed = projection.changed;
-                    self.store.put_runtime(
-                        account,
-                        pin_applied,
-                        if pin_changed {
-                            b"changed"
-                        } else {
-                            b"unchanged"
-                        },
-                    )?;
-                    applied_pin = true;
-                }
+        if let (Some(pinned), None) = (pin, pin_phase) {
+            if let Some(projection) = wechat_profile::apply_contact_pin_patch(
+                location,
+                keys,
+                &contact.username,
+                pinned,
+                false,
+                self.contact_pin_time(account, receipt, None)?,
+                options,
+            )? {
+                pin_changed = projection.changed;
+                self.store.put_runtime(
+                    account,
+                    &pin_applied,
+                    if pin_changed {
+                        b"changed"
+                    } else {
+                        b"unchanged"
+                    },
+                )?;
             }
         }
-        if let Some(business) = crate::business_contacts::business_contact_patch(contact)? {
-            wechat_profile::apply_contact_business_patch(
-                location, keys, &patch, &business, options,
-            )?;
-        } else {
-            wechat_profile::apply_contact_patch(location, keys, &patch, options)?;
+        self.save_contact_record(account, (location, keys, options), contact, projection)?;
+        self.settle_contact_privacy_projection(account, &contact.username, receipt)?;
+        if let Some(flag) = flag {
+            self.settle_contact_relationship(account, &contact.username, flag & 1 != 0, receipt)?;
         }
-        let mut applied_mute = false;
-        if let Some(muted) = mute {
-            if self.store.runtime(account, mute_applied)?.is_none()
-                && wechat_profile::apply_contact_mute_patch(
-                    location,
-                    keys,
-                    &contact.username,
-                    muted,
-                    options,
-                )?
-                .is_some()
-            {
-                // This receipt records application, not a second copy
-                // of the preference. Legacy pending contact phases must
-                // never replay an old mute over a later refresh.
-                self.store.put_runtime(account, mute_applied, b"1")?;
-                applied_mute = true;
-            }
-        }
-        self.settle_contact_privacy_projection(account, contact, &patch, receipt)?;
-        let member = match patch.fields.get("flag") {
-            Some(SqlValue::Integer(value)) => value.parse::<u64>().ok().map(|v| v & 1 != 0),
-            _ => None,
-        };
-        if let Some(member) = member {
-            self.settle_contact_relationship(account, &contact.username, member, receipt)?;
-        }
-        self.settle_contact_notifications(account, contact, &patch, applied_mute, receipt)?;
-        self.settle_contact_pinning(account, contact, &patch, applied_pin, receipt)?;
+        self.settle_contact_notifications(account, &contact.username, receipt)?;
+        self.settle_contact_pinning(account, &contact.username, receipt)?;
         if pin_changed {
             self.store.append_event_once(
                 account,
                 &format!("contact-pin-event:{receipt}"),
-                "thread.updated",
-                &json!({"threadId":contact.username,"pinned":pin,"source":"remote_sync","origin":origin}),
+                &crate::ThreadUpdatedEvent {
+                    origin: Some(origin.to_owned()),
+                    pinned: pin,
+                    source: Some("remote_sync".into()),
+                    ..crate::ThreadUpdatedEvent::of(&contact.username)
+                },
             )?;
         }
         if contact.username.ends_with("@chatroom") {
@@ -555,15 +519,29 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("contact:{receipt}"),
-            "contacts.updated",
-            &json!({"contactId":contact.username,"origin":origin}),
+            &crate::ContactUpdatedEvent {
+                origin: Some(origin.to_owned()),
+                source: Some(crate::ContactChangeSource::RemoteSync),
+                ..crate::ContactUpdatedEvent::of(&contact.username)
+            },
         )?;
         if contact.username.ends_with("@chatroom") {
             self.mark_group_revision(account, &contact.username, receipt)?;
-            self.store.append_event_once(account,&format!("group-fields:{receipt}"),"group.updated",&json!({"groupId":contact.username,"origin":origin,"source":"remote_sync","profileProjection":"partial"}))?;
+            self.store.append_event_once(
+                account,
+                &format!("group-fields:{receipt}"),
+                &crate::GroupUpdatedEvent {
+                    origin: Some(origin.to_owned()),
+                    ..crate::GroupUpdatedEvent::of(
+                        &contact.username,
+                        "remote_sync",
+                        wechat_store::ProfileProjection::Partial,
+                    )
+                },
+            )?;
         }
         self.store.put_runtime(account, fields_applied, b"1")?;
-        Ok(true)
+        Ok(())
     }
 
     /// Command 5: save a message row and everything that follows from it.
@@ -984,7 +962,7 @@ impl Core {
         let source = &row.source;
         let created_by_intent = row.created_by_intent;
         self.project_recall_marker(account, marker, receipt)?;
-        wechat_profile::apply_message_session_projection(
+        wechat_profile::apply_recalled_message_session_projection(
             location,
             keys,
             &MessageSessionProjection {
@@ -1152,11 +1130,7 @@ impl Core {
                     message_id: id.to_owned(),
                     thread_id: message.peer.clone(),
                     origin: origin.to_string(),
-                    direction: if message.outgoing {
-                        "outgoing".into()
-                    } else {
-                        "incoming".into()
-                    },
+                    direction: crate::MessageDirection::of(message.outgoing),
                     settle_after: now.saturating_add(STREAMING_VOICE_SETTLE_SECS),
                     settled: false,
                 };

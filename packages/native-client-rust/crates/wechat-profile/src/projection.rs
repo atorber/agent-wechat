@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 #[path = "business_projection.rs"]
 mod business_projection;
 pub use business_projection::*;
+#[path = "group_edit.rs"]
+mod group_edit;
 
 pub(crate) fn ownership(
     location: &ProfileLocation,
@@ -107,64 +109,8 @@ fn row_values(
         .optional()
         .map_err(Into::into)
 }
-pub(crate) fn check_known_table(c: &Connection, table: &str) -> Result<()> {
-    let relative = match table {
-        "contact"
-        | "biz_info"
-        | "chat_room"
-        | "chat_room_info_detail"
-        | "chatroom_member"
-        | "name2id" => "contact/contact.db",
-        "SessionTable" | "SessionUnreadListTable_1" | "SessionUnreadStatTable_1" => {
-            "session/session.db"
-        }
-        "MessageResourceInfo" | "MessageResourceDetail" | "ChatName2Id" | "SenderName2Id" => {
-            "message/message_resource.db"
-        }
-        "VoiceInfo" => "message/media_0.db",
-        "image_hardlink_info_v4"
-        | "file_hardlink_info_v4"
-        | "video_hardlink_info_v4"
-        | "dir2id"
-        | "db_info" => "hardlink/hardlink.db",
-        "head_image" => "head_image/head_image.db",
-        _ => return Err(ProfileError::WritesUnsupported),
-    };
-    let sql = crate::initialize::LAYOUTS
-        .iter()
-        .find(|x| x.0 == relative)
-        .ok_or(ProfileError::WritesUnsupported)?
-        .1;
-    let expected = Connection::open_in_memory()?;
-    expected.execute_batch(sql)?;
-    let expected = crate::schema::inspect(&expected, relative)?;
-    let actual = crate::schema::inspect(c, relative)?;
-    let a = actual
-        .tables
-        .iter()
-        .find(|t| t.name == table)
-        .ok_or_else(|| ProfileError::UnsupportedSchema(relative.into()))?;
-    let e = expected
-        .tables
-        .iter()
-        .find(|t| t.name == table)
-        .ok_or(ProfileError::InvalidMetadata)?;
-    let index = |t: &crate::TableSchema| {
-        t.indexes
-            .iter()
-            .map(|i| (i.name.clone(), i.unique, i.partial, i.columns.clone()))
-            .collect::<Vec<_>>()
-    };
-    // Supported writes name their columns. Physical order is not compatibility
-    // evidence; validate the same column definitions and constraints by name.
-    let columns_match = a.columns.len() == e.columns.len()
-        && a.columns.iter().all(|column| e.columns.contains(column));
-    if !columns_match || !a.triggers.is_empty() || index(a) != index(e) {
-        return Err(ProfileError::UnsupportedSchema(relative.into()));
-    }
-    Ok(())
-}
-fn apply_row(
+pub(crate) use crate::known_tables::check_known_table;
+pub(crate) fn apply_row(
     c: &Connection,
     table: &str,
     key_column: &str,
@@ -281,55 +227,6 @@ pub fn apply_contact_projection(
         changed,
     })
 }
-/// Apply only a received direct-contact mute bit. Missing or incomplete contact
-/// identities cannot establish the other flag bits and are left untouched.
-pub fn apply_contact_mute_patch(
-    location: &ProfileLocation,
-    keys: &KeyFile,
-    username: &str,
-    muted: bool,
-    options: &WriteOptions,
-) -> Result<Option<AppliedContact>> {
-    ownership(location, keys, options)?;
-    identity(username)?;
-    if username.ends_with("@chatroom") {
-        return Err(ProfileError::InvalidMetadata);
-    }
-    let db = find_database(location, "contact.db")?;
-    let mut c = open_write(location, &db, keys, options.allow_plaintext)?;
-    let tx = c.transaction()?;
-    check_known_table(&tx, "contact")?;
-    let existing = tx
-        .query_row(
-            "SELECT id,flag FROM contact WHERE username=?1 AND local_type=1 AND (delete_flag IS NULL OR delete_flag=0)",
-            [username],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
-        )
-        .optional()?;
-    let Some((id, Some(flag))) = existing else {
-        return Ok(None);
-    };
-    let Some(flag) = u32::try_from(flag).ok().filter(|flag| flag & 1 != 0) else {
-        return Ok(None);
-    };
-    let flag = (flag & !0x200) | if muted { 0x200 } else { 0 };
-    let changed = apply_row(
-        &tx,
-        "contact",
-        "id",
-        SqlValue::Integer(id.to_string()),
-        &[("flag".into(), SqlValue::Integer(flag.to_string()))]
-            .into_iter()
-            .collect(),
-        true,
-    )?;
-    tx.commit()?;
-    Ok(Some(AppliedContact {
-        local_id: id,
-        changed,
-    }))
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppliedContactPin {
@@ -381,32 +278,9 @@ pub fn apply_contact_pin_patch(
         return Ok(None);
     };
     let ordinary = if username.ends_with("@chatroom") {
-        crate::reader::num(&fields, "local_type") == Some(2)
-            && crate::reader::num(&fields, "is_in_chat_room") == Some(1)
-            && flag & 2 != 0
+        crate::reader::thread_previews::joined_group(&fields, Some(flag))
     } else {
-        !username.contains('@')
-            && username != "filehelper"
-            && !username.starts_with("weixin")
-            && !username.starts_with("gh_")
-            && ![
-                "brandsessionholder",
-                "brandservicesessionholder",
-                "qmessage",
-                "medianote",
-                "qqsync",
-                "lbsapp",
-                "shakeapp",
-                "floatbottle",
-                "masssendapp",
-                "appbrandcustomerservicemsg",
-                "service_officialaccounts",
-                "notifymessage",
-                "notification_messages",
-            ]
-            .contains(&username)
-            && crate::reader::num(&fields, "local_type") == Some(1)
-            && flag & 1 != 0
+        crate::reader::thread_previews::ordinary_direct_chat(username, &fields, Some(flag))
     };
     if !ordinary || !crate::reader::contact_not_deleted(&fields) {
         return Ok(None);
@@ -465,7 +339,7 @@ pub struct GroupProjection {
     pub members: Vec<String>,
     pub complete_roster: bool,
 }
-fn proto_var(data: &[u8], at: &mut usize) -> Result<u64> {
+pub(crate) fn proto_var(data: &[u8], at: &mut usize) -> Result<u64> {
     let mut n = 0;
     for i in 0..10 {
         let b = *data.get(*at).ok_or(ProfileError::InvalidMetadata)?;
@@ -905,7 +779,7 @@ pub fn apply_contact_patch(
     drop(c);
     apply_contact_projection(location, keys, &input, options)
 }
-fn nullable_fields(
+pub(crate) fn nullable_fields(
     c: &Connection,
     database: &str,
     table: &str,
@@ -1047,149 +921,15 @@ pub fn apply_native_group_edit(
     edit: NativeGroupEdit<'_>,
     options: &WriteOptions,
 ) -> Result<()> {
-    ownership(location, keys, options)?;
-    identity(room)?;
-    if !room.ends_with("@chatroom") {
-        return Err(ProfileError::InvalidMetadata);
-    }
-    let db = find_database(location, "contact.db")?;
-    let mut c = open_write(location, &db, keys, options.allow_plaintext)?;
-    for table in [
-        "contact",
-        "chat_room",
-        "chatroom_member",
-        "chat_room_info_detail",
-    ] {
-        check_known_table(&c, table)?;
-    }
-    let tx = c.transaction()?;
-    let (id, old): (i64, Option<Vec<u8>>) = tx.query_row(
-        "SELECT id,ext_buffer FROM chat_room WHERE username=?1",
-        [room],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let mut packed = vec![];
-    let mut remove = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut matched_name = false;
-    let unfold_own = match &edit {
-        NativeGroupEdit::Notifications {
-            own,
-            clear_minimized: true,
-            ..
-        } => Some(*own),
-        NativeGroupEdit::Unfold { own } => {
-            identity(own)?;
-            Some(own.as_str())
-        }
-        _ => None,
-    };
-    match &edit {
-        NativeGroupEdit::RemoveMembers(names) => remove.extend_from_slice(names),
-        NativeGroupEdit::Leave { own } => remove.push((*own).to_owned()),
-        _ => {}
-    }
-    for name in &remove {
-        identity(name)?;
-    }
-    for chunk in proto_chunks(old.as_deref().unwrap_or_default())? {
-        if chunk.field != 1 {
-            packed.extend_from_slice(chunk.raw);
-            continue;
-        }
-        if chunk.wire != 2 {
-            return Err(ProfileError::InvalidMetadata);
-        }
-        let name = member_name(chunk.value)?;
-        if !seen.insert(name.clone()) {
-            return Err(ProfileError::InvalidMetadata);
-        }
-        if remove.contains(&name) {
-            continue;
-        }
-        let updated = match &edit {
-            NativeGroupEdit::MyName { own, display } if name == *own => {
-                matched_name = true;
-                Some(patch_member(
-                    Some(chunk.value),
-                    &MemberWrite {
-                        username: &name,
-                        display: if display.is_empty() {
-                            NativeFieldPatch::Clear
-                        } else {
-                            NativeFieldPatch::Set(display)
-                        },
-                        flags: NativeFieldPatch::Keep,
-                        opaque: NativeFieldPatch::Keep,
-                    },
-                )?)
-            }
-            _ if unfold_own == Some(name.as_str()) => {
-                let mut member = vec![];
-                let mut flag_seen = false;
-                for field in proto_chunks(chunk.value)? {
-                    if field.field == 3 {
-                        if field.wire != 0 || flag_seen {
-                            return Err(ProfileError::InvalidMetadata);
-                        }
-                        flag_seen = true;
-                        let mut at = 0;
-                        let value = proto_var(field.value, &mut at)?;
-                        var_out(3 << 3, &mut member);
-                        var_out(value & !0x2000, &mut member);
-                    } else {
-                        member.extend_from_slice(field.raw);
-                    }
-                }
-                Some(member)
-            }
-            _ => None,
-        };
-        if let Some(member) = updated {
-            proto_bytes(1, &member, &mut packed);
-        } else {
-            packed.extend_from_slice(chunk.raw);
-        }
-    }
-    if matches!(edit, NativeGroupEdit::MyName { .. }) && !matched_name {
-        return Err(ProfileError::InvalidMetadata);
-    }
-    if packed != old.as_deref().unwrap_or_default() {
-        tx.execute(
-            "UPDATE chat_room SET ext_buffer=?2 WHERE id=?1",
-            rusqlite::params![id, packed],
-        )?;
-    }
-    for name in &remove {
-        tx.execute("DELETE FROM chatroom_member WHERE room_id=?1 AND member_id IN (SELECT id FROM contact WHERE username=?2)", rusqlite::params![id,name])?;
-    }
-    match edit {
-        NativeGroupEdit::Leave { .. } => {
-            if tx.execute("UPDATE contact SET is_in_chat_room=2 WHERE username=?1", [room])? != 1 { return Err(ProfileError::InvalidMetadata); }
-        }
-        NativeGroupEdit::Notifications { muted, clear_minimized, .. } => {
-            if tx.execute("UPDATE contact SET chat_room_notify=?2,flag=CASE WHEN ?3 THEN flag & ~268435456 ELSE flag END WHERE username=?1 AND flag IS NOT NULL", rusqlite::params![room,i64::from(!muted),clear_minimized])? != 1 { return Err(ProfileError::InvalidMetadata); }
-        }
-        NativeGroupEdit::Unfold { .. } => {
-            let flag: Option<i64> = tx.query_row("SELECT flag FROM contact WHERE username=?1 AND local_type=2 AND (delete_flag IS NULL OR delete_flag=0) AND is_in_chat_room=1", [room], |r| r.get(0)).optional()?.flatten();
-            let flag = flag.and_then(|flag| u32::try_from(flag).ok()).filter(|flag| flag & 2 != 0).ok_or(ProfileError::InvalidMetadata)?;
-            if tx.execute("UPDATE contact SET flag=?2 WHERE username=?1", rusqlite::params![room,flag & !0x10000000])? != 1 { return Err(ProfileError::InvalidMetadata); }
-        }
-        NativeGroupEdit::ClearAnnouncement => {
-            tx.execute("INSERT INTO chat_room_info_detail(room_id_,username_,announcement_,xml_announcement_)VALUES(?1,?2,'','') ON CONFLICT(room_id_) DO UPDATE SET announcement_='',xml_announcement_=''", rusqlite::params![id,room])?;
-        }
-        _ => {}
-    }
-    tx.commit()?;
-    Ok(())
+    group_edit::apply(location, keys, room, edit, options)
 }
-struct ProtoChunk<'a> {
-    field: u64,
-    wire: u8,
-    raw: &'a [u8],
-    value: &'a [u8],
+pub(crate) struct ProtoChunk<'a> {
+    pub(crate) field: u64,
+    pub(crate) wire: u8,
+    pub(crate) raw: &'a [u8],
+    pub(crate) value: &'a [u8],
 }
-fn proto_chunks(data: &[u8]) -> Result<Vec<ProtoChunk<'_>>> {
+pub(crate) fn proto_chunks(data: &[u8]) -> Result<Vec<ProtoChunk<'_>>> {
     if data.len() > 1024 * 1024 {
         return Err(ProfileError::ResourceLimit);
     }
@@ -1656,115 +1396,6 @@ pub struct MessageSessionProjection {
     /// from this unfinished projection. Imported/adopted rows never gain unread.
     pub created_by_this_intent: bool,
 }
-/// Reconcile a committed message into a desktop session, preserving drafts,
-/// unrelated unread rows and preexisting counter/list discrepancies. It makes no
-/// server/phone read request and is retryable after a message-only commit.
-pub fn apply_message_session_projection(
-    location: &ProfileLocation,
-    keys: &KeyFile,
-    input: &MessageSessionProjection,
-    options: &WriteOptions,
-) -> Result<()> {
-    ownership(location, keys, options)?;
-    identity(&input.peer)?;
-    if input.summary.len() > 4 * 1024 * 1024
-        || input.source.table != format!("Msg_{:x}", Md5::digest(input.peer.as_bytes()))
-    {
-        return Err(ProfileError::InvalidMetadata);
-    }
-    let messages = open_write(
-        location,
-        &input.source.database,
-        keys,
-        options.allow_plaintext,
-    )?;
-    crate::writer::exact_columns(
-        &messages,
-        &input.source.database,
-        &input.source.table,
-        crate::writer::MESSAGE_COLUMNS,
-    )?;
-    let local = input
-        .source
-        .local_id
-        .parse::<i64>()
-        .map_err(|_| ProfileError::InvalidMetadata)?;
-    let (server, time, kind, sort) = messages.query_row(
-        &format!(
-            "SELECT server_id,create_time,local_type,sort_seq FROM {} WHERE local_id=?1",
-            quote_identifier(&input.source.table)
-        ),
-        [local],
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        },
-    )?;
-    // The official client never counts a pat as unread (`IsUnreadCountable`).
-    let pat = kind as u64 == crate::PAT_LOCAL_TYPE;
-    drop(messages);
-    let db = find_database(location, "session.db")?;
-    let mut c = open_write(location, &db, keys, options.allow_plaintext)?;
-    for t in [
-        "SessionTable",
-        "SessionUnreadListTable_1",
-        "SessionUnreadStatTable_1",
-    ] {
-        check_known_table(&c, t)?;
-    }
-    let tx = c.transaction()?;
-    let session = map_id(&tx, "Name2Id", "user_name", &input.peer)?;
-    let old=tx.query_row("SELECT unread_count,last_msg_locald_id,last_timestamp,last_clear_unread_timestamp FROM SessionTable WHERE username=?1",[&input.peer],|r|Ok((r.get::<_,Option<i64>>(0)?.unwrap_or(0),r.get::<_,Option<i64>>(1)?.unwrap_or(0),r.get::<_,Option<i64>>(2)?.unwrap_or(0),r.get::<_,Option<i64>>(3)?.unwrap_or(0)))).optional()?;
-    if old.is_none() {
-        tx.execute("INSERT INTO SessionTable(username,type,unread_count,unread_first_msg_srv_id,unread_first_pat_msg_local_id,unread_first_pat_msg_sort_seq,is_hidden,summary,draft,status,last_timestamp,sort_timestamp,last_clear_unread_timestamp,last_msg_locald_id,last_msg_type,last_msg_sub_type,last_msg_sender,last_sender_display_name,last_msg_ext_type)VALUES(?1,0,0,0,0,0,0,'','',0,0,0,0,0,0,0,'','',0)",[&input.peer])?;
-    }
-    let old = old.unwrap_or((0, 0, 0, 0));
-    if old.0 < 0 {
-        return Err(ProfileError::InvalidMetadata);
-    }
-    let unread=tx.query_row("SELECT local_id,create_time FROM SessionUnreadListTable_1 WHERE username_id=?1 AND server_id=?2",params![session,server],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional()?;
-    if unread.is_some_and(|v| v != (local, time)) {
-        return Err(ProfileError::InvalidMetadata);
-    }
-    let done = old.1 == local && old.2 == time;
-    if pat && input.created_by_this_intent && !done {
-        crate::pats::mark_first_unread_pat(&tx, &input.peer, local, sort)?;
-    }
-    if !input.outgoing
-        && input.unread
-        && !pat
-        && input.created_by_this_intent
-        && unread.is_none()
-        && !done
-        && old.3 < time
-    {
-        // A newer sidebar summary is not a read marker: sync may arrive out of
-        // order. Only an intent-owned new row and the explicit local clear cutoff
-        // permit this addition; imported/adopted rows never regain unread.
-        tx.execute("INSERT INTO SessionUnreadListTable_1(username_id,server_id,local_id,create_time)VALUES(?1,?2,?3,?4)",params![session,server,local,time])?;
-        tx.execute("UPDATE SessionTable SET unread_first_msg_srv_id=CASE WHEN unread_count=0 THEN ?1 ELSE unread_first_msg_srv_id END,unread_count=unread_count+1 WHERE username=?2",params![server,input.peer])?;
-    }
-    if old.2 <= time && (old.2 < time || old.1 <= local) {
-        let sender = if input.peer.ends_with("@chatroom") {
-            input.sender.as_deref().unwrap_or("")
-        } else {
-            ""
-        };
-        let display = if input.peer.ends_with("@chatroom") {
-            input.sender_display.as_deref().unwrap_or("")
-        } else {
-            ""
-        };
-        tx.execute("UPDATE SessionTable SET summary=?1,last_timestamp=?2,sort_timestamp=?2,last_msg_locald_id=?3,last_msg_type=?4,last_msg_sub_type=?5,last_msg_sender=?6,last_sender_display_name=?7,last_msg_ext_type=0 WHERE username=?8",params![input.summary,time,local,kind&0x7fffffff,kind>>32,sender,display,input.peer])?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "projection_pin_tests.rs"]
 mod pin_tests;

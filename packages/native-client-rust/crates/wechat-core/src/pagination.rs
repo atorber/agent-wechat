@@ -1,4 +1,5 @@
 //! Online views retain membership/order independently of mutable official files.
+use crate::catalog_search::{catalog_item_matches, catalog_search_terms, search_keys, SearchKeys};
 use crate::Core;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -20,6 +21,12 @@ pub struct CatalogQuery {
     pub thread_kind: Option<String>,
     /// Contact membership filter: friend (default), non_contact, unknown, or all.
     pub relation: Option<String>,
+    /// Contact lists only: only blocked (`true`) or only unblocked (`false`)
+    /// contacts.
+    pub blocked: Option<bool>,
+    /// Chat lists only: only folded (`true`) or only unfolded (`false`)
+    /// chats. A chat whose fold setting is unknown counts as unfolded.
+    pub folded: Option<bool>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +71,7 @@ impl Core {
             .into_iter()
             .find(|m| m["username"] == username);
         if let Some(member) = member.as_mut() {
-            self.classify_peers(std::slice::from_mut(member), &reader)?;
+            self.classify_peers(account, std::slice::from_mut(member), &reader)?;
         }
         // A cached roster can be incomplete. Absence is never an authoritative
         // server assertion that this person is not a member.
@@ -133,10 +140,10 @@ impl Core {
                 own.as_deref(),
             )?;
         } else {
-            self.classify_peers(std::slice::from_mut(&mut item), &reader)?;
+            self.classify_peers(account, std::slice::from_mut(&mut item), &reader)?;
         }
         if kind == "contacts" {
-            self.add_contact_privacy(
+            self.annotate_contacts(
                 account,
                 own.as_deref(),
                 &reader,
@@ -164,28 +171,13 @@ impl Core {
             bail!(codes::INVALID_REQUEST);
         }
         let relation = q.relation.as_deref().unwrap_or("friend");
-        if (kind != "contacts" && q.relation.is_some())
+        if (kind != "contacts" && (q.relation.is_some() || q.blocked.is_some()))
+            || (kind != "threads" && q.folded.is_some())
             || !matches!(relation, "friend" | "non_contact" | "unknown" | "all")
         {
             bail!(codes::INVALID_REQUEST);
         }
-        let query = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(
-                kind,
-                subject,
-                &q.search,
-                &q.thread_kind
-            ))?)
-        );
-        let query = if kind == "contacts" {
-            format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&(&query, relation))?)
-            )
-        } else {
-            query
-        };
+        let query = catalog_query_hash(kind, subject, q, relation)?;
         let limit = q.limit.unwrap_or(50);
         if !(1..=200).contains(&limit) {
             bail!(codes::INVALID_REQUEST);
@@ -281,15 +273,27 @@ impl Core {
                 message_limit,
             )?
         };
-        let rows = if kind == "contacts" && relation != "all" {
+        let rows = if kind == "contacts" && (relation != "all" || q.blocked.is_some()) {
             rows.into_iter()
-                .filter(|row| row["relation"] == relation)
+                .filter(|row| relation == "all" || row["relation"] == relation)
+                // Anyone who isn't a friend has no `blocked` and counts as not blocked.
+                .filter(|row| {
+                    q.blocked
+                        .is_none_or(|blocked| row["blocked"].as_bool().unwrap_or(false) == blocked)
+                })
                 .collect()
         } else {
             rows
         };
+        let rows = match q.folded {
+            Some(folded) if kind == "threads" => {
+                crate::thread_summaries::retain_folded(&reader, rows, folded)?
+            }
+            _ => rows,
+        };
         let metadata = json!({"sourceGeneration":reader.generation(),"coverage":reader.coverage(),"order":rows.iter().map(|r|r["id"].clone()).collect::<Vec<_>>()});
-        let mut page = self.paginate_values(account, &query, q, rows, metadata)?;
+        let keys = search_keys(kind, q.search.as_deref(), q.cursor.is_some(), &reader)?;
+        let mut page = self.paginate_values(account, &query, q, rows, metadata, &keys)?;
         if kind == "threads" {
             self.thread_summaries(
                 account,
@@ -299,12 +303,13 @@ impl Core {
             )?;
         } else if matches!(kind, "contacts" | "groups" | "members") {
             self.classify_peers(
+                account,
                 page["items"].as_array_mut().context("invalid page")?,
                 &reader,
             )?;
         }
         if kind == "contacts" {
-            self.add_contact_privacy(
+            self.annotate_contacts(
                 account,
                 own.as_deref(),
                 &reader,
@@ -320,6 +325,7 @@ impl Core {
         q: &CatalogQuery,
         rows: Vec<Value>,
         metadata: Value,
+        search_keys: &SearchKeys,
     ) -> Result<Value> {
         let limit = q.limit.unwrap_or(50);
         if !(1..=200).contains(&limit) {
@@ -355,7 +361,8 @@ impl Core {
                 let Some(item) = current.get(id) else {
                     bail!("resource identity missing");
                 };
-                let matches_search = catalog_item_matches(item, &terms);
+                let extra = search_keys.get(id).map_or(&[][..], Vec::as_slice);
+                let matches_search = catalog_item_matches(item, extra, &terms);
                 let matches_kind = q
                     .thread_kind
                     .as_ref()
@@ -518,7 +525,10 @@ impl Core {
             };
             let (items, next): (Vec<Value>, Option<String>) = match kind {
                 "threads" => {
-                    let page = reader.threads(&q)?;
+                    let mut page = reader.threads(&q)?;
+                    // The official client's holder row for folded chats is not a chat.
+                    page.items
+                        .retain(|thread| thread.username != crate::thread_summaries::FOLD_HOLDER);
                     let ids: Vec<_> = page
                         .items
                         .iter()
@@ -554,7 +564,9 @@ impl Core {
                             sort_keys
                                 .insert(c.username.clone(), crate::contact_sort::contact_sort_key(&c));
                             let relation = crate::runtime::contact_requests::contact_relation(&c);
-                            json!({"id":c.username,"username":c.username,"displayName":c.label,"nickname":c.nickname,"remark":c.remark,"alias":c.alias,"relation":relation,"version":reader.generation()})
+                            let mut row = json!({"id":c.username,"username":c.username,"displayName":c.label,"nickname":c.nickname,"remark":c.remark,"alias":c.alias,"relation":relation,"version":reader.generation()});
+                            crate::runtime::contact_requests::add_contact_marks(&mut row, &c);
+                            row
                         })
                         .collect();
                     (rows, page.next_cursor)
@@ -645,50 +657,45 @@ impl Core {
         Ok(result)
     }
 }
+/// The hash a catalog view and its cursors are bound to.
+fn catalog_query_hash(
+    kind: &str,
+    subject: Option<&str>,
+    q: &CatalogQuery,
+    relation: &str,
+) -> Result<String> {
+    let query = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            kind,
+            subject,
+            &q.search,
+            &q.thread_kind
+        ))?)
+    );
+    // A view without the blocked or folded filter keeps the hash it had
+    // before it.
+    if let (Some(folded), "threads") = (q.folded, kind) {
+        return Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(&query, folded))?)
+        ));
+    }
+    Ok(if kind == "contacts" {
+        let view = match q.blocked {
+            None => serde_json::to_vec(&(&query, relation))?,
+            Some(blocked) => serde_json::to_vec(&(&query, relation, blocked))?,
+        };
+        format!("{:x}", Sha256::digest(view))
+    } else {
+        query
+    })
+}
 fn metadata_version(metadata: &Value) -> Value {
     metadata
         .get("sourceGeneration")
         .cloned()
         .unwrap_or(Value::Null)
-}
-
-/// Fields consulted by the saved-catalog text search.
-const CATALOG_SEARCH_FIELDS: [&str; 7] = [
-    "id",
-    "displayName",
-    "roomDisplayName",
-    "nickname",
-    "remark",
-    "alias",
-    "body",
-];
-
-/// Split a user query into lowercased terms. Whitespace-separated terms are
-/// combined with AND semantics, so a nickname and a WeChat ID can be supplied
-/// together (for example `"Mira wxid_example"`). An empty query matches all.
-fn catalog_search_terms(search: Option<&str>) -> Vec<String> {
-    search
-        .map(|s| {
-            s.split_whitespace()
-                .map(str::to_lowercase)
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// True when every term is a case-insensitive substring of at least one
-/// searchable field. Single-term queries keep the original behavior of matching
-/// any field; multiple terms may match different fields.
-fn catalog_item_matches(item: &Value, terms: &[String]) -> bool {
-    terms.is_empty()
-        || terms.iter().all(|term| {
-            CATALOG_SEARCH_FIELDS.iter().any(|key| {
-                item[*key]
-                    .as_str()
-                    .is_some_and(|v| v.to_lowercase().contains(term.as_str()))
-            })
-        })
 }
 
 #[cfg(test)]

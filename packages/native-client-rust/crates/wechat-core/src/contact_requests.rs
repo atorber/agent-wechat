@@ -7,94 +7,29 @@ use std::collections::BTreeSet;
 use wechat_profile::{ContactRequestMessage, ContactRequestProjection, StagedContactRequest};
 use wechat_protocol::{AcceptContactRequest, ContactRequestTarget, ContactRpc, SendContactRequest};
 
-/// Account contact/request mutation; requests refer to exact opaque handles and versions.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum ContactMutation {
-    /// Send one greeting using an account-bound discovery handle.
-    SendRequest {
-        recipient_ref: String,
-        message: String,
-        /// Optional relationship privacy selections for this request.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        privacy: Option<ContactPrivacySettings>,
-    },
-    /// Accept exactly the inspected request version.
-    AcceptRequest {
-        id: String,
-        expected_version: String,
-        /// Optional relationship privacy selections for acceptance.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        privacy: Option<ContactPrivacySettings>,
-    },
-    /// Delete local per-peer history without a server rejection.
-    DeleteRequest {
-        id: String,
-        expected_version: String,
-    },
-    /// Remove membership while preserving chat history.
-    RemoveContact { username: String },
-    /// Change the inspected canonical contact's relationship privacy selections.
-    UpdatePrivacy {
-        /// Exact saved ordinary contact identity.
-        username: String,
-        /// Desired relationship privacy selections.
-        privacy: ContactPrivacySettings,
-        /// Version returned by the canonical privacy read.
-        expected_version: String,
-    },
-    /// Set or clear the inspected canonical contact's personal remark.
-    UpdateRemark {
-        /// Exact saved ordinary contact identity.
-        username: String,
-        /// New remark; `None` clears it.
-        remark: Option<String>,
-        /// Contact version returned with the contact.
-        expected_version: String,
-    },
-}
-impl ContactMutation {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::SendRequest { .. } => "send_request",
-            Self::AcceptRequest { .. } => "accept_request",
-            Self::DeleteRequest { .. } => "delete_request",
-            Self::RemoveContact { .. } => "remove_contact",
-            Self::UpdatePrivacy { .. } => "update_privacy",
-            Self::UpdateRemark { .. } => "update_remark",
-        }
-    }
-}
+#[path = "contact_mutation_finish.rs"]
+mod finish;
+#[path = "contact_label_edits.rs"]
+mod label_edits;
+#[path = "contact_marks.rs"]
+mod marks;
+#[path = "contact_mutation.rs"]
+mod mutation;
+#[path = "contact_rechecks.rs"]
+mod rechecks;
+#[path = "contact_wecom.rs"]
+mod wecom;
+#[path = "contact_wecom_edits.rs"]
+mod wecom_edits;
+#[path = "contact_wecom_fold.rs"]
+mod wecom_fold;
+pub use mutation::ContactMutation;
+pub use mutation::ContactUpdate;
+use mutation::{Attempt, Receipts};
+pub(crate) use wecom::is_wecom;
+pub(super) use wecom_edits::wecom_chat_setting;
+pub(crate) use wecom_edits::ContactFlag;
 
-/// Supported updates to an existing contact, checked against its canonical version.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContactUpdate {
-    /// Complete desired relationship privacy selections, when changing privacy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub privacy: Option<ContactPrivacySettings>,
-    /// New personal remark when present: a string sets it and `null` clears it.
-    #[serde(
-        default,
-        deserialize_with = "present_remark",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub remark: Option<Option<String>>,
-    /// Version returned with the contact.
-    pub expected_version: String,
-}
-/// Distinguish an explicit `null` remark (clear) from an absent one (unchanged).
-fn present_remark<'de, D>(deserializer: D) -> std::result::Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
-}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 /// Filters and retained-page continuation for canonical request conversations.
@@ -117,23 +52,6 @@ struct Recipient {
     session: String,
     epoch: Option<Vec<u8>>,
     expires: i64,
-}
-#[derive(Serialize, Deserialize)]
-struct Attempt {
-    action: ContactMutation,
-    rpc: Option<ContactRpc>,
-    target: Option<ContactRequestTarget>,
-    own: String,
-    uin: u32,
-    generation: String,
-    owner: String,
-    epoch: Option<Vec<u8>>,
-}
-#[derive(Default, Serialize, Deserialize)]
-struct Receipts {
-    reply: Option<Vec<u8>>,
-    stage: Option<StagedContactRequest>,
-    time: Option<i64>,
 }
 fn digest(v: &[u8]) -> String {
     format!("{:x}", Sha256::digest(v))
@@ -162,6 +80,18 @@ fn flag(contact: &wechat_profile::Contact) -> bool {
             None | Some(wechat_profile::SqlValue::Null)
         )
         || matches!((contact.raw_fields.get("flag"),contact.raw_fields.get("delete_flag")),(Some(wechat_profile::SqlValue::Integer(v)),Some(wechat_profile::SqlValue::Integer(d))) if v.parse::<u64>().is_ok_and(|v|v&1!=0)&&d=="0")
+}
+
+/// Add a friend's `starred` and `blocked` from its saved flag bits (`0x40`
+/// and `0x08`); anyone else gets neither.
+pub(crate) fn add_contact_marks(row: &mut Value, contact: &wechat_profile::Contact) {
+    if contact_relation(contact) != "friend" {
+        return;
+    }
+    if let Ok(flag) = wecom_edits::saved_flag(contact) {
+        row["starred"] = json!(flag & wecom_edits::ContactFlag::Star.bit() != 0);
+        row["blocked"] = json!(flag & wecom_edits::ContactFlag::Block.bit() != 0);
+    }
 }
 
 /// Relationship evidence from the retained canonical row, not presence in the contact table.
@@ -228,6 +158,13 @@ impl Core {
             let contact = reader.contact(id)?;
             if ordinary_privacy_contact(&contact, own).is_err() {
                 item["privacyUnavailable"] = json!("ordinary_contact_required");
+                // A WeCom contact has no privacy settings, but its remark can
+                // be edited against this version of its flags.
+                if wecom::is_wecom(id) {
+                    if let Ok(snapshot) = canonical_privacy(account, id, &contact) {
+                        item["privacyVersion"] = json!(snapshot.version);
+                    }
+                }
                 continue;
             }
             if !self.contact_privacy_resolved(account, id)? {
@@ -338,6 +275,10 @@ impl Core {
                     privacy: Some(_),
                     ..
                 }
+        ) || matches!(
+            // An ordinary star or block copies the whole flag word too.
+            action,
+            ContactMutation::SetContactFlag { username, .. } if !is_wecom(username)
         ) {
             ensure!(
                 !self
@@ -373,6 +314,10 @@ impl Core {
                 // so it and a privacy change must not overlap on one contact.
                 ContactMutation::UpdatePrivacy { username, .. }
                 | ContactMutation::UpdateRemark { username, .. } => Some(username.as_str()),
+                // An ordinary star or block also copies the whole flag word.
+                ContactMutation::SetContactFlag { username, .. } if !is_wecom(username) => {
+                    Some(username.as_str())
+                }
                 ContactMutation::SendRequest {
                     privacy: Some(_), ..
                 }
@@ -484,12 +429,11 @@ impl Core {
             &CatalogQuery {
                 limit: Some(limit),
                 cursor: q.cursor.clone(),
-                search: None,
-                thread_kind: None,
-                relation: None,
+                ..Default::default()
             },
             items,
             metadata,
+            &crate::catalog_search::SearchKeys::new(),
         )
     }
 
@@ -501,11 +445,17 @@ impl Core {
         self.request_view(account, &row)
     }
     /// Search remote discovery once; return an account/session-bound opaque recipient handle.
+    /// A WeCom (`@openim`) query is looked up in `group`, or with its saved ticket.
     pub(crate) async fn search_contacts(
         self: &Arc<Self>,
         account: &str,
         query: &str,
+        group: Option<&str>,
     ) -> Result<Value> {
+        if is_wecom(query) {
+            return self.search_wecom_contact(account, query, group).await;
+        }
+        ensure!(group.is_none(), codes::WECOM_CONTACT_REQUIRED);
         let query = query.to_owned();
         self.session_request(account,"contact_search",|fence|async move{
             let guard=self.lock_account(account).await?;let core=self.clone();let account=account.to_owned();blocking(move||{
@@ -525,8 +475,8 @@ impl Core {
             }).await
         }).await
     }
-    /// Seal a received personal contact card's server-issued target & ticket into the same
-    /// session-bound `recipientRef` handle accepted by `POST /contacts/requests`.
+    /// Seal a received personal or WeCom card's server-issued target & ticket into the same
+    /// session-bound `recipientRef` handle accepted by `POST /contact-requests`.
     pub(crate) fn seal_contact_card_recipient(
         &self,
         account: &str,
@@ -636,809 +586,7 @@ impl Core {
         self.store.set_keys_file(account, &path)?;
         Ok(())
     }
-    /// Admit one contact mutation using existing account and idempotency fences.
-    pub(crate) async fn mutate_contact(
-        self: &Arc<Self>,
-        account: &str,
-        action: ContactMutation,
-        key: &str,
-    ) -> Result<Operation> {
-        ensure!(
-            !self.stopping.load(Ordering::Acquire),
-            codes::SERVICE_STOPPING
-        );
-        let operation_guard = self.lock_operation(account, "group_recall").await?;
-        let guard = self.lock_account(account).await?;
-        let core = self.clone();
-        let account = account.to_owned();
-        let key = key.to_owned();
-        let (op, created, guard) = blocking(move || {
-            let (op, new) = core.admit_contact(&account, action, &key)?;
-            Ok((op, new, guard))
-        })
-        .await?;
-        if created {
-            let core = self.clone();
-            let account = op.account_id.clone();
-            let id = op.id.clone();
-            tokio::spawn(async move {
-                let worker = core.clone();
-                let a = account.clone();
-                let i = id.clone();
-                let result = blocking(move || {
-                    let _operation = operation_guard;
-                    let mut permit = crate::account_network::AccountNetworkPermit {
-                        guard: Some(guard),
-                        runtime: tokio::runtime::Handle::current(),
-                    };
-                    worker.execute_contact(&a, &i, &mut permit)
-                })
-                .await;
-                if let Err(error) = result {
-                    let code = privacy_hold_code(&error);
-                    if let Ok(guard) = core.lock_account(&account).await {
-                        let _ = blocking(move || {
-                            let _guard = guard;
-                            core.hold_contact(&account, &id, code)
-                        })
-                        .await;
-                    }
-                }
-            });
-        }
-        Ok(op)
-    }
-    #[expect(clippy::too_many_lines)]
-    fn admit_contact(
-        &self,
-        account: &str,
-        action: ContactMutation,
-        key: &str,
-    ) -> Result<(Operation, bool)> {
-        let hash = digest(&serde_json::to_vec(&action)?);
-        if let Some(old) = self
-            .store
-            .contact_mutation_by_key(account, key, Some(&hash))?
-        {
-            return Ok((old.operation, false));
-        }
-        self.ensure_contact_privacy_guard_capacity(account, &action, None)?;
-        let state = self.account_state(account)?;
-        let mut target = None;
-        let rpc = match &action {
-            ContactMutation::SendRequest {
-                recipient_ref,
-                message,
-                privacy,
-            } => {
-                let resolved = self.recipient(account, recipient_ref, &state)?;
-                if privacy.is_some() {
-                    self.ensure_no_pending_contact_privacy(account, &resolved.target.username)?;
-                    self.ensure_no_active_contact_privacy(
-                        account,
-                        &resolved.target.username,
-                        None,
-                    )?;
-                }
-                let rpc = wechat_protocol::send_contact_request_rpc(
-                    &state,
-                    &SendContactRequest {
-                        target: resolved.target.clone(),
-                        message: message.clone(),
-                        privacy: *privacy,
-                    },
-                )?;
-                target = Some(resolved.target);
-                Some(rpc)
-            }
-            ContactMutation::AcceptRequest {
-                id,
-                expected_version,
-                ..
-            }
-            | ContactMutation::DeleteRequest {
-                id,
-                expected_version,
-            } => {
-                let row = self
-                    .profile_reader_owned(account)?
-                    .contact_request(&request_username(id)?)?;
-                ensure!(
-                    &row.version == expected_version,
-                    codes::STALE_CONTACT_REQUEST
-                );
-                if matches!(&action, ContactMutation::AcceptRequest { .. }) {
-                    if matches!(
-                        &action,
-                        ContactMutation::AcceptRequest {
-                            privacy: Some(_),
-                            ..
-                        }
-                    ) {
-                        self.ensure_no_pending_contact_privacy(account, &row.username)?;
-                        self.ensure_no_active_contact_privacy(account, &row.username, None)?;
-                    }
-                    ensure!(
-                        self.request_view(account, &row)?["actionable"] == true,
-                        codes::CONTACT_REQUEST_NOT_ACTIONABLE
-                    );
-                    let t = ContactRequestTarget {
-                        username: row.username,
-                        ticket: row.ticket,
-                        scene: row.scene,
-                    };
-                    let rpc = wechat_protocol::accept_contact_request_rpc(
-                        &state,
-                        &AcceptContactRequest {
-                            target: t.clone(),
-                            privacy: match &action {
-                                ContactMutation::AcceptRequest { privacy, .. } => *privacy,
-                                _ => None,
-                            },
-                        },
-                    )?;
-                    target = Some(t);
-                    Some(rpc)
-                } else {
-                    None
-                }
-            }
-            ContactMutation::RemoveContact { username } => {
-                let contact = self.profile_reader_owned(account)?.contact(username)?;
-                ensure!(
-                    !contact.is_group
-                        && username != &state.own_username
-                        && !matches!(username.as_str(), "filehelper" | "weixin")
-                        && flag(&contact),
-                    codes::ORDINARY_CONTACT_REQUIRED
-                );
-                Some(wechat_protocol::remove_contact_request(username)?)
-            }
-            ContactMutation::UpdatePrivacy {
-                username,
-                privacy,
-                expected_version,
-            } => {
-                let before =
-                    self.current_contact_privacy(account, username, Some(expected_version))?;
-                self.ensure_no_active_contact_privacy(account, username, None)?;
-                if before.privacy == *privacy {
-                    None
-                } else {
-                    Some(wechat_protocol::contact_privacy_request(
-                        &state,
-                        username,
-                        &before.privacy,
-                        privacy,
-                    )?)
-                }
-            }
-            ContactMutation::UpdateRemark {
-                username,
-                remark,
-                expected_version,
-            } => {
-                self.current_contact_privacy(account, username, Some(expected_version))?;
-                self.ensure_no_active_contact_privacy(account, username, None)?;
-                // Don't contact WeChat for an account that is signed out or stopped.
-                self.authorized_contact_admission(account)?;
-                // The write copies the whole record, flags included, so it is
-                // built from WeChat's current copy rather than the saved row.
-                let reply = self
-                    .metadata_contact_reply(account, std::slice::from_ref(username))
-                    .map_err(|error| {
-                        if error.to_string().contains("auth_required") {
-                            error
-                        } else {
-                            anyhow::anyhow!(codes::CONTACT_SNAPSHOT_UNAVAILABLE)
-                        }
-                    })?;
-                ensure!(
-                    reply.value.contacts.len() == 1
-                        && reply.value.contacts[0].username == *username
-                        && reply.value.results.iter().all(|result| *result == 0),
-                    codes::CONTACT_SNAPSHOT_UNAVAILABLE
-                );
-                let record = &reply.value.contacts[0];
-                let desired = remark.as_deref().unwrap_or("");
-                if record.remark.as_deref().unwrap_or("") == desired {
-                    None
-                } else {
-                    Some(wechat_protocol::contact_remark_request(record, desired)?)
-                }
-            }
-        };
-        self.write_options(account, "contact-admission")?;
-        let (cipher, epoch) = self.authorized_contact_admission(account)?;
-        let stamp = now();
-        let op = Operation {
-            id: uuid::Uuid::new_v4().to_string(),
-            account_id: account.into(),
-            kind: "contact_mutation".into(),
-            state: "queued".into(),
-            result: json!({"action":action.name(),"remoteOutcome":"not_attempted","profileProjection":"pending","retryable":false}),
-            created_at: stamp.clone(),
-            updated_at: stamp,
-        };
-        let attempt = Attempt {
-            action,
-            rpc,
-            target,
-            own: state.own_username.clone(),
-            uin: state.uin,
-            generation: digest(&cipher),
-            owner: self.ownership_generation.clone(),
-            epoch,
-        };
-        self.store.create_contact_mutation(
-            &op,
-            key,
-            &hash,
-            &self.vault.seal(
-                account,
-                &purpose(&op.id, "request"),
-                &serde_json::to_vec(&attempt)?,
-            )?,
-            &self.vault.seal(
-                account,
-                &purpose(&op.id, "receipts"),
-                &serde_json::to_vec(&Receipts::default())?,
-            )?,
-        )
-    }
-    /// The account's saved login and connection must be current before a
-    /// mutation is admitted; returns the authorization cipher and logout epoch.
-    fn authorized_contact_admission(&self, account: &str) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        let cipher = self
-            .store
-            .runtime(account, "account-state")?
-            .context(codes::AUTH_REQUIRED)?;
-        let epoch = self.store.runtime(account, "logout-epoch")?;
-        ensure!(
-            self.store
-                .saved_login_authorization_current(account, &cipher, epoch.as_deref())?
-                && self.store.runtime(account, "desired")?.as_deref() == Some(b"connected")
-                && self
-                    .store
-                    .runtime(account, "validated-generation")?
-                    .as_deref()
-                    == Some(self.ownership_generation.as_bytes()),
-            codes::AUTH_REQUIRED
-        );
-        Ok((cipher, epoch))
-    }
-    fn load_contact_attempt(
-        &self,
-        record: &wechat_store::StoredContactMutation,
-    ) -> Result<(Attempt, Receipts)> {
-        let account = &record.operation.account_id;
-        let id = &record.operation.id;
-        let a: Attempt = serde_json::from_slice(&self.vault.open_record(
-            account,
-            &purpose(id, "request"),
-            &record.encrypted_request,
-        )?)?;
-        let r = serde_json::from_slice(&self.vault.open_record(
-            account,
-            &purpose(id, "receipts"),
-            &record.encrypted_receipts,
-        )?)?;
-        ensure!(
-            record.operation.kind == "contact_mutation"
-                && record.operation.result["action"] == a.action.name(),
-            codes::CONTACT_OPERATION_IDENTITY_CONFLICT
-        );
-        Ok((a, r))
-    }
-    fn hold_contact(&self, account: &str, id: &str, code: Option<&str>) -> Result<Operation> {
-        let record = self.store.contact_mutation(account, id)?;
-        let mut op = record.operation;
-        if matches!(
-            record.phase.as_str(),
-            "queued" | "submitting" | "received" | "projecting"
-        ) {
-            let phase = if record.phase == "queued" {
-                "failed"
-            } else {
-                "needs_review"
-            };
-            op.state = phase.into();
-            op.result["code"] = json!(code.unwrap_or("contact_operation_interrupted"));
-            op.updated_at = now();
-            self.store
-                .advance_contact_mutation(&op, phase, record.step)?;
-        }
-        Ok(op)
-    }
-    fn execute_contact(
-        &self,
-        account: &str,
-        id: &str,
-        permit: &mut crate::account_network::AccountNetworkPermit,
-    ) -> Result<()> {
-        let record = self.store.contact_mutation(account, id)?;
-        if record.phase != "queued" {
-            return Ok(());
-        }
-        let (attempt, mut receipts) = self.load_contact_attempt(&record)?;
-        self.ensure_contact_privacy_guard_capacity(account, &attempt.action, Some(id))?;
-        if matches!(attempt.action, ContactMutation::SendRequest { .. }) {
-            self.ensure_request_database(account, id)?;
-        }
-        let mut state = self.account_state(account)?;
-        let expected = self
-            .store
-            .runtime(account, "account-state")?
-            .context(codes::AUTH_REQUIRED)?;
-        ensure!(
-            attempt.owner == self.ownership_generation
-                && attempt.generation == digest(&expected)
-                && attempt.own == state.own_username
-                && attempt.uin == state.uin,
-            codes::AUTHORIZATION_GENERATION_CHANGED
-        );
-        let fence = self.session_fence(account)?;
-        let desired = self.store.runtime(account, "desired")?;
-        // Recheck the request version after queueing and before submitting.
-        if let ContactMutation::AcceptRequest {
-            id,
-            expected_version,
-            ..
-        }
-        | ContactMutation::DeleteRequest {
-            id,
-            expected_version,
-        } = &attempt.action
-        {
-            let row = self
-                .profile_reader_owned(account)?
-                .contact_request(&request_username(id)?)?;
-            ensure!(
-                &row.version == expected_version,
-                codes::STALE_CONTACT_REQUEST
-            );
-        }
-        if let ContactMutation::UpdatePrivacy {
-            username,
-            expected_version,
-            ..
-        }
-        | ContactMutation::UpdateRemark {
-            username,
-            expected_version,
-            ..
-        } = &attempt.action
-        {
-            self.current_contact_privacy(account, username, Some(expected_version))?;
-            self.ensure_no_active_contact_privacy(account, username, Some(id))?;
-        }
-        if matches!(
-            &attempt.action,
-            ContactMutation::SendRequest {
-                privacy: Some(_),
-                ..
-            } | ContactMutation::AcceptRequest {
-                privacy: Some(_),
-                ..
-            }
-        ) {
-            let username = &attempt
-                .target
-                .as_ref()
-                .context(codes::CONTACT_TARGET_MISSING)?
-                .username;
-            self.ensure_no_pending_contact_privacy(account, username)?;
-            self.ensure_no_active_contact_privacy(account, username, Some(id))?;
-        }
-        ensure!(
-            self.store.begin_contact_step(
-                account,
-                id,
-                0,
-                &expected,
-                attempt.epoch.as_deref(),
-                &attempt.owner
-            )?,
-            codes::CONTACT_STEP_CONFLICT
-        );
-        receipts.reply = if let Some(rpc) = &attempt.rpc {
-            Some(permit.transfer(self, account, || {
-                // Through the account upstream, so the simulator can serve contact edits.
-                self.account_upstream(account)?
-                    .contact_rpc_raw(&mut state, rpc)
-            })?)
-        } else {
-            None
-        };
-        receipts.time = Some(wechat_store::unix_seconds());
-        self.store.receive_contact_step(
-            account,
-            id,
-            0,
-            &self.vault.seal(
-                account,
-                &purpose(id, "receipts"),
-                &serde_json::to_vec(&receipts)?,
-            )?,
-        )?;
-        self.save_network_state(account, &state, &expected, &fence, desired.as_deref())?;
-        self.finish_contact(account, id, &attempt, &mut receipts)
-    }
-    #[expect(clippy::too_many_lines)]
-    fn finish_contact(
-        &self,
-        account: &str,
-        id: &str,
-        attempt: &Attempt,
-        receipts: &mut Receipts,
-    ) -> Result<()> {
-        let mut op = self.store.contact_mutation(account, id)?.operation;
-        if let Some(rpc) = &attempt.rpc {
-            let raw = receipts
-                .reply
-                .as_deref()
-                .context(codes::CONTACT_REPLY_MISSING)?;
-            let mut partial = false;
-            let accepted = if rpc.cgi == 3990 {
-                let result = wechat_protocol::decode_contact_privacy_reply(rpc, raw)?;
-                op.result["serviceCode"] = json!(result.service_code);
-                op.result["itemCodes"] = json!(result.item_codes);
-                op.result["partial"] = json!(result.partial);
-                partial = result.partial;
-                result.accepted
-            } else if rpc.cgi == 681 {
-                let r = wechat_protocol::decode_group_mutation(
-                    &wechat_protocol::GroupRpc {
-                        cgi: rpc.cgi,
-                        path: rpc.path.clone(),
-                        body: rpc.body.clone(),
-                        opcode: Some(
-                            if matches!(attempt.action, ContactMutation::UpdateRemark { .. }) {
-                                2
-                            } else {
-                                4
-                            },
-                        ),
-                    },
-                    raw,
-                    &[],
-                )?;
-                ensure!(!r.uncertain, codes::CONTACT_REPLY_UNVERIFIED);
-                r.accepted
-            } else {
-                let code =
-                    wechat_protocol::protobuf::base_code(&wechat_protocol::protobuf::decode(raw)?)?;
-                op.result["serviceCode"] = json!(code);
-                code == 0
-            };
-            op.result["remoteOutcome"] = json!(if partial {
-                "partial"
-            } else if accepted {
-                "accepted"
-            } else {
-                "rejected"
-            });
-            if !accepted {
-                op.state = "failed".into();
-                op.result["profileProjection"] = json!(if partial {
-                    "awaiting_contact_sync"
-                } else {
-                    "not_applicable"
-                });
-                if partial {
-                    op.result["code"] = json!("contact_privacy_partial");
-                    if let ContactMutation::UpdatePrivacy { username, .. } = &attempt.action {
-                        self.mark_partial_contact_privacy_pending(account, username, id)?;
-                        self.store.append_event_once(
-                            account,
-                            &format!("contact-mutation-event:{id}"),
-                            "contact.updated",
-                            &json!({"operationId":id,"action":"update_privacy","contactId":username}),
-                        )?;
-                    }
-                }
-                op.updated_at = now();
-                self.store.advance_contact_mutation(&op, "failed", 0)?;
-                return Ok(());
-            }
-        } else {
-            op.result["remoteOutcome"] = json!("not_applicable");
-        }
-        self.store.advance_contact_mutation(&op, "projecting", 0)?;
-        let (location, keys) = self.profile_location_keys(account)?;
-        let options = self.write_options(account, id)?;
-        match &attempt.action {
-            ContactMutation::SendRequest { message, .. } => {
-                if receipts.stage.is_none() {
-                    let target = attempt
-                        .target
-                        .as_ref()
-                        .context(codes::CONTACT_TARGET_MISSING)?;
-                    let reader = self.profile_reader_owned(account)?;
-                    let old = match reader.contact_request(&target.username) {
-                        Ok(r) => Some(r),
-                        Err(wechat_profile::ProfileError::NotCached) => None,
-                        Err(e) => return Err(e.into()),
-                    };
-                    let time = receipts.time.context(codes::CONTACT_RECEIPT_TIME_MISSING)?;
-                    let input = ContactRequestProjection {
-                        username: target.username.clone(),
-                        encrypted_username: target.username.clone(),
-                        message_type: 37,
-                        message: ContactRequestMessage {
-                            server_id: "0".into(),
-                            content: message.clone(),
-                            timestamp: time,
-                            sender: true,
-                        },
-                        ticket: String::new(),
-                        scene: target.scene,
-                        attention: true,
-                        waiting: true,
-                        aged: wechat_store::unix_seconds().saturating_sub(time) > 259200,
-                    };
-                    receipts.stage = Some(wechat_profile::stage_contact_request_projection(
-                        old.as_ref(),
-                        &input,
-                    )?);
-                    self.store.update_contact_receipts(
-                        account,
-                        id,
-                        &self.vault.seal(
-                            account,
-                            &purpose(id, "receipts"),
-                            &serde_json::to_vec(receipts)?,
-                        )?,
-                    )?;
-                }
-                wechat_profile::apply_contact_request_projection(
-                    &location,
-                    &keys,
-                    receipts.stage.as_ref().unwrap(),
-                    &options,
-                )?;
-                op.result["requestId"] =
-                    json!(request_id(&attempt.target.as_ref().unwrap().username));
-            }
-            ContactMutation::DeleteRequest {
-                id: request,
-                expected_version,
-            } => {
-                wechat_profile::apply_contact_request_deletion(
-                    &location,
-                    &keys,
-                    &request_username(request)?,
-                    expected_version,
-                    &options,
-                )?;
-                op.result["requestId"] = json!(request);
-                op.result["scope"] = json!("local_history");
-            }
-            ContactMutation::AcceptRequest { id: request, .. } => {
-                op.result["requestId"] = json!(request);
-                op.result["relationship"] = json!("awaiting_contact_sync");
-            }
-            ContactMutation::RemoveContact { username } => {
-                op.result["peerId"] = json!(username);
-                op.result["relationship"] = json!("awaiting_contact_sync");
-            }
-            ContactMutation::UpdatePrivacy {
-                username, privacy, ..
-            } => {
-                op.result["peerId"] = json!(username);
-                op.result["privacy"] = json!(privacy);
-                op.result["changed"] = json!(attempt.rpc.is_some());
-            }
-            ContactMutation::UpdateRemark {
-                username, remark, ..
-            } => {
-                op.result["peerId"] = json!(username);
-                op.result["remark"] = json!(remark);
-                op.result["changed"] = json!(attempt.rpc.is_some());
-                let saved = self
-                    .profile_reader_owned(account)?
-                    .contact(username)?
-                    .remark;
-                if attempt.rpc.is_some()
-                    || saved.as_deref().unwrap_or("") != remark.as_deref().unwrap_or("")
-                {
-                    // WeChat versions remarks; an exact lookup saves its value,
-                    // including when it already had the remark but the saved row
-                    // is behind.
-                    self.queue_remark_refresh(account, username, id)?;
-                }
-            }
-        }
-        let awaits_contact_sync =
-            matches!(
-                attempt.action,
-                ContactMutation::AcceptRequest { .. } | ContactMutation::RemoveContact { .. }
-            ) || matches!(attempt.action, ContactMutation::UpdatePrivacy { .. })
-                && attempt.rpc.is_some();
-        let awaits_remark_refresh = match &attempt.action {
-            ContactMutation::UpdateRemark { username, .. } => {
-                self.remark_refresh_pending(account, username)?
-            }
-            _ => false,
-        };
-        op.result["profileProjection"] = json!(if awaits_contact_sync {
-            "awaiting_contact_sync"
-        } else if awaits_remark_refresh {
-            "awaiting_contact_refresh"
-        } else {
-            "complete"
-        });
-        op.state = "succeeded".into();
-        op.updated_at = now();
-        self.store.advance_contact_mutation(&op, "succeeded", 0)?;
-        // Sync can finish while the network permit is released. Reconcile the
-        // canonical row after publishing the waiting operation as well.
-        let target = match &attempt.action {
-            ContactMutation::AcceptRequest { .. } => {
-                attempt.target.as_ref().map(|t| t.username.as_str())
-            }
-            ContactMutation::RemoveContact { username } => Some(username.as_str()),
-            ContactMutation::UpdatePrivacy { username, .. } if attempt.rpc.is_some() => {
-                Some(username.as_str())
-            }
-            _ => None,
-        };
-        if let Some(target) = target {
-            if let Some(contact) = self
-                .profile_reader_owned(account)?
-                .contact_for_request(target)?
-            {
-                let member = flag(&contact);
-                if member
-                    == matches!(
-                        attempt.action,
-                        ContactMutation::AcceptRequest { .. }
-                            | ContactMutation::UpdatePrivacy { .. }
-                    )
-                {
-                    self.settle_contact_relationship(account, &contact.username, member, id)?;
-                }
-            }
-        }
-        let privacy_update = matches!(
-            attempt.action,
-            ContactMutation::UpdatePrivacy { .. } | ContactMutation::UpdateRemark { .. }
-        );
-        self.store.append_event_once(
-            account,
-            &format!("contact-mutation-event:{id}"),
-            if privacy_update { "contact.updated" } else { "friend_request.updated" },
-            &json!({"operationId":id,"action":attempt.action.name(),"requestId":op.result["requestId"],"contactId":op.result["peerId"]}),
-        )?;
-        Ok(())
-    }
-    pub(super) fn settle_contact_relationship(
-        &self,
-        account: &str,
-        username: &str,
-        member: bool,
-        receipt: &str,
-    ) -> Result<()> {
-        let current = if member {
-            self.profile_reader_owned(account)?.contact(username).ok()
-        } else {
-            None
-        };
-        let saved_privacy = if self.contact_privacy_resolved(account, username)? {
-            current
-                .as_ref()
-                .and_then(|contact| canonical_privacy(account, username, contact).ok())
-                .map(|snapshot| snapshot.privacy)
-        } else {
-            None
-        };
-        if member {
-            let reader = self.profile_reader_owned(account)?;
-            let alias = current
-                .as_ref()
-                .and_then(|c| match c.raw_fields.get("encrypt_username") {
-                    Some(wechat_profile::SqlValue::Text(v)) if !v.is_empty() => Some(v.clone()),
-                    _ => None,
-                });
-            for identity in std::iter::once(username).chain(alias.as_deref()) {
-                if let Ok(row) = reader.contact_request(identity) {
-                    if row.attention == Some(true) {
-                        let key = format!(
-                            "friend-attention-stage:{receipt}:{}",
-                            digest(row.username.as_bytes())
-                        );
-                        let stage = if let Some(raw) = self.store.runtime(account, &key)? {
-                            serde_json::from_slice(&self.vault.open_record(account, &key, &raw)?)?
-                        } else {
-                            let stage = wechat_profile::stage_contact_request_attention(&row)?;
-                            self.store.put_runtime(
-                                account,
-                                &key,
-                                &self
-                                    .vault
-                                    .seal(account, &key, &serde_json::to_vec(&stage)?)?,
-                            )?;
-                            stage
-                        };
-                        let (location, keys) = self.profile_location_keys(account)?;
-                        wechat_profile::apply_contact_request_projection(
-                            &location,
-                            &keys,
-                            &stage,
-                            &self.write_options(account, receipt)?,
-                        )?;
-                        self.store.append_event_once(
-                            account,
-                            &format!(
-                                "friend-attention:{receipt}:{}",
-                                digest(row.username.as_bytes())
-                            ),
-                            "friend_request.updated",
-                            &json!({"requestId":request_id(&row.username),"source":"contact_sync"}),
-                        )?;
-                    }
-                }
-            }
-        }
-        for record in self.store.pending_contact_relationships(account)? {
-            if record.operation.state != "succeeded" {
-                continue;
-            }
-            let (a, _) = self.load_contact_attempt(&record)?;
-            let matches = match &a.action {
-                ContactMutation::AcceptRequest { privacy, .. } => {
-                    member
-                        && privacy.is_none_or(|wanted| saved_privacy == Some(wanted))
-                        && a.target.as_ref().is_some_and(|t| {
-                            t.username == username
-                                || self
-                                    .profile_reader_owned(account)
-                                    .and_then(|r| Ok(r.contact_for_request(&t.username)?))
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|c| c.username == username)
-                        })
-                }
-                ContactMutation::RemoveContact { username: peer } => !member && peer == username,
-                ContactMutation::UpdatePrivacy {
-                    username: peer,
-                    privacy,
-                    ..
-                } => member && peer == username && saved_privacy == Some(*privacy),
-                _ => false,
-            };
-            if matches {
-                let mut op = record.operation;
-                op.result["profileProjection"] = json!("complete");
-                op.result["relationship"] = json!(if member { "contact" } else { "removed" });
-                op.updated_at = now();
-                self.store.advance_contact_mutation(&op, "succeeded", 0)?;
-            }
-        }
-        Ok(())
-    }
 
-    pub(super) fn settle_partial_contact_privacy(
-        &self,
-        account: &str,
-        username: &str,
-    ) -> Result<()> {
-        for record in self.store.pending_contact_relationships(account)? {
-            if record.operation.state != "failed" || record.operation.result["partial"] != true {
-                continue;
-            }
-            let (attempt, _) = self.load_contact_attempt(&record)?;
-            if matches!(&attempt.action, ContactMutation::UpdatePrivacy { username: peer, .. } if peer == username)
-            {
-                let mut op = record.operation;
-                op.result["profileProjection"] = json!("complete");
-                op.updated_at = now();
-                self.store
-                    .advance_contact_mutation(&op, "failed", record.step)?;
-            }
-        }
-        Ok(())
-    }
     pub(super) fn apply_received_contact_removal(
         &self,
         account: &str,
@@ -1462,6 +610,7 @@ impl Core {
         if let Some(row) = old {
             let flag = match row.raw_fields.get("flag") {
                 Some(wechat_profile::SqlValue::Integer(n)) => n.parse::<u32>()?,
+                Some(wechat_profile::SqlValue::Null) => 0,
                 _ => bail!(codes::CONTACT_FLAGS_UNRESOLVED),
             };
             let mut fields = wechat_profile::RawFields::new();
@@ -1490,21 +639,14 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("contact-delete:{receipt}"),
-            "contact.updated",
-            &json!({"contactId":username,"relationship":"removed","origin":origin}),
+            &crate::ContactUpdatedEvent {
+                origin: Some(origin.to_owned()),
+                relationship: Some("removed".into()),
+                ..crate::ContactUpdatedEvent::of(username)
+            },
         )?;
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(true)
-    }
-
-    pub(super) fn repair_contact_mutations(&self, account: &str) -> Result<()> {
-        for record in self.store.projecting_contact_mutations(account)? {
-            let (a, mut r) = self.load_contact_attempt(&record)?;
-            if a.rpc.is_none() || r.reply.is_some() {
-                let _ = self.finish_contact(account, &record.operation.id, &a, &mut r);
-            }
-        }
-        Ok(())
     }
     pub(super) fn apply_received_friend(
         &self,
@@ -1516,6 +658,10 @@ impl Core {
         let Some(friend) = wechat_protocol::decode_friend_message(message, &own)? else {
             return Ok(false);
         };
+        // Linux looks up an incoming WeCom requester it doesn't have yet
+        // (CGI 881 with the request's ticket) to save their non-friend row.
+        let wecom_lookup = (!friend.sender && friend.target.username.ends_with("@openim"))
+            .then(|| (friend.target.username.clone(), friend.target.ticket.clone()));
         self.ensure_request_database(account, receipt)?;
         let purpose = format!("friend-message-stage:{receipt}");
         let stage: StagedContactRequest = if let Some(raw) =
@@ -1575,9 +721,24 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("friend-message-event:{receipt}"),
-            "friend_request.updated",
-            &json!({"requestId":request_id(&stage.row.username),"source":"remote_sync"}),
+            &crate::FriendRequestUpdatedEvent {
+                action: None,
+                contact_id: None,
+                operation_id: None,
+                request_id: Some(request_id(&stage.row.username)),
+                source: Some("remote_sync".into()),
+            },
         )?;
+        if let Some((username, ticket)) = wecom_lookup {
+            if self
+                .profile_reader_owned(account)?
+                .contact(&username)
+                .is_err()
+            {
+                let ticket = (!ticket.is_empty()).then_some(ticket.as_str());
+                self.queue_openim_lookup(account, &username, ticket)?;
+            }
+        }
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(true)
     }

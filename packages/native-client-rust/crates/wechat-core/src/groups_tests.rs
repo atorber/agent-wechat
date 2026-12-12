@@ -26,9 +26,7 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Arc<Core>) {
         long_host: "long.weixin.qq.com".into(),
         short_host: "short.weixin.qq.com".into(),
     };
-    core.configure_profile_format_key(&[9; 16]).unwrap();
-    core.install_login_state("one", &state, None).unwrap();
-    core.ensure_managed_profile("one", &state).unwrap();
+    core.test_managed_profile("one", &state).unwrap();
     let (loc, keys) = core.profile_location_keys("one").unwrap();
     let o = core.write_options("one", "fixture").unwrap();
     for name in ["peer", "other"] {
@@ -71,41 +69,6 @@ fn set_delete_flag(core: &Core, name: &str, value: SqlValue) {
         &core.write_options("one", "delete-flag-fixture").unwrap(),
     )
     .unwrap();
-}
-#[test]
-fn null_delete_flags_allow_group_creation_and_member_addition() {
-    let (_temp, core) = fixture();
-    for name in ["peer", "other"] {
-        set_delete_flag(&core, name, SqlValue::Null);
-        assert_eq!(
-            core.group_contact("one", name).unwrap().raw_fields["delete_flag"],
-            SqlValue::Null
-        );
-    }
-    assert!(core.admit_group("one", create(), "null-create").unwrap().1);
-    let (location, keys) = core.profile_location_keys("one").unwrap();
-    wechat_profile::apply_contact_patch(
-        &location,
-        &keys,
-        &ContactProjection {
-            username: "synthetic@chatroom".into(),
-            fields: [
-                ("local_type".into(), SqlValue::Integer("2".into())),
-                ("flag".into(), SqlValue::Integer("2".into())),
-                ("delete_flag".into(), SqlValue::Null),
-                ("is_in_chat_room".into(), SqlValue::Integer("1".into())),
-            ]
-            .into_iter()
-            .collect(),
-        },
-        &core.write_options("one", "null-room-fixture").unwrap(),
-    )
-    .unwrap();
-    let action = GroupMutation::AddMembers {
-        group_id: "synthetic@chatroom".into(),
-        members: vec!["peer".into()],
-    };
-    assert!(core.admit_group("one", action, "null-add").unwrap().1);
 }
 #[test]
 fn deleted_or_malformed_contacts_still_fail_before_mutation_admission() {
@@ -285,7 +248,10 @@ fn thread_pinning_uses_one_attempt_and_repairs_without_resending_or_overwriting_
     let done = core
         .execute_group("one", &uncertain.id, |_, _| bail!("response lost"))
         .unwrap();
-    assert_eq!(done.state, "needs_review");
+    // Repeating a pin is harmless, so a lost reply is a retryable failure;
+    // the same attempt is still never sent twice.
+    assert_eq!(done.state, "failed");
+    assert_eq!(done.result["retryable"], true);
     assert_eq!(flag(&core), 0x201);
     core.execute_group("one", &uncertain.id, |_, _| {
         panic!("must not retry unknown pin")
@@ -384,6 +350,16 @@ fn direct_mute_and_unmute_preserve_other_flags_and_share_one_attempt_receipts() 
             flag(&core),
             (baseline & !0x200) | if muted { 0x200 } else { 0 }
         );
+        // A mute on a contact's chat is announced as a change of that contact.
+        let events = core.store.events("one", 0, 200).unwrap();
+        let announced = events
+            .iter()
+            .rfind(|event| event.data["operationId"] == operation.id.as_str())
+            .unwrap();
+        assert_eq!(announced.kind, "contact.updated");
+        assert_eq!(announced.data["contactId"], "peer");
+        assert_eq!(announced.data["action"], "mute");
+        assert_eq!(announced.data["origin"], "native_mutation");
         let (again, new) = core.admit_group("one", action, key).unwrap();
         assert!(!new);
         assert_eq!(again.id, operation.id);
@@ -403,12 +379,30 @@ fn direct_mute_and_unmute_preserve_other_flags_and_share_one_attempt_receipts() 
     let done = core
         .execute_group("one", &operation.id, |_, _| bail!("lost response"))
         .unwrap();
-    assert_eq!(done.state, "needs_review");
+    assert_eq!(done.state, "failed");
+    assert_eq!(done.result["retryable"], true);
     assert_eq!(flag(&core), baseline & !0x200);
     core.execute_group("one", &operation.id, |_, _| {
         panic!("uncertain mutations must not resubmit")
     })
     .unwrap();
+    // A reply that arrived but can't be verified is kept for review, so
+    // repair can still confirm it; only a reply that never came is retryable.
+    let (operation, _) = core
+        .admit_group(
+            "one",
+            GroupMutation::Mute {
+                thread_id: "peer".into(),
+                muted: true,
+            },
+            "unverified-mute",
+        )
+        .unwrap();
+    let done = core
+        .execute_group("one", &operation.id, |_, _| Ok(vec![0xff]))
+        .unwrap();
+    assert_eq!(done.state, "needs_review");
+    assert_eq!(done.result["retryable"], false);
 }
 #[test]
 fn ordinary_request_shapes_keep_linux_wrappers_and_separate_commands() {

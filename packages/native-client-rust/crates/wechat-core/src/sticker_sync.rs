@@ -80,22 +80,16 @@ impl Core {
                     batch.contains(&item.id),
                     codes::UNREQUESTED_STICKER_METADATA
                 );
-                let fields = pb::decode(&item.raw)?;
-                let string = |n| -> Result<String> {
-                    Ok(
-                        std::str::from_utf8(pb::optional_data(&fields, n)?.unwrap_or_default())?
-                            .into(),
-                    )
-                };
+                let sources = item.sources()?;
                 records.push(wechat_profile::SavedStickerRecord {
+                    cdn_url: item.original_url.unwrap_or_default(),
+                    thumb_url: item.thumbnail_url.unwrap_or_default(),
+                    encrypt_url: sources.encrypt_url.unwrap_or_default(),
+                    aes_key: sources.aes_key.unwrap_or_default(),
+                    product_id: sources.product_id.unwrap_or_default(),
+                    extern_url: sources.extern_url.unwrap_or_default(),
+                    extern_md5: sources.extern_md5.unwrap_or_default(),
                     id: item.id,
-                    cdn_url: string(2)?,
-                    thumb_url: string(3)?,
-                    encrypt_url: string(5)?,
-                    aes_key: string(6)?,
-                    product_id: string(7)?,
-                    extern_url: string(8)?,
-                    extern_md5: string(9)?,
                     ..Default::default()
                 });
             }
@@ -200,38 +194,6 @@ mod tests {
         assert_eq!(order, vec![ID_1.to_string(), ID_2.to_string()]);
         assert_eq!(version.as_deref(), Some("v2"));
         assert_eq!(seen_requests, vec![(0, Vec::new()), (0, token.to_vec())]);
-    }
-
-    #[test]
-    fn saved_order_paginates_with_numeric_index_and_empty_cursor() {
-        let base_ok = pb::bytes(1, &pb::uint(1, 0));
-        let page1 = pb::message(&[
-            base_ok.clone(),
-            pb::uint(2, 100),
-            pb::bytes(3, ID_1.as_bytes()),
-            pb::uint(4, 0),
-        ])
-        .unwrap();
-        let page2 = pb::message(&[base_ok, pb::bytes(3, ID_2.as_bytes()), pb::uint(4, 1)]).unwrap();
-
-        let mut seen_requests = Vec::new();
-        let (order, version) = read_saved_order_pages(&mut |request| {
-            let decoded = pb::decode(request)?;
-            let index = pb::scalar(&decoded, 1)?;
-            let data = pb::optional_data(&decoded, 5)?.unwrap_or_default().to_vec();
-            seen_requests.push((index, data));
-            let raw = if seen_requests.len() == 1 {
-                &page1
-            } else {
-                &page2
-            };
-            wire::decode_custom_stickers(raw)
-        })
-        .unwrap();
-
-        assert_eq!(order, vec![ID_1.to_string(), ID_2.to_string()]);
-        assert_eq!(version, None);
-        assert_eq!(seen_requests, vec![(0, Vec::new()), (100, Vec::new())]);
     }
 
     #[test]

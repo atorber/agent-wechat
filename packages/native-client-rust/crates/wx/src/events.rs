@@ -225,10 +225,26 @@ async fn watch_with(
         }
     };
     let saved_in = |saved: bool| cursor_file.as_deref().filter(|_| saved);
+    // One Ctrl-C listener for the whole stream loop, registered here rather
+    // than before the start-up requests above, which a Ctrl-C still ends at
+    // once.
+    let mut interrupted = crate::ctrl_c::CtrlC::register()?;
+    if interrupted.check()? {
+        super::set_exit(130);
+        return Ok(());
+    }
     let mut backoff = 250;
     loop {
         let path = query(r.path("events/stream")?, &[("after", Some(after.clone()))]);
-        let response = tokio::select! {_=tokio::signal::ctrl_c()=>{super::set_exit(130);return Ok(())},response=r.response(reqwest::Method::GET,&path,None,None)=>response};
+        let response = tokio::select! {
+            biased;
+            result = &mut interrupted => {
+                result?;
+                super::set_exit(130);
+                return Ok(());
+            }
+            response = r.response(reqwest::Method::GET, &path, None, None) => response,
+        };
         let response = match response {
             Ok(value) => value,
             Err(error) => {
@@ -243,7 +259,15 @@ async fn watch_with(
                     return Err(error);
                 }
                 eprintln!("Event connection unavailable; retained cursor will resume");
-                tokio::select! {_=tokio::signal::ctrl_c()=>{super::set_exit(130);return Ok(())},_=tokio::time::sleep(Duration::from_millis(backoff))=>{}}
+                tokio::select! {
+                    biased;
+                    result = &mut interrupted => {
+                        result?;
+                        super::set_exit(130);
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                }
                 backoff = (backoff * 2).min(30000);
                 continue;
             }
@@ -263,7 +287,15 @@ async fn watch_with(
         let mut stream = response.bytes_stream();
         let mut parser = Frames::default();
         loop {
-            let next = tokio::select! {_=tokio::signal::ctrl_c()=>{super::set_exit(130);return Ok(())},next=stream.next()=>next};
+            let next = tokio::select! {
+                biased;
+                result = &mut interrupted => {
+                    result?;
+                    super::set_exit(130);
+                    return Ok(());
+                }
+                next = stream.next() => next,
+            };
             let Some(chunk) = next else {
                 break;
             };
@@ -308,13 +340,30 @@ async fn watch_with(
                 checkpoint(&after)?;
             }
         }
-        tokio::select! {_=tokio::signal::ctrl_c()=>{super::set_exit(130);return Ok(())},_=tokio::time::sleep(Duration::from_millis(backoff))=>{}}
+        tokio::select! {
+            biased;
+            result = &mut interrupted => {
+                result?;
+                super::set_exit(130);
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+        }
         backoff = (backoff * 2).min(30000);
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A `message.committed` event for message `id`.
+    fn committed(id: &str) -> wechat_core::MessageCommittedEvent {
+        wechat_core::MessageCommittedEvent {
+            direction: wechat_core::MessageDirection::Incoming,
+            message_id: id.to_owned(),
+            origin: "live".into(),
+            thread_id: "peer".into(),
+        }
+    }
     #[test]
     fn event_parser_handles_chunked_unicode_and_emits_json_not_sse_framing() {
         let bytes="id: 9007199254740999\nevent: message\ndata: {\"kind\":\"message.committed\",\"data\":{\"body\":\"测试\"}}\n\n".as_bytes();
@@ -335,11 +384,7 @@ mod tests {
         store.create_account("busy").unwrap();
         for n in 0..=wechat_store::EVENT_LIMIT {
             store
-                .append_event(
-                    "busy",
-                    "message.committed",
-                    &json!({"messageId":format!("old-{n}")}),
-                )
+                .append_event("busy", &committed(&format!("old-{n}")))
                 .unwrap();
         }
         assert!(store.events("busy", 0, 1).is_err());
@@ -392,9 +437,7 @@ mod tests {
                 start >= head.parse().unwrap(),
                 "watch started at the newest event"
             );
-            store
-                .append_event("busy", "message.committed", &json!({"messageId":"new"}))
-                .unwrap();
+            store.append_event("busy", &committed("new")).unwrap();
         };
         let (result, ()) =
             tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(watch, feed) })

@@ -5,9 +5,9 @@
 //! Media URLs taken from messages need [`NativeHttpTransport`] built with
 //! [`DestinationPolicy::PublicOnly`].
 use super::{
-    AsyncByteStream, HttpBodySink, HttpMethod, HttpRequest, HttpResponse, HttpResponseHead,
-    HttpTransport, ProtocolTransport, ReadOutcome, StreamTransport, SystemClock, TaskSpawner,
-    TransportError, TransportFuture,
+    AsyncByteStream, AsyncHttpBodySink, CertificateNameMismatch, HttpBodySink, HttpMethod,
+    HttpRequest, HttpResponse, HttpResponseHead, HttpTransport, ProtocolTransport, ReadOutcome,
+    StreamTransport, SystemClock, TaskSpawner, TransportError, TransportFuture,
 };
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -100,6 +100,40 @@ impl TokioStreamTransport {
     }
 }
 
+impl TokioStreamTransport {
+    /// A TCP connection to the first address of `host:port` that accepts
+    /// one, and the deadline it was made within.
+    async fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<(TcpStream, Instant)> {
+        ensure!(!timeout.is_zero(), "Invalid connect timeout");
+        let deadline = Instant::now() + timeout;
+        let addresses = tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| {
+                anyhow::Error::new(TransportError::Timeout).context("Native connection failed")
+            })?
+            .map_err(|error| {
+                anyhow::Error::new(TransportError::Disconnected)
+                    .context(format!("Native connection failed: {error}"))
+            })?;
+        let mut last_error = None;
+        for address in addresses {
+            match tokio::time::timeout_at(deadline, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => return Ok((stream, deadline)),
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => {
+                    return Err(anyhow::Error::new(TransportError::Timeout)
+                        .context("Native connection failed"))
+                }
+            }
+        }
+        let message = match last_error {
+            Some(error) => format!("Native connection failed: {error}"),
+            None => "Native connection failed: host has no addresses".to_owned(),
+        };
+        Err(anyhow::Error::new(TransportError::Disconnected).context(message))
+    }
+}
+
 impl StreamTransport for TokioStreamTransport {
     fn connect<'a>(
         &'a self,
@@ -108,40 +142,30 @@ impl StreamTransport for TokioStreamTransport {
         timeout: Duration,
     ) -> TransportFuture<'a, Result<Box<dyn AsyncByteStream>>> {
         Box::pin(async move {
-            ensure!(!timeout.is_zero(), "Invalid connect timeout");
-            let deadline = Instant::now() + timeout;
-            let addresses =
-                tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
-                    .await
-                    .map_err(|_| {
-                        anyhow::Error::new(TransportError::Timeout)
-                            .context("Native connection failed")
-                    })?
-                    .map_err(|error| {
-                        anyhow::Error::new(TransportError::Disconnected)
-                            .context(format!("Native connection failed: {error}"))
-                    })?;
-            let mut last_error = None;
-            for address in addresses {
-                match tokio::time::timeout_at(deadline, TcpStream::connect(address)).await {
-                    Ok(Ok(stream)) => {
-                        return Ok(Box::new(TokioByteStream { stream }) as Box<dyn AsyncByteStream>)
-                    }
-                    Ok(Err(error)) => last_error = Some(error),
-                    Err(_) => {
-                        return Err(anyhow::Error::new(TransportError::Timeout)
-                            .context("Native connection failed"))
-                    }
-                }
-            }
-            let message = match last_error {
-                Some(error) => format!("Native connection failed: {error}"),
-                None => "Native connection failed: host has no addresses".to_owned(),
-            };
-            Err(anyhow::Error::new(TransportError::Disconnected).context(message))
+            let (stream, _) = Self::connect_tcp(host, port, timeout).await?;
+            Ok(Box::new(TokioByteStream { stream }) as Box<dyn AsyncByteStream>)
+        })
+    }
+
+    /// TLS 1.3 (or 1.2) with `server_name` as SNI and no ALPN, the server's
+    /// certificate verified for that name against the webpki roots. A
+    /// failed verification describes the presented chain in the error.
+    fn connect_tls<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        server_name: &'a str,
+        timeout: Duration,
+    ) -> TransportFuture<'a, Result<Box<dyn AsyncByteStream>>> {
+        Box::pin(async move {
+            let (stream, deadline) = Self::connect_tcp(host, port, timeout).await?;
+            tls::handshake(stream, server_name, &format!("{host}:{port}"), deadline).await
         })
     }
 }
+
+#[path = "native_tls.rs"]
+mod tls;
 
 struct TokioByteStream {
     stream: TcpStream,
@@ -283,13 +307,12 @@ impl NativeHttpTransport {
         })
     }
 
-    /// Send `request` and stream the response into `sink`, enforcing the
-    /// destination policy, the deadline and the receive budget.
-    async fn exchange(
+    /// Send `request`, enforce the destination policy and content-length budget,
+    /// and return the live response, parsed head, optional byte limit, and deadline.
+    async fn start_exchange(
         &self,
         request: HttpRequest,
-        sink: &mut dyn HttpBodySink,
-    ) -> Result<HttpResponseHead> {
+    ) -> Result<(reqwest::Response, HttpResponseHead, Option<u64>, Instant)> {
         ensure!(
             matches!(request.url.scheme(), "http" | "https"),
             "Unsupported HTTP URL scheme"
@@ -341,7 +364,7 @@ impl NativeHttpTransport {
         if request.method == HttpMethod::Post || !request.body.is_empty() {
             builder = builder.body(request.body);
         }
-        let mut response = tokio::time::timeout_at(deadline, builder.send())
+        let response = tokio::time::timeout_at(deadline, builder.send())
             .await
             .map_err(|_| timed_out())?
             .map_err(classify)?;
@@ -358,26 +381,68 @@ impl NativeHttpTransport {
                 })
                 .collect(),
         };
-        let limit = request.max_response_bytes;
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
-            return Err(too_large());
+        let limit =
+            (request.max_response_bytes != usize::MAX).then_some(request.max_response_bytes as u64);
+        if let Some(limit) = limit {
+            if response
+                .content_length()
+                .is_some_and(|length| length > limit)
+            {
+                return Err(too_large());
+            }
         }
+        Ok((response, head, limit, deadline))
+    }
+
+    /// Send `request` and stream the response into `sink`, enforcing the
+    /// destination policy, the deadline and the receive budget.
+    async fn exchange(
+        &self,
+        request: HttpRequest,
+        sink: &mut dyn HttpBodySink,
+    ) -> Result<HttpResponseHead> {
+        let (mut response, head, limit, deadline) = self.start_exchange(request).await?;
         sink.head(&head)?;
-        let mut received = 0usize;
+        let mut received = 0u64;
         while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
             .await
             .map_err(|_| timed_out())?
             .map_err(classify)?
         {
-            if chunk.len() > limit - received {
+            let chunk_len = chunk.len() as u64;
+            if limit.is_some_and(|max| chunk_len > max - received) {
                 return Err(too_large());
             }
-            received += chunk.len();
+            received = received.saturating_add(chunk_len);
             if !chunk.is_empty() {
                 sink.chunk(&chunk)?;
+            }
+        }
+        Ok(head)
+    }
+
+    /// Send `request` and stream the response into an async `sink`, applying
+    /// backpressure between chunks.
+    async fn exchange_async(
+        &self,
+        request: HttpRequest,
+        sink: &mut dyn AsyncHttpBodySink,
+    ) -> Result<HttpResponseHead> {
+        let (mut response, head, limit, deadline) = self.start_exchange(request).await?;
+        sink.head(&head).await?;
+        let mut received = 0u64;
+        while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(classify)?
+        {
+            let chunk_len = chunk.len() as u64;
+            if limit.is_some_and(|max| chunk_len > max - received) {
+                return Err(too_large());
+            }
+            received = received.saturating_add(chunk_len);
+            if !chunk.is_empty() {
+                sink.chunk(&chunk).await?;
             }
         }
         Ok(head)
@@ -430,6 +495,14 @@ impl HttpTransport for NativeHttpTransport {
     ) -> TransportFuture<'a, Result<HttpResponseHead>> {
         Box::pin(self.exchange(request, sink))
     }
+
+    fn send_streaming_async<'a>(
+        &'a self,
+        request: HttpRequest,
+        sink: &'a mut dyn AsyncHttpBodySink,
+    ) -> TransportFuture<'a, Result<HttpResponseHead>> {
+        Box::pin(self.exchange_async(request, sink))
+    }
 }
 
 fn timed_out() -> anyhow::Error {
@@ -468,7 +541,11 @@ fn classify(error: reqwest::Error) -> anyhow::Error {
         // reading the response.
         TransportError::Interrupted
     };
-    anyhow::Error::new(category).context(message)
+    let error = match tls::name_mismatch(&error) {
+        Some(mismatch) => anyhow::Error::new(category).context(mismatch),
+        None => anyhow::Error::new(category),
+    };
+    error.context(message)
 }
 
 /// A host resolved to an address the transport's policy refuses.
@@ -1079,5 +1156,78 @@ mod tests {
         );
         assert!(!custom.lan_login());
         assert!(custom.with_lan_login().lan_login());
+    }
+
+    #[tokio::test]
+    async fn send_streaming_async_handles_unbounded_max_bytes_and_backpressure_stop() {
+        let (address, _, _) = serve(|_| {
+            Some(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n3\r\nghi\r\n0\r\n\r\n"
+                    .to_vec(),
+            )
+        })
+        .await;
+        struct AsyncRecorder {
+            status: Option<u16>,
+            pieces: Vec<Vec<u8>>,
+            refuse_after: usize,
+        }
+        impl AsyncHttpBodySink for AsyncRecorder {
+            fn head<'a>(
+                &'a mut self,
+                head: &'a HttpResponseHead,
+            ) -> TransportFuture<'a, Result<()>> {
+                self.status = Some(head.status);
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn chunk<'a>(&'a mut self, bytes: &'a [u8]) -> TransportFuture<'a, Result<()>> {
+                self.pieces.push(bytes.to_vec());
+                let refuse = self.pieces.len() >= self.refuse_after;
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    anyhow::ensure!(!refuse, "async sink refused");
+                    Ok(())
+                })
+            }
+        }
+        let http = NativeHttpTransport::new(DestinationPolicy::System).unwrap();
+        let mut all = AsyncRecorder {
+            status: None,
+            pieces: Vec::new(),
+            refuse_after: usize::MAX,
+        };
+        let head = http
+            .send_streaming_async(
+                get(
+                    &format!("http://{address}/stream"),
+                    usize::MAX,
+                    Duration::from_secs(5),
+                ),
+                &mut all,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(all.status, Some(200));
+        assert_eq!(all.pieces.concat(), b"abcdefghi");
+
+        let mut stopped = AsyncRecorder {
+            status: None,
+            pieces: Vec::new(),
+            refuse_after: 1,
+        };
+        let err = http
+            .send_streaming_async(
+                get(
+                    &format!("http://{address}/stream"),
+                    usize::MAX,
+                    Duration::from_secs(5),
+                ),
+                &mut stopped,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "async sink refused");
+        assert_eq!(stopped.pieces.len(), 1);
     }
 }

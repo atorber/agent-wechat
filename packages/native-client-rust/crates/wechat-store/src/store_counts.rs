@@ -60,8 +60,25 @@
 //!   builds panic.
 use crate::{event_counts::EventCounts, Store};
 use std::{
-    cell::Cell, collections::BTreeMap, fmt, marker::PhantomData, panic::Location, sync::Arc,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+    panic::Location,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
+
+/// Upper bound on distinct `(label, sql)` entries kept in memory per store so
+/// long-running daemons never accumulate unbounded SQL strings.
+pub(crate) const MAX_EXECUTED_SQL: usize = 4_096;
+
+/// One distinct SQL statement executed on a counted database under a caller label.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExecutedSql {
+    pub label: Label,
+    pub sql: String,
+}
 
 /// The source location of the store call that caused an event.
 type Caller = &'static Location<'static>;
@@ -150,6 +167,39 @@ impl fmt::Display for TransactionLabel {
     }
 }
 
+/// Admission and raw-descriptor work on the store's own databases, by label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionCounts {
+    /// Raw OS descriptors opened on live store database family files (`""`,
+    /// `"-wal"`, `"-shm"`, `"-journal"`).
+    pub raw_fd_opens: BTreeMap<Label, u64>,
+    /// Raw OS descriptors closed on POSIX-locked database family members (`""`,
+    /// `"-shm"`) while at least one tracked SQLite connection on that database
+    /// was open in this store. Must stay zero on Unix (#1209).
+    pub raw_fd_closes_while_open: BTreeMap<Label, u64>,
+    /// Times `open_prepared` entered the 2x copy-validation path.
+    pub validation_copies: BTreeMap<Label, u64>,
+    /// Times a cached `control.sqlite` connection was evicted (family change,
+    /// cache cap, or error).
+    pub control_evictions: BTreeMap<Label, u64>,
+}
+
+impl AdmissionCounts {
+    /// The admission counts added after `before` was taken.
+    pub fn since(&self, before: &Self) -> Self {
+        use crate::event_counts::counts_since as since;
+        Self {
+            raw_fd_opens: since(&self.raw_fd_opens, &before.raw_fd_opens),
+            raw_fd_closes_while_open: since(
+                &self.raw_fd_closes_while_open,
+                &before.raw_fd_closes_while_open,
+            ),
+            validation_copies: since(&self.validation_copies, &before.validation_copies),
+            control_evictions: since(&self.control_evictions, &before.control_evictions),
+        }
+    }
+}
+
 /// A copy of a store's counts, by label. Take one before and one after an
 /// operation and subtract them with [`StoreCounts::since`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,6 +227,15 @@ pub struct StoreCounts {
     /// Transactions still open when their connection closed, which SQLite
     /// rolls back. A read snapshot's transaction ends this way.
     pub abandoned: BTreeMap<Label, u64>,
+    /// Rows stepped in full-table scans (`SQLITE_STMTSTATUS_FULLSCAN_STEP`),
+    /// reset per statement finish and summed by caller label.
+    pub fullscan_steps: BTreeMap<Label, u64>,
+    /// Rows inserted into transient automatic indexes
+    /// (`SQLITE_STMTSTATUS_AUTOINDEX`), reset per statement finish and summed
+    /// by caller label.
+    pub autoindex_rows: BTreeMap<Label, u64>,
+    /// Admission descriptor opens/closes, validation copies and cached-control evictions.
+    pub admission: AdmissionCounts,
 }
 
 impl StoreCounts {
@@ -193,6 +252,9 @@ impl StoreCounts {
             empty_writes: since(&self.empty_writes, &before.empty_writes),
             rollbacks: since(&self.rollbacks, &before.rollbacks),
             abandoned: since(&self.abandoned, &before.abandoned),
+            fullscan_steps: since(&self.fullscan_steps, &before.fullscan_steps),
+            autoindex_rows: since(&self.autoindex_rows, &before.autoindex_rows),
+            admission: self.admission.since(&before.admission),
         }
     }
 
@@ -241,6 +303,21 @@ impl StoreCounts {
             ("rollbacks", describe(&self.rollbacks)),
             ("abandoned transactions", describe(&self.abandoned)),
             ("statements", describe(&self.statements)),
+            ("fullscan steps", describe(&self.fullscan_steps)),
+            ("autoindex rows", describe(&self.autoindex_rows)),
+            ("raw fd opens", describe(&self.admission.raw_fd_opens)),
+            (
+                "raw fd closes while open",
+                describe(&self.admission.raw_fd_closes_while_open),
+            ),
+            (
+                "validation copies",
+                describe(&self.admission.validation_copies),
+            ),
+            (
+                "control evictions",
+                describe(&self.admission.control_evictions),
+            ),
         ];
         parts
             .into_iter()
@@ -263,6 +340,15 @@ pub(crate) struct Counters {
     empty_writes: EventCounts<Label>,
     rollbacks: EventCounts<Label>,
     abandoned: EventCounts<Label>,
+    fullscan_steps: EventCounts<Label>,
+    autoindex_rows: EventCounts<Label>,
+    executed_sql: Mutex<BTreeSet<ExecutedSql>>,
+    raw_fd_opens: EventCounts<Label>,
+    raw_fd_closes_while_open: EventCounts<Label>,
+    validation_copies: EventCounts<Label>,
+    control_evictions: EventCounts<Label>,
+    /// Currently open tracked SQLite connections per canonical database path.
+    open_paths: Mutex<BTreeMap<PathBuf, usize>>,
 }
 
 /// What one statement or transaction changed.
@@ -296,6 +382,16 @@ enum Outcome {
 }
 
 impl Counters {
+    pub(crate) fn record_sql(&self, label: Label, sql: String) {
+        let mut guard = self
+            .executed_sql
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() < MAX_EXECUTED_SQL {
+            guard.insert(ExecutedSql { label, sql });
+        }
+    }
+
     fn snapshot(&self) -> StoreCounts {
         StoreCounts {
             opens: self.opens.snapshot(),
@@ -307,7 +403,55 @@ impl Counters {
             empty_writes: self.empty_writes.snapshot(),
             rollbacks: self.rollbacks.snapshot(),
             abandoned: self.abandoned.snapshot(),
+            fullscan_steps: self.fullscan_steps.snapshot(),
+            autoindex_rows: self.autoindex_rows.snapshot(),
+            admission: AdmissionCounts {
+                raw_fd_opens: self.raw_fd_opens.snapshot(),
+                raw_fd_closes_while_open: self.raw_fd_closes_while_open.snapshot(),
+                validation_copies: self.validation_copies.snapshot(),
+                control_evictions: self.control_evictions.snapshot(),
+            },
         }
+    }
+
+    fn executed_sql_snapshot(&self) -> BTreeSet<ExecutedSql> {
+        self.executed_sql
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn connection_opened(&self, path: Option<&Path>) {
+        if let Some(path) = path {
+            let mut open = self
+                .open_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *open.entry(path.to_owned()).or_default() += 1;
+        }
+    }
+
+    pub(super) fn connection_closed(&self, path: Option<&Path>) {
+        if let Some(path) = path {
+            let mut open = self
+                .open_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = open.get_mut(path) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    open.remove(path);
+                }
+            }
+        }
+    }
+
+    fn has_open_connection(&self, path: &Path) -> bool {
+        let open = self
+            .open_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        open.get(path).copied().unwrap_or(0) > 0
     }
 
     fn ended(&self, label: Label, kind: TransactionKind, change: Change, outcome: Outcome) {
@@ -333,6 +477,12 @@ impl Store {
         self.counters.snapshot()
     }
 
+    /// Distinct query SQL texts seen on counted connections, paired with the
+    /// caller label that ran them, for `EXPLAIN QUERY PLAN` validation.
+    pub fn executed_sql(&self) -> BTreeSet<ExecutedSql> {
+        self.counters.executed_sql_snapshot()
+    }
+
     /// Counts a connection this store opens on `database`.
     pub(crate) fn counted(&self, database: Database) -> Counted {
         Counted::new(self.counters.clone(), database)
@@ -341,6 +491,33 @@ impl Store {
 
 thread_local! {
     static SCOPE: Cell<Option<Caller>> = const { Cell::new(None) };
+    static SUPPRESS_SQL: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Suppresses `executed_sql` capture on the current thread while one-time
+/// schema migrations run (historical migrations may reference dropped temporary
+/// tables that no longer exist in the final schema).
+pub(crate) struct SqlSuppression {
+    _thread: PhantomData<*const ()>,
+}
+
+pub(crate) fn suppress_sql() -> SqlSuppression {
+    let _ = SUPPRESS_SQL.try_with(|depth| depth.set(depth.get() + 1));
+    SqlSuppression {
+        _thread: PhantomData,
+    }
+}
+
+pub(crate) fn sql_suppressed() -> bool {
+    SUPPRESS_SQL
+        .try_with(|depth| depth.get() > 0)
+        .unwrap_or(false)
+}
+
+impl Drop for SqlSuppression {
+    fn drop(&mut self) {
+        let _ = SUPPRESS_SQL.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
 }
 
 /// The store call running on this thread, for labels. Only the outermost call
@@ -380,6 +557,8 @@ pub(crate) struct Counted {
     database: Database,
     /// Whether the connection belongs to a read snapshot.
     snapshot: bool,
+    /// Canonical database path for tracking open SQLite connections per file.
+    pub(super) path: Option<PathBuf>,
 }
 
 impl Counted {
@@ -388,6 +567,7 @@ impl Counted {
             counters,
             database,
             snapshot: false,
+            path: None,
         }
     }
 
@@ -397,6 +577,36 @@ impl Counted {
             snapshot: true,
             ..self
         }
+    }
+
+    /// Associates this counter handle with a specific database path so raw
+    /// descriptor closes can detect whether a SQLite connection on the same
+    /// file is currently open.
+    pub(crate) fn for_path(&self, path: &Path) -> Self {
+        Self {
+            path: Some(path.to_owned()),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn has_open_connection(&self, path: &Path) -> bool {
+        self.counters.has_open_connection(path)
+    }
+
+    pub(crate) fn record_raw_fd_open(&self) {
+        self.counters.raw_fd_opens.record(self.label());
+    }
+
+    pub(crate) fn record_raw_fd_close_while_open(&self) {
+        self.counters.raw_fd_closes_while_open.record(self.label());
+    }
+
+    pub(crate) fn record_validation_copy(&self) {
+        self.counters.validation_copies.record(self.label());
+    }
+
+    pub(crate) fn record_control_eviction(&self) {
+        self.counters.control_evictions.record(self.label());
     }
 
     fn label(&self) -> Label {

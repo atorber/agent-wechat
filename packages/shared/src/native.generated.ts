@@ -323,6 +323,455 @@ export type StickerSyncRequest = {
  */
 scope: StickerSyncScope, };
 export type StickerSyncScope = "saved" | "added" | "all";
+export type FavoriteType = "text" | "image" | "voice" | "video" | "link" | "location" | "music" | "file" | "chat_history" | "sight" | "note" | "mini_program" | "channels" | "other";
+export type FavoriteDataType = "text" | "image" | "voice" | "video" | "link" | "location" | "music" | "file" | "sight" | "chat_history" | "mini_program" | "note" | "channels" | "other";
+export type FavoriteStatus = "pending" | "complete";
+export type FavoriteTagRef = {
+/**
+ * Tag ID.
+ */
+id: number,
+/**
+ * Tag name. Null when the tag itself has not been synced yet.
+ */
+name: string | null, };
+export type FavoriteSource = {
+/**
+ * ID of the account whose message or post was saved. Null when unknown.
+ */
+from: string | null,
+/**
+ * ID of the group it was saved from. Null when it was not saved from a group.
+ */
+chat: string | null,
+/**
+ * WeChat's own identifier for the saved message or source. Null when none.
+ */
+sourceId: string | null, };
+export type FavoriteSummary = {
+/**
+ * Favorite ID. Pass it to `GET /favorites/{id}`.
+ */
+id: number,
+/**
+ * What the favorite is.
+ */
+type: FavoriteType,
+/**
+ * WeChat's number for the type, also for types this build does not name.
+ */
+typeCode: number,
+/**
+ * Title; a link's page title when the favorite has none of its own.
+ * Null when there is none or the favorite is pending.
+ */
+title: string | null,
+/**
+ * Description or text; a link's page description when the favorite has
+ * none of its own. Null when there is none or the favorite is pending.
+ */
+description: string | null,
+/**
+ * The favorite's tags, in the order WeChat lists them.
+ */
+tags: Array<FavoriteTagRef>,
+/**
+ * Where the favorite was saved from.
+ */
+source: FavoriteSource,
+/**
+ * When the saved message or item was created, in Unix seconds. Null when unknown.
+ */
+createdAt: number | null,
+/**
+ * When the favorite last changed, in Unix seconds.
+ */
+updatedAt: number,
+/**
+ * Whether the favorite's details are stored yet.
+ */
+status: FavoriteStatus, };
+export type FavoriteUsage = {
+/**
+ * Bytes in use.
+ */
+usedBytes: number,
+/**
+ * Bytes available in total.
+ */
+totalBytes: number, };
+export type FavoriteList = {
+/**
+ * Favorites on this page.
+ */
+items: Array<FavoriteSummary>,
+/**
+ * Cursor of the next page. Null on the last page.
+ */
+nextCursor: string | null,
+/**
+ * Storage usage, once WeChat has reported it since the daemon started. Null before that.
+ */
+usage: FavoriteUsage | null, };
+export type FavoriteLink = {
+/**
+ * The page address. Null when the favorite carries none.
+ */
+url: string | null,
+/**
+ * The page title. Null when there is none.
+ */
+title: string | null,
+/**
+ * The page description. Null when there is none.
+ */
+description: string | null, };
+export type FavoriteLocation = {
+/**
+ * Address text. Null when there is none.
+ */
+label: string | null,
+/**
+ * Place name. Null when there is none.
+ */
+poiName: string | null,
+/**
+ * Latitude in degrees, as saved. Null when missing.
+ */
+latitude: number | null,
+/**
+ * Longitude in degrees, as saved. Null when missing.
+ */
+longitude: number | null, };
+export type FavoriteDataItem = {
+/**
+ * WeChat's identifier for this entry (`dataid`). Pass it in an `existing`
+ * block when editing a note to keep the attachment, or to the item's media
+ * routes to list and download its copies. Null when the entry has none.
+ */
+dataId: string | null,
+/**
+ * HTML placeholder identifier (`htmlid`), such as `WeNoteHtmlFile` for a
+ * note body or `WeNote_1` for an inline attachment in a note. Null when
+ * the entry has none.
+ */
+htmlId: string | null,
+/**
+ * What the entry is.
+ */
+type: FavoriteDataType,
+/**
+ * WeChat's number for the entry type. Null when the entry has none.
+ */
+typeCode: number | null,
+/**
+ * Title, such as a file name. Null when there is none.
+ */
+title: string | null,
+/**
+ * Description or text. Null when there is none.
+ */
+description: string | null,
+/**
+ * File format, such as `pdf`. Null when there is none.
+ */
+format: string | null,
+/**
+ * Size in bytes. Null when unknown.
+ */
+size: number | null, };
+export type FavoriteChatMessage = {
+/**
+ * What the message is.
+ */
+type: FavoriteDataType,
+/**
+ * The sender's display name as saved. Null when there is none.
+ */
+senderName: string | null,
+/**
+ * The time text shown with the message, as saved. Null when there is none.
+ */
+time: string | null,
+/**
+ * When the message was sent, in Unix seconds. Null when unknown.
+ */
+sentAt: number | null,
+/**
+ * The message text or description. Null when there is none.
+ */
+description: string | null, };
+export type FavoriteChannelsKind = "video" | "live";
+export type FavoriteChannels = {
+/**
+ * Whether this favorite is a Channels video/post or a live stream.
+ */
+kind: FavoriteChannelsKind,
+/**
+ * Channels object ID as a decimal string, when present.
+ */
+objectId: string | null,
+/**
+ * Channels creator display name, when present.
+ */
+author: string | null,
+/**
+ * Channels caption or description, when present.
+ */
+description: string | null,
+/**
+ * Video duration in seconds, when known and positive.
+ */
+durationSeconds: number | null,
+/**
+ * Cover or video width in pixels, when known and positive.
+ */
+width: number | null,
+/**
+ * Cover or video height in pixels, when known and positive.
+ */
+height: number | null,
+/**
+ * Live stream status (`live`, `ended`, or `unknown`) for live favorites; null otherwise.
+ */
+liveStatus: ChannelsLiveStatus | null,
+/**
+ * True when a cover image is available from `/favorites/{id}/channels/content?variant=thumb`.
+ */
+hasCover: boolean,
+/**
+ * True when the video can be streamed from `/favorites/{id}/channels/content`.
+ */
+playable: boolean, };
+export type Favorite = {
+/**
+ * The link, for a link favorite. Null otherwise.
+ */
+link: FavoriteLink | null,
+/**
+ * The location, for a location favorite. Null otherwise.
+ */
+location: FavoriteLocation | null,
+/**
+ * Attachments and entries, in saved order. Empty when there are none.
+ */
+dataItems: Array<FavoriteDataItem>,
+/**
+ * The messages, for a saved chat history. Null for other types.
+ */
+chatHistory: Array<FavoriteChatMessage> | null,
+/**
+ * Channels metadata, for a Channels favorite. Null otherwise.
+ */
+channels: FavoriteChannels | null,
+/**
+ * Favorite ID. Pass it to `GET /favorites/{id}`.
+ */
+id: number,
+/**
+ * What the favorite is.
+ */
+type: FavoriteType,
+/**
+ * WeChat's number for the type, also for types this build does not name.
+ */
+typeCode: number,
+/**
+ * Title; a link's page title when the favorite has none of its own.
+ * Null when there is none or the favorite is pending.
+ */
+title: string | null,
+/**
+ * Description or text; a link's page description when the favorite has
+ * none of its own. Null when there is none or the favorite is pending.
+ */
+description: string | null,
+/**
+ * The favorite's tags, in the order WeChat lists them.
+ */
+tags: Array<FavoriteTagRef>,
+/**
+ * Where the favorite was saved from.
+ */
+source: FavoriteSource,
+/**
+ * When the saved message or item was created, in Unix seconds. Null when unknown.
+ */
+createdAt: number | null,
+/**
+ * When the favorite last changed, in Unix seconds.
+ */
+updatedAt: number,
+/**
+ * Whether the favorite's details are stored yet.
+ */
+status: FavoriteStatus, };
+export type FavoriteTag = {
+/**
+ * Tag ID. Pass it as `tag` to list the tag's favorites.
+ */
+id: number,
+/**
+ * Tag name.
+ */
+name: string,
+/**
+ * How many favorites carry the tag.
+ */
+itemCount: number, };
+export type FavoriteTags = {
+/**
+ * The tags.
+ */
+tags: Array<FavoriteTag>, };
+export type FavoriteTagName = number | string;
+export type FavoriteChangeOutcome = "applied" | "refused" | "unconfirmed";
+export type FavoriteChange = {
+/**
+ * Favorite or tag ID.
+ */
+id: number,
+/**
+ * What happened.
+ */
+outcome: FavoriteChangeOutcome,
+/**
+ * WeChat's result code when it refused the change; null otherwise.
+ */
+serviceCode: number | null,
+/**
+ * Why the profile could not be updated after WeChat applied the change;
+ * null when it was, or when nothing needed storing. The next sync
+ * updates it.
+ */
+profileError: string | null, };
+export type FavoriteNoteBlock = { "kind": "text",
+/**
+ * The text to insert. Across all text blocks in the note, at most
+ * 100,000 characters total and 10,000 characters per line.
+ */
+text: string, } | { "kind": "image",
+/**
+ * Upload ID returned by `POST /v1/accounts/{account}/uploads`.
+ */
+sourceId: string, } | { "kind": "video",
+/**
+ * Upload ID returned by `POST /v1/accounts/{account}/uploads`.
+ */
+sourceId: string, } | { "kind": "file",
+/**
+ * Upload ID returned by `POST /v1/accounts/{account}/uploads`.
+ */
+sourceId: string, } | { "kind": "message",
+/**
+ * Message ID from the message list (picture, video or file message).
+ */
+messageId: string, } | { "kind": "existing",
+/**
+ * Stored attachment `dataId`, from `GET /v1/accounts/{account}/favorites/{id}`.
+ */
+dataId: string, };
+export type FavoriteNoteInput = {
+/**
+ * Plain text for the note. When creating a note, produces a text-only note.
+ * When editing a note, replaces its text while keeping every stored media
+ * attachment after the text. Each line becomes a paragraph; empty lines
+ * are kept. At most 100,000 characters, and 10,000 in one line.
+ */
+text?: string,
+/**
+ * Ordered text and media blocks for the note (at most 30 media attachments).
+ */
+blocks?: Array<FavoriteNoteBlock>, };
+export type FavoriteNoteChangeOutcome = "applied" | "conflict_copy" | "refused" | "unconfirmed";
+export type FavoriteNoteChange = {
+/**
+ * ID of the edited note.
+ */
+id: number,
+/**
+ * What happened.
+ */
+outcome: FavoriteNoteChangeOutcome,
+/**
+ * Server ID of the conflict-copy note when `outcome` is `conflict_copy`;
+ * null otherwise.
+ */
+conflictCopyId: number | null,
+/**
+ * WeChat's result code when it refused the edit or the conflict copy;
+ * null otherwise.
+ */
+serviceCode: number | null,
+/**
+ * Why the profile could not be updated after WeChat answered; null when
+ * it was, or when nothing needed storing. The next sync updates it.
+ */
+profileError: string | null, };
+export type FavoriteTagAction = "add" | "remove";
+export type FavoriteTagEdit = {
+/**
+ * Tag ID; null for a new tag WeChat did not report back.
+ */
+id: number | null,
+/**
+ * Tag name.
+ */
+name: string,
+/**
+ * Added or removed.
+ */
+action: FavoriteTagAction,
+/**
+ * `applied` when WeChat accepted it, or `unconfirmed` for a new tag WeChat
+ * did not report back. The favorite's tag list updates with the sync
+ * that follows.
+ */
+outcome: FavoriteChangeOutcome, };
+export type FavoriteTagsChange = {
+/**
+ * Favorite ID.
+ */
+id: number,
+/**
+ * Each tag added or removed, adds first, in request order.
+ */
+tags: Array<FavoriteTagEdit>,
+/**
+ * Why the tags WeChat created could not be stored in the profile; null
+ * when they were. The next sync stores them.
+ */
+profileError: string | null, };
+export type FavoriteAdd = {
+/**
+ * Favorite ID. Null when WeChat has not reported one.
+ */
+id: number | null,
+/**
+ * `applied` when WeChat added the message, or moved the time of the
+ * favorite that already holds it, as adding a message again in WeChat
+ * does. `refused` when WeChat refused; `serviceCode` gives its result.
+ * `unconfirmed` when WeChat's answer was lost and the sync that followed
+ * did not show the favorite: adding the message again sends the same
+ * request with the same client ID, unless the favorite has arrived by
+ * then. A note is different: adding the same text again makes another
+ * note.
+ */
+outcome: FavoriteChangeOutcome,
+/**
+ * WeChat's result code when it refused; null otherwise.
+ */
+serviceCode: number | null,
+/**
+ * The favorite, as `GET /favorites/{id}` returns it. Null when it has no
+ * ID yet.
+ */
+favorite: Favorite | null,
+/**
+ * Why the profile could not be updated after WeChat answered; null when
+ * it was. The next sync updates it.
+ */
+profileError: string | null, };
 export type CallClientHello = { "type": "call.hello",
 /**
  * One to eight distinct positive version numbers. The daemon picks the
@@ -1299,7 +1748,82 @@ sourceName: string | null,
  * Length of a Channels video in seconds. Omitted for other cards and when the card does not
  * say.
  */
-durationSeconds?: number, };
+durationSeconds?: number,
+/**
+ * Song details of a music card (subtype 3 or 76). Omitted for other cards.
+ */
+music?: LinkMusic, };
+export type LinkMusic = {
+/**
+ * `3` for a song card, `76` for a music-video card.
+ */
+subtype: number,
+/**
+ * Singer: the card's song singer, else its description.
+ */
+singer: string | null,
+/**
+ * Album name.
+ */
+album: string | null,
+/**
+ * Song cover address. When the card has none, the official client shows the card's
+ * thumbnail instead, which comes with the message's media like any link card's.
+ */
+coverUrl: string | null,
+/**
+ * Audio stream address: the stream, else the lower-bitrate stream.
+ */
+dataUrl: string | null,
+/**
+ * Lower-bitrate audio stream address, as the card states it.
+ */
+lowDataUrl: string | null,
+/**
+ * Lower-bandwidth page address, as the card states it.
+ */
+lowUrl: string | null,
+/**
+ * App ID. WeChat shows the icon and name registered under it below the card.
+ */
+appId: string | null,
+/**
+ * App name as the card states it. WeChat doesn't show it.
+ */
+appName: string | null,
+/**
+ * Song ID in the source app.
+ */
+mid: string | null,
+/**
+ * Song length as the card's `musicDuration` gives it. Its unit is set by the source app and
+ * has not been verified.
+ */
+duration: number | null,
+/**
+ * Lyrics.
+ */
+lyric: string | null,
+/**
+ * Channels object ID of a music video.
+ */
+mvObjectId: string | null,
+/**
+ * Channels nonce ID of a music video.
+ */
+mvNonceId: string | null,
+/**
+ * Channels nickname of the music video's maker.
+ */
+mvMakerNickname: string | null,
+/**
+ * Channels username of the music video's maker.
+ */
+mvMakerUsername: string | null,
+/**
+ * Address that operates the music video.
+ */
+mvOperationUrl: string | null, };
 export type LocationCoordinateSystem = "unknown";
 export type LocationCard = {
 /**
@@ -1490,7 +2014,9 @@ isSelf?: boolean,
  */
 avatarAvailable?: boolean,
 /**
- * Account-bound opaque handle accepted by `POST /contacts/requests` for adding an unsaved personal card. Populated on single-message reads when eligible.
+ * Account-bound opaque handle accepted by `POST /contact-requests` for adding the
+ * person on an unsaved personal or WeCom (`@openim`) card. Populated on single-message
+ * reads when the card carries a friend-request ticket.
  */
 recipientRef?: string, } | { "kind": "call",
 /**
@@ -1788,6 +2314,52 @@ accountTypeId: string | null,
  * itself is not returned.
  */
 accountTypeCached: boolean, };
+export type PeerOpenImAction = {
+/**
+ * The action number WeCom gives the line. Null when only its details are saved.
+ */
+type: number | null,
+/**
+ * Web address to open. Null when none is saved.
+ */
+url: string | null,
+/**
+ * Phone number to call. Null when none is saved.
+ */
+tel: string | null,
+/**
+ * Email address to write to. Null when none is saved.
+ */
+mailTo: string | null,
+/**
+ * Name of the Mini Program or account to open. Null when none is saved.
+ */
+name: string | null,
+/**
+ * Page to open in that Mini Program. Null when none is saved.
+ */
+pagePath: string | null, };
+export type PeerOpenImCustomInfo = {
+/**
+ * The line's title.
+ */
+title: string,
+/**
+ * The line's text. A company wording the profile has saved replaces its ID.
+ */
+text: string,
+/**
+ * The line's icon. Null when none is saved.
+ */
+iconUrl: string | null,
+/**
+ * What tapping the line does. Absent when the line has no action.
+ */
+action?: PeerOpenImAction,
+/**
+ * Images shown with the line.
+ */
+imageUrls: Array<string>, };
 export type PeerOpenIm = {
 /**
  * ID of the WeCom application the peer belongs to. Null when none is saved.
@@ -1804,7 +2376,17 @@ wordings: Array<PeerWording>,
 /**
  * Account type references, one per language.
  */
-applications: Array<PeerApplication>, };
+applications: Array<PeerApplication>,
+/**
+ * The custom lines the peer's company shows on their profile, in order. Empty when none are
+ * saved.
+ */
+customInfo: Array<PeerOpenImCustomInfo>,
+/**
+ * The peer's Channels username. Null when none is saved.
+ */
+channelsUsername: string | null, };
+export type ContactGender = "male" | "female";
 export type PeerClassification = { category: PeerCategory, namespace: PeerNamespace,
 /**
  * Numeric service type saved for a business account: 0 official account, 1 service account, 2
@@ -1855,6 +2437,11 @@ muted?: boolean | null,
  * profile cannot establish it.
  */
 pinned?: boolean | null,
+/**
+ * Saved fold setting: true when the chat is folded into "Minimized Groups" and false when it
+ * is not. Null means the profile cannot establish it.
+ */
+folded?: boolean | null,
 /**
  * Version of the chat's read state. Send it as `expectedVersion` when marking the chat read;
  * the request is refused if the chat changed since.
@@ -1920,6 +2507,29 @@ id: string,
  * Name to show for the member.
  */
 displayName: string, };
+export type ContactRegion = {
+/**
+ * Country or region code, such as `US` or `CN`. Null when not set.
+ */
+country: string | null,
+/**
+ * Province or state, usually its English name, such as `California`. Null when not set.
+ */
+province: string | null,
+/**
+ * City, usually its English name. Null when not set.
+ */
+city: string | null, };
+export type ContactSourceKind = "qq_id" | "wechat_id_search" | "friend_verification" | "phone_contacts" | "group_chat" | "phone_number_search" | "contact_card" | "people_nearby" | "qr_code" | "facebook";
+export type ContactSource = {
+/**
+ * The source code WeChat sent.
+ */
+code: number,
+/**
+ * What the code means. Null for a code the official client shows no name for.
+ */
+kind: ContactSourceKind | null, };
 export type NativeContact = {
 /**
  * Contact ID. It is the same as `username`.
@@ -1946,6 +2556,12 @@ remark: string | null,
  */
 alias: string | null,
 /**
+ * The contact's gender, as their profile shows it: from the saved profile details, or the
+ * saved WeCom details for a WeCom (`@openim`) contact. Null when nothing is saved or the
+ * value is neither male nor female.
+ */
+gender: ContactGender | null,
+/**
  * Relationship evidence: `friend` when membership is established, `non_contact` when
  * known flags do not establish membership, or `unknown` when flags are unavailable.
  */
@@ -1956,7 +2572,8 @@ relation: string, classification?: PeerClassification,
 privacy?: NativeContactPrivacySettings,
 /**
  * Version to send as `expectedVersion` when changing this contact's privacy
- * or remark. It changes when the privacy or the relationship changes.
+ * or remark. It changes when the privacy or the relationship changes. A
+ * WeCom contact has one too, for its remark, alongside `privacyUnavailable`.
  */
 privacyVersion?: string,
 /**
@@ -1964,17 +2581,91 @@ privacyVersion?: string,
  */
 privacyPending?: boolean,
 /**
- * True while the remark is being fetched from WeChat after it changed, from
- * this account or another device. Edits are still accepted meanwhile.
+ * True while the contact is being fetched from WeChat: after this account
+ * changed the remark, or after an update the daemon couldn't read. Edits are
+ * still accepted meanwhile.
  */
 remarkPending?: boolean,
 /**
  * Why a friend has no `privacy` or `privacyVersion`, so it can't be edited yet:
  * `contact_privacy_unresolved` (refresh the contact),
- * `ordinary_contact_required` (not supported for this contact),
+ * `ordinary_contact_required` (no privacy settings for this contact; a
+ * WeCom contact still has a `privacyVersion` for its remark),
  * `profile_identity_unavailable` or `contact_flags_unresolved`.
  */
-privacyUnavailable?: string, };
+privacyUnavailable?: string,
+/**
+ * Whether this friend is starred. Absent for anyone who isn't a friend.
+ */
+starred?: boolean,
+/**
+ * Whether this friend is blocked (on the blacklist). Absent for anyone
+ * who isn't a friend.
+ */
+blocked?: boolean,
+/**
+ * The contact's labels (tags), in the order the contact's saved list names
+ * them. Empty when none are saved. A label not in the account's label list
+ * (deleted, or not fetched yet) is left out, as the official client does.
+ */
+labels: Array<NativeContactLabelRef>,
+/**
+ * Where the contact says they are, as WeChat sent it. Null when not set.
+ */
+region: ContactRegion | null,
+/**
+ * The contact's "What's Up" text. Null when not set.
+ */
+signature: string | null,
+/**
+ * How the contact was added. Null when WeChat sent none.
+ */
+source: ContactSource | null,
+/**
+ * When the contact was added, in RFC 3339. Null when WeChat sent no time.
+ */
+addedAt: string | null, };
+export type NativeContactLabelRef = {
+/**
+ * Label ID, as in `GET /contact-labels`.
+ */
+id: number,
+/**
+ * Label name.
+ */
+name: string, };
+export type NativeContactLabel = {
+/**
+ * Label ID assigned by WeChat.
+ */
+id: number,
+/**
+ * Label name.
+ */
+name: string,
+/**
+ * Position in the list WeChat last returned, from 0.
+ */
+sortOrder: bigint, };
+export type NativeContactLabelList = {
+/**
+ * Every label, in `sortOrder` order.
+ */
+items: Array<NativeContactLabel>,
+/**
+ * True while a fetch from WeChat is queued: after the daemon starts, or when a
+ * contact names a label not in this list. It runs once the account is
+ * connected. WeChat doesn't announce label changes made on other devices;
+ * `POST /contact-labels/refresh` fetches them.
+ */
+refreshPending: boolean, };
+export type NativeContactLabelName = {
+/**
+ * Not blank, at most 36 UTF-16 units and none of `、，；,;`. Creating a
+ * label with the name of an existing one returns that label; renaming a
+ * label to another label's name is refused.
+ */
+name: string, };
 export type NativeGroup = {
 /**
  * Group ID, ending with `@chatroom`. It is the same as `roomId`.
@@ -2025,6 +2716,11 @@ muted?: boolean | null,
  * when the saved data does not say.
  */
 minimized?: boolean | null,
+/**
+ * True when the group is saved to Contacts, so WeChat lists it under Contacts → Groups, and
+ * false when it is not. Null when the saved data does not say.
+ */
+savedToContacts?: boolean | null,
 /**
  * True when this account is still a member of the group and false when it is not. Null when
  * the saved data does not say.
@@ -2098,9 +2794,17 @@ members: Array<string>,
 name?: string, };
 export type NativeContactSearchRequest = {
 /**
- * Exact WeChat ID query. Phone lookup has not been verified.
+ * Exact WeChat ID query, or the exact ID of a WeCom person (ending in `@openim`). Phone lookup
+ * has not been verified.
  */
-query: string, };
+query: string,
+/**
+ * The `@chatroom` group a WeCom person is a member of, to find them there as the official
+ * client does when their member card opens. Only for an `@openim` query: without it, an
+ * `@openim` query uses the ticket saved for that person, and fails with
+ * `wecom_context_required` when none is saved.
+ */
+groupId?: string, };
 export type NativeContactSearch = {
 /**
  * Display query for the discovered identity.
@@ -2115,7 +2819,7 @@ recipientRef: string | null,
  */
 expiresAt: number,
 /**
- * Always `wechat` for this endpoint.
+ * `wecom` for a WeCom (`@openim`) person, `wechat` for anyone else.
  */
 source: string,
 /**
@@ -2142,14 +2846,34 @@ hideTheirPosts: boolean, };
 export type NativeContactUpdate = {
 /**
  * Desired relationship settings; unrelated contact flags are preserved.
- * Send either `privacy` or `remark` in one request.
+ * Send one of `privacy`, `remark`, `labelIds`, `starred` and `blocked` in
+ * one request.
  */
 privacy?: NativeContactPrivacySettings,
 /**
  * New personal remark: a string sets it, `null` clears it, and omitting
- * it keeps the current remark. Outer whitespace is removed.
+ * it keeps the current remark. Outer whitespace is removed. For a WeCom
+ * contact, the operation finishes when contact sync brings the remark.
  */
 remark?: string | null,
+/**
+ * The contact's complete new set of labels, as IDs from
+ * `GET /contact-labels`; `[]` removes all of them. The contact's `labels`
+ * change when WeChat sends the contact back through contact sync. WeCom
+ * contacts take no labels (`wecom_labels_unsupported`).
+ */
+labelIds?: Array<number>,
+/**
+ * Star (`true`) or unstar (`false`) the contact, ordinary or WeCom.
+ * Groups can't be starred.
+ */
+starred?: boolean,
+/**
+ * Block (`true`) or unblock (`false`) the contact, ordinary or WeCom. A
+ * blocked contact stays in `GET /contacts` with `blocked: true`; chat
+ * history stays. Groups can't be blocked.
+ */
+blocked?: boolean,
 /**
  * Version from the contact's `privacyVersion` on this account.
  */
@@ -2293,11 +3017,21 @@ limit: number | null,
  * Exact continuation from the same query.
  */
 cursor: string | null, };
-export type NativeGroupNameRequest = {
+export type NativeGroupUpdate = {
 /**
- * The new group name. It must not be blank and can be up to 512 bytes.
+ * New shared group name that every member sees. It must not be blank and can be up to 512 bytes.
  */
-name: string, };
+name?: string,
+/**
+ * Your private name for the group, which only this account sees, up to
+ * 256 bytes with no outer whitespace. An empty string clears it.
+ */
+remark?: string,
+/**
+ * True to show the group under Contacts → Groups in WeChat, false to
+ * hide it there. Membership is unchanged either way.
+ */
+savedToContacts?: boolean, };
 export type NativeGroupMembersRequest = {
 /**
  * IDs of the contacts, from 1 to 40, without repeats and without this account's own ID.
@@ -2308,6 +3042,12 @@ export type NativeGroupMyNameRequest = {
  * The new display name, up to 512 bytes.
  */
 displayName: string, };
+export type NativeGroupAnnouncementRequest = {
+/**
+ * Announcement text, at most 2000 characters. Outer spaces and line breaks are removed; line
+ * breaks inside are kept.
+ */
+text: string, };
 export type NativeThreadNotificationsRequest = {
 /**
  * True to mute the chat and false to turn its notifications back on.
@@ -2318,6 +3058,11 @@ export type NativeThreadPinRequest = {
  * True to pin the chat and false to unpin it.
  */
 pinned: boolean, };
+export type NativeThreadFoldRequest = {
+/**
+ * True to fold the chat, which must be muted, and false to unfold it.
+ */
+folded: boolean, };
 export type NativeTombstone = {
 /**
  * ID of the removed resource.
@@ -2439,12 +3184,13 @@ export type NativeEvent = {
 cursor: string,
 /**
  * Kind of event, such as `message.committed`, `message.updated`, `thread.updated`,
- * `group.updated`, `operation.updated` or `send.updated`.
+ * `group.updated`, `operation.updated` or `send.updated`. `interfaces/http/events.txt` lists
+ * every kind; a kind not listed there may appear in a newer daemon.
  */
 kind: string,
 /**
- * Details of the event. The fields depend on `kind`; for example `message.committed` carries
- * `messageId` and `threadId`.
+ * Details of the event. The fields depend on `kind`: `interfaces/http/events.txt` lists them
+ * for each consumer kind, and `NativeEventOf` types them in TypeScript.
  */
 data: Record<string, unknown>,
 /**
@@ -2509,6 +3255,226 @@ export type AccountSettings = {
  * automatic downloads to those; the default is 52428800.
  */
 autoDownloadMaxBytes: number, };
+export type StorageUsage = {
+/**
+ * Total allocated size of `control.sqlite` in bytes.
+ */
+fileBytes: number,
+/**
+ * Unused freelist bytes inside `control.sqlite`.
+ */
+freeBytes: number,
+/**
+ * Per-table row and byte counts, largest first.
+ */
+tables: Array<StorageCount>,
+/**
+ * The largest runtime key families, by stored bytes.
+ */
+runtimeFamilies: Array<StorageCount>,
+/**
+ * Records retention keeps whole until they finish or expire.
+ */
+unresolved: Record<string, number>,
+/**
+ * Status and system controls (AddMsg types 51 and 10002) recorded by an
+ * earlier version as keeping sync batches blocked, by form. Such
+ * controls are now skipped (see `skipped_controls`), so this only lists
+ * batches no retry has reached yet. Batches waiting on local work, such
+ * as a group refresh, aren't listed.
+ */
+blockedControls: Array<BlockedControlCount>,
+/**
+ * Commands this build couldn't apply and skipped as handled, by form.
+ * Retained samples are capped at the 32 newest per command form, 512 total,
+ * and 30 days (owner decision 2026-12-10).
+ */
+skippedControls: Array<SkippedControlCount>,
+/**
+ * Number of retired idempotency key and operation ID digests kept to prevent replay.
+ */
+retiredKeys: number, };
+export type TokenRequest = {
+/**
+ * A label for the token.
+ */
+name: string,
+/**
+ * Account IDs the token can use, or `*` for every account.
+ */
+accounts: Array<string>,
+/**
+ * Scopes the token grants: `read`, `send`, `media`, `login`, `calls`, `admin` and so on.
+ */
+scopes: Array<string>,
+/**
+ * Unix time in seconds when the token stops working. Omit it for no expiry.
+ */
+expiresAt?: number, };
+export type MomentsQuery = {
+/**
+ * List this WeChat ID's album (the account's own included) instead of the feed.
+ */
+author?: string,
+/**
+ * Continue below this post ID: the previous page's `next`.
+ */
+before?: string,
+/**
+ * Return at most this many posts, 1 to 100 (default 20).
+ */
+limit?: number,
+/**
+ * Read this page from WeChat again even when its posts are stored. The
+ * first page is always read from WeChat.
+ */
+refresh?: boolean, };
+export type MomentQuery = {
+/**
+ * Read the post from WeChat again even when it is stored.
+ */
+refresh?: boolean, };
+export type MomentMediaQuery = {
+/**
+ * `thumb` for the thumbnail (a video's cover), `full` for the photo or video (default).
+ */
+variant?: MomentMediaVariant,
+/**
+ * Short-lived multi-use stream ticket from `POST /v1/accounts/{a}/media-tickets`
+ * for callers that cannot send an `Authorization` header.
+ */
+ticket?: string,
+/**
+ * When true or `1`, respond with `Content-Disposition: attachment` for saving to disk.
+ */
+download?: boolean,
+/**
+ * Optional safe attachment basename used when `download` is enabled.
+ */
+filename?: string, };
+export type MomentMediaVariant = "thumb" | "full";
+export type ContentRepresentation = "original" | "preview";
+export type NativeMediaTicketRequest = { "kind": "asset",
+/**
+ * Media asset identifier from `/media` or `/media/lookup`.
+ */
+assetId: string,
+/**
+ * Which representation to serve (`original` or `preview`). Defaults to `original`.
+ */
+representation?: ContentRepresentation, } | { "kind": "moment",
+/**
+ * Decimal Moments post identifier.
+ */
+postId: string,
+/**
+ * Zero-based media item index (`0..64`).
+ */
+index: number,
+/**
+ * Which variant to serve (`full` or `thumb`). Defaults to `full`.
+ */
+variant?: MomentMediaVariant, } | { "kind": "favorite_channels",
+/**
+ * Positive favorite identifier from `/favorites`.
+ */
+favoriteId: number,
+/**
+ * Which variant to serve (`full` or `thumb`). Defaults to `full`.
+ */
+variant?: MomentMediaVariant, };
+export type NativeMediaTicket = {
+/**
+ * 64-character lowercase hexadecimal ticket passed in `?ticket=`.
+ */
+ticket: string,
+/**
+ * Relative content URL path including `?ticket=<ticket>` and variant or representation.
+ */
+url: string,
+/**
+ * RFC 3339 UTC timestamp when this ticket expires.
+ */
+expiresAt: string, };
+export type StorageCount = {
+/**
+ * Table name or runtime key family prefix.
+ */
+name: string,
+/**
+ * Number of stored rows in this table or family.
+ */
+rows: number,
+/**
+ * Stored payload bytes across those rows.
+ */
+bytes: number, };
+export type BlockedControlCount = {
+/**
+ * AddMsg type, such as 51 (status) or 10002 (system).
+ */
+messageType: number | null,
+/**
+ * Status operation IDs, as a JSON array.
+ */
+operationIds: string | null,
+/**
+ * System message kind, such as `dynacfg`.
+ */
+systemKind: string | null,
+/**
+ * `group`, `excluded`, `classified` or `ordinary`.
+ */
+peerKind: string | null,
+/**
+ * Why the command is blocked.
+ */
+reason: string | null,
+/**
+ * Number of blocked commands matching this form.
+ */
+commands: number,
+/**
+ * Number of distinct sync batches blocked by this form.
+ */
+batches: number, };
+export type SkippedControlCount = {
+/**
+ * Sync command ID, such as 5 (AddMsg) or 44.
+ */
+commandId: number | null,
+/**
+ * AddMsg type, such as 51 (status) or 10002 (system).
+ */
+messageType: number | null,
+/**
+ * What kind of command it was, such as `status_notification`.
+ */
+classification: string | null,
+/**
+ * Status operation IDs, as a JSON array.
+ */
+operationIds: string | null,
+/**
+ * System message kind, such as `dynacfg`.
+ */
+systemKind: string | null,
+/**
+ * `group`, `excluded`, `classified` or `ordinary`.
+ */
+peerKind: string | null,
+/**
+ * Why this build can't apply it.
+ */
+reason: string | null,
+/**
+ * Number of skipped commands matching this form.
+ */
+commands: number,
+/**
+ * Number of distinct sync batches containing this skipped form.
+ */
+batches: number, };
 export type NativeAccountRemovalRequest = {
 /**
  * Must repeat the account ID from the URL, to confirm the removal.
@@ -2611,7 +3577,89 @@ description?: string,
  * Address of a preview image for the card. It must be an http or https address without a
  * port or fragment.
  */
-thumbnailUrl?: string, };
+thumbnailUrl?: string, } | { "kind": "music" } & MusicSendRequest;
+export type MusicSendRequest = {
+/**
+ * ID of the chat to send to.
+ */
+threadId: string,
+/**
+ * `3` for a song card (the default) or `76` for a music-video card. The official Linux
+ * client can't send or show a music-video card, so how one looks to the recipient is
+ * unverified.
+ */
+subtype?: number,
+/**
+ * Card title. It must not be blank.
+ */
+title: string,
+/**
+ * Address the card opens. It must be an http or https address.
+ */
+url: string,
+/**
+ * Singer. Optional.
+ */
+singer?: string,
+/**
+ * Album name. Optional.
+ */
+album?: string,
+/**
+ * Cover image address: an http or https address without a port, a fragment or a private IP
+ * address. It is also the card's thumbnail address. Optional.
+ */
+coverUrl?: string,
+/**
+ * Audio stream the card plays. Optional.
+ */
+dataUrl?: string,
+/**
+ * Lower-bitrate audio stream. Optional.
+ */
+lowDataUrl?: string,
+/**
+ * Lower-bandwidth page address. Optional.
+ */
+lowUrl?: string,
+/**
+ * App ID (letters, digits, `_` and `-`). WeChat shows the icon and name registered under it
+ * below the card, and no footer without one. Optional.
+ */
+appId?: string,
+/**
+ * Song ID in the source app. Optional.
+ */
+mid?: string,
+/**
+ * Song length, written as given to the card's `musicDuration`. Its unit is set by the source
+ * app and has not been verified. Optional.
+ */
+duration?: number,
+/**
+ * Lyrics. Optional.
+ */
+lyric?: string,
+/**
+ * Channels object ID of the music video. Required on a music-video card.
+ */
+mvObjectId?: string,
+/**
+ * Channels nonce ID of the music video. Required on a music-video card.
+ */
+mvNonceId?: string,
+/**
+ * Channels nickname of the music video's maker. Optional.
+ */
+mvMakerNickname?: string,
+/**
+ * Channels username of the music video's maker. Optional.
+ */
+mvMakerUsername?: string,
+/**
+ * Address that operates the music video. Optional.
+ */
+mvOperationUrl?: string, };
 export type ContactCardSendRequest = { "kind": "contact_card",
 /**
  * ID of the chat to send to.
@@ -2969,6 +4017,69 @@ export type NativeRecallRequest = {
  * message in the URL.
  */
 serverId: string, };
+export type TransferActionOutcome = "done" | "refused" | "settled" | "unknown";
+export type TransferActionResult = {
+/**
+ * The transfer message the action was for.
+ */
+messageId: string,
+/**
+ * How the action ended.
+ */
+outcome: TransferActionOutcome,
+/**
+ * Whether the accept or refuse request was sent to WeChat.
+ */
+sent: boolean,
+/**
+ * The transfer's status from WeChat's last answer. Omitted when no status
+ * query was answered.
+ */
+transferStatus?: TransferStatus,
+/**
+ * Why WeChat refused, for a `refused` outcome. Omitted otherwise.
+ */
+refusal?: TransferRefusal,
+/**
+ * WeChat's base result code when it refused the action there, for example
+ * a sign-in problem. Omitted otherwise.
+ */
+serviceCode?: number,
+/**
+ * WeChat's result code for a refused action. Omitted otherwise.
+ */
+retcode?: string,
+/**
+ * WeChat's message for a refused action, in the account's language.
+ * Omitted when WeChat sent none.
+ */
+errorMessage?: string, };
+export type TransferRefusal = "real_name_required" | "other";
+export type NativeTransferQuery = {
+/**
+ * Only transfers this account sent, or only those sent to it.
+ */
+direction: TransferDirection | null, };
+export type NativeTransfer = {
+/**
+ * Whether this account sent the transfer or received it.
+ */
+direction: TransferDirection,
+/**
+ * When the transfer stops being claimable and goes back to the payer. Null when unknown.
+ */
+expiresAt: string | null,
+/**
+ * The transfer's request message, with its amount and memo in the summary. Accept or refuse a
+ * received transfer through this message's ID.
+ */
+message: NativeMessage, };
+export type NativeTransferPage = {
+/**
+ * The pending transfers.
+ */
+items: Array<NativeTransfer>, };
+export type TransferDirection = "sent" | "received";
 export type NativeReadRequest = {
 /**
  * The chat's `readStateVersion` from when you read it. The request is refused if the chat has
@@ -3078,6 +4189,16 @@ assetId: string | null,
  * Which copy to download. The default is `best`.
  */
 quality: MediaVariant, };
+export type FavoriteMediaTransferRequest = {
+/**
+ * ID of the specific attachment to download. When null, the daemon picks the attachment that
+ * matches `quality`.
+ */
+assetId: string | null,
+/**
+ * Which copy to download. The default is `best`.
+ */
+quality: MediaVariant, };
 export type MediaSendRequest = {
 /**
  * ID of the chat to send to.
@@ -3159,8 +4280,13 @@ accountId: string,
  */
 messageId: string | null,
 /**
- * ID of the chat-history item the attachment belongs to, when the message is a forwarded chat
- * history (see `chatHistory` on the message). Omitted for other attachments.
+ * ID of the favorite the attachment belongs to, when it belongs to a favorite item.
+ * Omitted for other attachments.
+ */
+favoriteId?: number,
+/**
+ * ID of the chat-history item or favorite data item (`dataId`) the attachment belongs to.
+ * Omitted for other attachments.
  */
 itemId?: string,
 /**
@@ -3370,3 +4496,1513 @@ sha256: string,
  * When the upload was stored, as an RFC 3339 time.
  */
 createdAt: string, };
+export type MomentPostRequest = {
+/**
+ * What the post holds.
+ */
+content: MomentContent,
+/**
+ * Who may see it; everyone when absent, as the official composer starts.
+ */
+visibility?: MomentVisibility,
+/**
+ * WeChat IDs of up to 10 people to mention. Not allowed with `only_me`.
+ */
+mentions?: Array<string>, };
+export type MomentContent = { "kind": "text",
+/**
+ * The post text; not empty.
+ */
+text: string, } | { "kind": "images",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * IDs of the photos uploaded with `POST /uploads`, in post order.
+ */
+sources: Array<string>, } | { "kind": "video",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * ID of the video uploaded with `POST /uploads`.
+ */
+source: string, } | { "kind": "link",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * The card's title; not empty.
+ */
+title: string,
+/**
+ * The page's `https://` or `http://` address.
+ */
+url: string,
+/**
+ * The card's cover; none shows the card without an image.
+ */
+cover?: MomentCover,
+/**
+ * The WeChat app ID of the app sharing the page, shown as the card's
+ * source; usually absent.
+ */
+appId?: string, } | { "kind": "article",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * The article's title; not empty.
+ */
+title: string,
+/**
+ * The article's `https://` or `http://` address.
+ */
+url: string,
+/**
+ * The Official Account's WeChat ID (`gh_…`), written as the post's
+ * source. The official client leaves it empty when the article view
+ * gives none.
+ */
+account?: string,
+/**
+ * The Official Account's name.
+ */
+accountName?: string,
+/**
+ * The account's brand type (`publicBrandContactType`) as the article
+ * view reports it; 6 is a public photo account.
+ */
+brandType?: number,
+/**
+ * The article's cover.
+ */
+cover?: MomentCover,
+/**
+ * For a photo-set article, its photo count and photo-set cover. Give
+ * `cover` too: clients show the photo set only when the post has
+ * both images, and a plain article card otherwise.
+ */
+photoSet?: MomentPhotoSet,
+/**
+ * The WeChat app ID of the app sharing the article; usually absent.
+ */
+appId?: string, } | { "kind": "channels_video",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * The Channels post's object ID.
+ */
+objectId: string,
+/**
+ * The Channels post's object nonce ID.
+ */
+objectNonceId: string,
+/**
+ * Channels feed type.
+ */
+feedType?: number,
+/**
+ * The author's Channels name.
+ */
+nickname?: string,
+/**
+ * The author's avatar address.
+ */
+avatar?: string,
+/**
+ * The Channels post's description.
+ */
+description?: string,
+/**
+ * How many photos or videos the Channels post has.
+ */
+mediaCount?: number,
+/**
+ * The author's live stream ID, when live.
+ */
+liveId?: string,
+/**
+ * The author's Channels ID (`…@finder`).
+ */
+username?: string,
+/**
+ * The author's linked Official Account.
+ */
+bizUsername?: string,
+/**
+ * The author's verification icon type.
+ */
+authIconType?: bigint,
+/**
+ * The author's verification icon address.
+ */
+authIconUrl?: string,
+/**
+ * The Channels post's videos or photos.
+ */
+media?: Array<MomentChannelsMedia>, } | { "kind": "channels_live",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * The live stream's ID (`finderLiveID`).
+ */
+liveId: string,
+/**
+ * The host's Channels ID (`finderUsername`).
+ */
+username: string,
+/**
+ * The live stream's object ID (`finderObjectID`).
+ */
+objectId: string,
+/**
+ * The live stream's nonce ID (`finderNonceID`).
+ */
+nonceId: string,
+/**
+ * The live stream's cover address.
+ */
+coverUrl?: string,
+/**
+ * The host's Channels name.
+ */
+nickname?: string,
+/**
+ * The host's avatar address.
+ */
+headUrl?: string,
+/**
+ * The live stream's title.
+ */
+description?: string,
+/**
+ * The live status as the player reports it.
+ */
+liveStatus?: number,
+/**
+ * The host's verification icon address.
+ */
+authIconUrl?: string,
+/**
+ * The cover's width in pixels.
+ */
+width?: number,
+/**
+ * The cover's height in pixels.
+ */
+height?: number, } | { "kind": "lite_app",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * The card's title; not empty.
+ */
+title: string,
+/**
+ * The page's `https://` or `http://` web address.
+ */
+url?: string,
+/**
+ * The LiteApp's ID.
+ */
+liteAppId: string,
+/**
+ * The page path inside the LiteApp.
+ */
+path?: string,
+/**
+ * The page's query string.
+ */
+query?: string,
+/**
+ * The LiteApp source value (`<liteApp><source>`). Named apart from
+ * the video kind's `source` upload ID.
+ */
+liteAppSource?: string,
+/**
+ * The lowest LiteApp version that opens the page.
+ */
+minVersion?: string,
+/**
+ * The WeChat app ID shown as the card's source.
+ */
+appId?: string,
+/**
+ * The card's cover.
+ */
+cover?: MomentCover, } | { "kind": "note",
+/**
+ * The post text; may be empty.
+ */
+text?: string,
+/**
+ * The note's title; not empty.
+ */
+title: string,
+/**
+ * The note's Favorites ID (`favlocalid`).
+ */
+favoriteId: number,
+/**
+ * The note's items, at most 200.
+ */
+items: Array<MomentNoteItem>,
+/**
+ * The note's author.
+ */
+author?: string,
+/**
+ * Who last edited the note.
+ */
+editor?: string,
+/**
+ * When the note was last edited, in Unix seconds.
+ */
+editTime?: bigint,
+/**
+ * The WeChat ID that last edited the note.
+ */
+editUser?: string,
+/**
+ * The card's cover.
+ */
+cover?: MomentCover, };
+export type MomentCover = {
+/**
+ * ID of an image (JPEG, PNG or BMP) uploaded with `POST /uploads`.
+ */
+source?: string,
+/**
+ * An `https://` image address (JPEG, PNG or BMP) on a public host, of at
+ * most 8 MiB. An `http://` address is fetched as `https://`.
+ */
+url?: string, };
+export type MomentPhotoSet = {
+/**
+ * How many photos the article has; at least 1.
+ */
+count: number,
+/**
+ * The photo set's cover.
+ */
+cover: MomentCover, };
+export type MomentChannelsMedia = {
+/**
+ * Channels media type (`mediaType`), such as 4 for a video.
+ */
+mediaType?: number,
+/**
+ * Media address.
+ */
+url?: string,
+/**
+ * Thumbnail address.
+ */
+thumbUrl?: string,
+/**
+ * Width in pixels.
+ */
+width?: number,
+/**
+ * Height in pixels.
+ */
+height?: number,
+/**
+ * Cover address.
+ */
+coverUrl?: string,
+/**
+ * Full-size cover address.
+ */
+fullCoverUrl?: string,
+/**
+ * Play length in seconds (`videoPlayDuration`).
+ */
+duration?: number, };
+export type MomentNoteItem = {
+/**
+ * Favorites item type (`datatype`), such as 1 for text and 2 for an image.
+ */
+dataType: number,
+/**
+ * Item ID (`dataid`).
+ */
+dataId?: string,
+/**
+ * Source item ID (`datasourceid`).
+ */
+dataSourceId?: string,
+/**
+ * The note's HTML element ID (`htmlid`).
+ */
+htmlId?: string,
+/**
+ * The item's values by Favorites field name, such as `datadesc`,
+ * `datafmt`, `cdndataurl`, `cdndatakey`, `cdnthumburl`, `cdnthumbkey`,
+ * `fullmd5` and `datasize`. Only the official note serializer's plain
+ * fields are accepted; nested records are not.
+ */
+fields?: { [key in string]?: string }, };
+export type MomentVisibility = { "kind": "everyone" } | { "kind": "only_me" } | { "kind": "visible_to",
+/**
+ * WeChat IDs.
+ */
+users: Array<string>,
+/**
+ * Contact label IDs, from `GET /contact-labels`.
+ */
+labelIds: Array<number>, } | { "kind": "hidden_from",
+/**
+ * WeChat IDs.
+ */
+users: Array<string>,
+/**
+ * Contact label IDs, from `GET /contact-labels`.
+ */
+labelIds: Array<number>, };
+export type MomentDeletion = {
+/**
+ * The deleted post's ID.
+ */
+id: string,
+/**
+ * Why the profile could not be updated after WeChat deleted the post;
+ * null when it was. The next album read updates it.
+ */
+profileError: string | null, };
+export type MomentPostJob = {
+/**
+ * Operation ID; `GET /account-operations/{id}` reads the job again.
+ */
+id: string,
+/**
+ * The account posting.
+ */
+accountId: string,
+/**
+ * Always `moment_post`.
+ */
+kind: string,
+/**
+ * Where the job stands.
+ */
+state: MomentPostState,
+/**
+ * What it reports.
+ */
+result: MomentPostResult,
+/**
+ * When it was created, as an RFC 3339 time.
+ */
+createdAt: string,
+/**
+ * When it last changed, as an RFC 3339 time.
+ */
+updatedAt: string, };
+export type MomentPostState = "queued" | "running" | "succeeded" | "failed" | "needs_review" | "expired";
+export type MomentPostResult = {
+/**
+ * Where the job stands.
+ */
+phase: MomentPostPhase,
+/**
+ * The new post's ID, an unsigned 64-bit number in decimal, once WeChat
+ * accepted it.
+ */
+momentId?: string,
+/**
+ * Photos or video uploaded so far.
+ */
+uploaded: number,
+/**
+ * Photos or video the post holds.
+ */
+media: number,
+/**
+ * Whether WeChat may have the post.
+ */
+remoteOutcome: MomentPostOutcome,
+/**
+ * Why the job failed or needs review.
+ */
+code?: string,
+/**
+ * WeChat's result code when it refused the post.
+ */
+serviceCode?: number,
+/**
+ * Why the profile could not be updated after WeChat accepted the post;
+ * the next feed read updates it.
+ */
+profileError?: string,
+/**
+ * True once an unknown outcome expired from review.
+ */
+reviewExpired?: boolean, };
+export type MomentPostPhase = "pending" | "uploading" | "posting" | "done" | "failed" | "needs_review";
+export type MomentPostOutcome = "not_attempted" | "rejected" | "unknown" | "accepted";
+export type Moment = {
+/**
+ * Post ID, an unsigned 64-bit number written in decimal.
+ */
+id: string,
+/**
+ * Author's WeChat ID.
+ */
+author: string,
+/**
+ * Author's display name as stored with the post, when known.
+ */
+authorName: string | null,
+/**
+ * Creation time in Unix seconds.
+ */
+createdAt: bigint,
+/**
+ * Post text; empty when the post has none.
+ */
+text: string,
+/**
+ * What the post holds.
+ */
+kind: MomentKind,
+/**
+ * Photos or the video, in post order. Their content is at
+ * `/moments/{id}/media/{index}/content`.
+ */
+media: Array<MomentMediaItem>,
+/**
+ * What the post shares, for a post that shares something: a link, an
+ * article, a Channels post or live stream, a song, a Ting item, a Mini
+ * Program, a LiteApp or a note.
+ */
+share: MomentShare | null,
+/**
+ * Where the post was made, when it names a place or city.
+ */
+location: MomentLocation | null,
+/**
+ * Likes, oldest first.
+ */
+likes: Array<MomentLike>,
+/**
+ * Comments, oldest first; deleted comments are left out.
+ */
+comments: Array<MomentComment>,
+/**
+ * Whether this account likes the post, read from the like list.
+ */
+likedByMe: boolean,
+/**
+ * Whether the post is known to be deleted: this account deleted it, or
+ * WeChat says it was deleted. Only a read by ID returns such a post;
+ * lists leave it out and its media are not served.
+ */
+deleted: boolean, };
+export type MomentKind = "text" | "images" | "video" | "link" | "article" | "channels" | "music" | "ting_listen" | "ting_category" | "channels_live" | "mini_program" | "lite_app" | "note" | "other";
+export type MomentMediaItem = {
+/**
+ * Position in the post, used in the content route.
+ */
+index: number,
+/**
+ * Photo or video.
+ */
+kind: MomentMediaKind,
+/**
+ * Width in pixels, when advertised.
+ */
+width: number | null,
+/**
+ * Height in pixels, when advertised.
+ */
+height: number | null,
+/**
+ * Video length in seconds, when advertised.
+ */
+durationSeconds: number | null,
+/**
+ * Whether the full photo or video is offered. False for a share card's
+ * media, which the official client shows only as its thumbnail: ask for
+ * the thumbnail, as the full file answers `moment_media_full_not_offered`.
+ * A share card with no thumbnail address falls back to its full
+ * address, which the image server may refuse.
+ */
+full: boolean, };
+export type MomentMediaKind = "image" | "video";
+export type MomentShare = {
+/**
+ * What is shared.
+ */
+kind: MomentShareKind,
+/**
+ * Title, or the Channels post's or live stream's text.
+ */
+title: string,
+/**
+ * The account or Channels author it comes from, when given.
+ */
+source: string | null,
+/**
+ * The page address, http or https; article addresses keep only their
+ * public parameters. Absent for Channels posts and live streams, Ting
+ * items and notes, which open in WeChat rather than at an address.
+ */
+url: string | null,
+/**
+ * A second line: a song's singer, or the shared item's description.
+ */
+subtitle?: string,
+/**
+ * A song's album.
+ */
+album?: string,
+/**
+ * A song's audio address, http or https.
+ */
+audioUrl?: string,
+/**
+ * A song's low-bandwidth audio address, http or https.
+ */
+lowAudioUrl?: string,
+/**
+ * A cover image address given by the card itself, http or https. Photos
+ * stored with the post are served by the media route instead.
+ */
+coverUrl?: string,
+/**
+ * The app: a song's app ID, a Mini Program's user name or a LiteApp's ID.
+ */
+appId?: string,
+/**
+ * The shared item's ID: a Ting item or category ID, or a Channels live
+ * stream ID.
+ */
+itemId?: string,
+/**
+ * Live-stream status carried on a Channels live share card, when stored.
+ */
+liveStatus?: ChannelsLiveStatus, };
+export type MomentShareKind = "link" | "article" | "channels" | "music" | "ting_listen" | "ting_category" | "channels_live" | "mini_program" | "lite_app" | "note";
+export type MomentLocation = {
+/**
+ * Place name.
+ */
+name: string | null,
+/**
+ * Place address.
+ */
+address: string | null,
+/**
+ * City.
+ */
+city: string | null,
+/**
+ * Latitude, when given.
+ */
+latitude: number | null,
+/**
+ * Longitude, when given.
+ */
+longitude: number | null, };
+export type MomentLike = {
+/**
+ * Who liked the post.
+ */
+user: string,
+/**
+ * Their display name, when given.
+ */
+name: string | null,
+/**
+ * When, in Unix seconds.
+ */
+at: bigint, };
+export type MomentComment = {
+/**
+ * Comment ID, written in decimal.
+ */
+id: string,
+/**
+ * Who commented.
+ */
+user: string,
+/**
+ * Their display name, when given.
+ */
+name: string | null,
+/**
+ * Comment text.
+ */
+text: string,
+/**
+ * The comment this one replies to.
+ */
+replyTo: MomentReplyTo | null,
+/**
+ * When, in Unix seconds.
+ */
+at: bigint,
+/**
+ * Number of photos in the comment.
+ */
+imageCount: number,
+/**
+ * Stickers in the comment.
+ */
+stickers: Array<MomentSticker>, };
+export type MomentReplyTo = {
+/**
+ * Its comment ID, written in decimal.
+ */
+id: string,
+/**
+ * Its author.
+ */
+user: string, };
+export type MomentSticker = {
+/**
+ * Sticker MD5.
+ */
+md5: string,
+/**
+ * Width, when given.
+ */
+width: number | null,
+/**
+ * Height, when given.
+ */
+height: number | null, };
+export type MomentPage = {
+/**
+ * Posts, newest first.
+ */
+items: Array<Moment>,
+/**
+ * The `before` value for the next page, or null at the end.
+ */
+next: string | null,
+/**
+ * The server's footer text for an album that ends on this page, such as
+ * a limit on what the author shows; null otherwise.
+ */
+notice: string | null, };
+export type MomentNotice = {
+/**
+ * Notice ID: the row's own ID in the profile, written in decimal. It
+ * stays the same for the notice's life and is never reused.
+ */
+id: string,
+/**
+ * What happened.
+ */
+kind: MomentNoticeKind,
+/**
+ * The post's ID, an unsigned 64-bit number written in decimal.
+ */
+momentId: string,
+/**
+ * Who did it.
+ */
+from: string,
+/**
+ * Their display name, when given.
+ */
+fromName: string | null,
+/**
+ * Comment text; empty for a like.
+ */
+text: string,
+/**
+ * The comment's ID, written in decimal, for a comment, reply or mention.
+ */
+commentId: string | null,
+/**
+ * The comment a reply answers; null for anything but a reply.
+ */
+replyTo: MomentNoticeReplyTo | null,
+/**
+ * When, in Unix seconds.
+ */
+at: bigint,
+/**
+ * Whether it is unread. Notices of a muted post arrive read.
+ */
+unread: boolean,
+/**
+ * Whether it concerns this account: a mention, a reply to one of its
+ * comments, or one WeChat flags as concerning it.
+ */
+relatedToMe: boolean, };
+export type MomentNoticeKind = "like" | "comment" | "reply" | "mention" | "other";
+export type MomentNoticeReplyTo = {
+/**
+ * Its comment ID, written in decimal, or null when the notice does not
+ * name it.
+ */
+id: string | null,
+/**
+ * Its author, or null when the notice does not name them.
+ */
+user: string | null, };
+export type MomentNoticePage = {
+/**
+ * Notices, newest first.
+ */
+items: Array<MomentNotice>,
+/**
+ * The `before` value for the next page, or null at the end.
+ */
+next: string | null, };
+export type MomentNoticeRemoved = {
+/**
+ * The notice's ID, as `moment_notice.committed` and the notice list gave
+ * it.
+ */
+id: string,
+/**
+ * The post's ID, an unsigned 64-bit number written in decimal.
+ */
+momentId: string,
+/**
+ * The deleted comment's ID, written in decimal, when the notice names it.
+ */
+commentId: string | null, };
+export type MomentNoticeReadSyncState = "not_needed" | "accepted" | "rejected" | "failed";
+export type MomentNoticesRead = {
+/**
+ * How many stored unread notices were marked read in the profile.
+ */
+updated: number,
+/**
+ * Highest notice creation time in the profile, in Unix seconds, or null
+ * when no notice with a positive timestamp is stored.
+ */
+upTo: number | null,
+/**
+ * Whether other devices were notified via `MomentsUnreadMsgStatus`.
+ */
+remoteSync: MomentNoticeReadSyncState,
+/**
+ * WeChat's `BaseResponse` status code when the notification received a
+ * service reply, or null otherwise.
+ */
+serviceCode: number | null, };
+export type MomentCommentResult = {
+/**
+ * The post's ID, written in decimal.
+ */
+momentId: string,
+/**
+ * The ID of the comment this one replies to, when it is a reply.
+ */
+replyTo: string | null,
+/**
+ * The new comment's ID, written in decimal, once WeChat accepted it and
+ * its reply named it.
+ */
+commentId: string | null,
+/**
+ * The new comment as the profile stores it, only in the response to a
+ * `POST .../comments` made after the comment succeeded (a repeat with
+ * the same key). The operation read under `/account-operations` carries
+ * only `commentId`; read the post with `GET .../moments/{id}` for the
+ * comment itself.
+ */
+comment: MomentComment | null,
+/**
+ * Whether WeChat has the comment.
+ */
+remoteOutcome: MomentCommentOutcome,
+/**
+ * The error code when the comment failed or needs review.
+ */
+code: string | null, };
+export type MomentCommentOutcome = "not_attempted" | "unknown" | "accepted" | "rejected";
+export type MomentNoticesQuery = {
+/**
+ * Continue below this notice ID: the previous page's `next`.
+ */
+before?: string,
+/**
+ * Return at most this many notices, 1 to 100 (default 20).
+ */
+limit?: number,
+/**
+ * Only unread notices.
+ */
+unread?: boolean, };
+export type MomentCommentBody = {
+/**
+ * Comment text.
+ */
+text: string,
+/**
+ * Reply to this comment of the post, by the ID the post's comments give
+ * it. Replying to the comment of someone who is not a friend is refused.
+ */
+replyTo?: string, };
+export type MomentCommentOperation = {
+/**
+ * Operation ID, to look the operation up under `/account-operations`.
+ */
+id: string,
+/**
+ * ID of the account the operation belongs to.
+ */
+accountId: string,
+/**
+ * Always `moment_comment`.
+ */
+kind: string,
+/**
+ * `queued`, `running`, `succeeded`, `failed`, `needs_review` (WeChat may
+ * have the comment; it is never sent again) or `expired`.
+ */
+state: string,
+/**
+ * The comment's progress.
+ */
+result: MomentCommentResult,
+/**
+ * When the operation was created, as an RFC 3339 time.
+ */
+createdAt: string,
+/**
+ * When the operation last changed, as an RFC 3339 time.
+ */
+updatedAt: string, };
+export type MessageArticle = {
+/**
+ * The article's address as the message carries it.
+ */
+url: string,
+/**
+ * Article title. Empty when the page has none.
+ */
+title: string,
+/**
+ * Author named on the article. Omitted when the page names none.
+ */
+author?: string,
+/**
+ * Name of the Official Account that published the article. Omitted when the page
+ * names none.
+ */
+accountName?: string,
+/**
+ * When the article was published, as an RFC 3339 time. Omitted when the page does
+ * not say.
+ */
+publishedAt?: string,
+/**
+ * The article body as Markdown: headings, paragraphs, emphasis, links, lists, quotes,
+ * code blocks, simple tables and images by address. Scripts, styles and embedded
+ * players are left out.
+ */
+markdown: string, };
+export type EventKind = "message.committed" | "message.updated" | "message.recalled" | "thread.updated" | "thread.read-state" | "group.updated" | "contact.updated" | "friend_request.updated" | "contacts.labels.updated" | "account.updated" | "account.connection" | "account.settings_updated" | "operation.updated" | "send.updated" | "job.updated" | "media.ready" | "favorites.sync" | "sticker-collections.changed" | "metadata.changed" | "moment_notice.committed" | "moment_notice.removed" | "moment_notice.read" | "account.push" | "projection.blocked" | "group.refresh_blocked";
+export type MessageDirection = "incoming" | "outgoing";
+export type MessageChange = "file_upload_completed" | "file_upload_removed" | "payment_status_changed" | "voice_note_finished" | "chat_history_expanded";
+export type ContactChangeSource = "remote_sync" | "openim";
+export type ThreadReadEffect = {
+/**
+ * When the chat was last marked read, as Unix seconds.
+ */
+lastClearUnreadTimestamp: number,
+/**
+ * How many unread markers were removed.
+ */
+removedUnreadRows: number,
+/**
+ * True when the chat is in the chat list.
+ */
+sessionPresent: boolean,
+/**
+ * Unread count after the change.
+ */
+unreadCountAfter: number,
+/**
+ * Unread count before the change.
+ */
+unreadCountBefore: number,
+/**
+ * True when the whole chat was marked read.
+ */
+wholeThread: boolean, };
+export type ProfileProjection = "complete" | "partial";
+export type ConnectionState = "renewed" | "auth_required" | "connection_unavailable";
+export type RenewalOutcome = "accepted" | "rejected" | "failed" | "not_sent" | "already_renewed";
+export type RenewalReport = {
+/**
+ * How the renewal ended.
+ */
+outcome: RenewalOutcome,
+/**
+ * The code WeChat answered the renewal with, when it rejected it. Null otherwise.
+ */
+serviceCode: number | null, };
+export type FavoritesReport = {
+/**
+ * Tags saved.
+ */
+tagsSaved: number,
+/**
+ * Tags deleted.
+ */
+tagsDeleted: number,
+/**
+ * Favorites added.
+ */
+itemsAdded: number,
+/**
+ * Favorites changed.
+ */
+itemsUpdated: number,
+/**
+ * Favorites deleted.
+ */
+itemsDeleted: number,
+/**
+ * Sync commands this build does not apply; their bytes are kept.
+ */
+skippedCommands: number,
+/**
+ * Sync pages saved.
+ */
+pagesStored: number,
+/**
+ * Favorites whose full details were saved.
+ */
+detailsApplied: number,
+/**
+ * Favorites still waiting for their details.
+ */
+detailsPending: number,
+/**
+ * True when the run stopped at its page limit; another run continues.
+ */
+pageLimitReached: boolean,
+/**
+ * True when the run stopped at its detail limit; another run continues.
+ */
+detailLimitReached: boolean,
+/**
+ * How the Favorites search index was rebuilt, when it was. Null otherwise.
+ */
+searchReindex: string | null,
+/**
+ * Error code from reading the Favorites storage usage, when that failed. Null otherwise.
+ */
+usageError: string | null,
+/**
+ * Error code from fetching details, when that failed. Null otherwise.
+ */
+detailsError: string | null, };
+export type StickerCollectionId = "saved" | "packs";
+export type MetadataKind = "contacts" | "group_catalog" | "contact_catalog" | "members" | "group_detail" | "avatar";
+export type MomentNoticeReadOrigin = "local" | "remote";
+export type MessageCommittedEvent = {
+/**
+ * Whether the message was received or sent.
+ */
+direction: MessageDirection,
+/**
+ * ID of the saved message.
+ */
+messageId: string,
+/**
+ * How the message arrived, such as `live`, `catchup`, `local_send` or `contact_sync`.
+ */
+origin: string,
+/**
+ * ID of the chat the message is in.
+ */
+threadId: string, };
+export type MessageUpdatedEvent = {
+/**
+ * Why the message changed, when the daemon reports it. Omitted otherwise; read the message
+ * again to see what changed.
+ */
+change?: MessageChange,
+/**
+ * Whether the message was received or sent.
+ */
+direction: MessageDirection,
+/**
+ * ID of the message.
+ */
+messageId: string,
+/**
+ * How the change arrived, such as `live` or `catchup`.
+ */
+origin: string,
+/**
+ * ID of the chat the message is in.
+ */
+threadId: string, };
+export type MessageRecalledEvent = {
+/**
+ * ID of the recalled message, when it is saved here. Omitted otherwise.
+ */
+messageId?: string,
+/**
+ * When the daemon saw the recall, as an RFC 3339 time.
+ */
+observedAt: string,
+/**
+ * How the recall arrived, such as `live`, `catchup` or `local_recall`.
+ */
+origin: string,
+/**
+ * When the message was recalled, as an RFC 3339 time, when WeChat said. Omitted otherwise.
+ */
+recalledAt?: string,
+/**
+ * True when the message's row was deleted rather than replaced by a recall notice, as for a
+ * pat. Omitted otherwise.
+ */
+removed?: boolean,
+/**
+ * WeChat's ID of the recalled message, as a string.
+ */
+serverId: string,
+/**
+ * ID of the chat.
+ */
+threadId: string, };
+export type ThreadUpdatedEvent = {
+/**
+ * ID of the operation that changed the chat, when one did. Omitted otherwise.
+ */
+operationId?: string,
+/**
+ * How the change arrived, such as `native_mutation`, `contact_sync`, `live` or `catchup`.
+ * Omitted when `source` says it.
+ */
+origin?: string,
+/**
+ * The chat's new pin setting, when that changed. Omitted otherwise.
+ */
+pinned?: boolean,
+/**
+ * True when the chat must be read again to see the change. Omitted otherwise.
+ */
+refetchRequired?: boolean,
+/**
+ * What changed the chat, such as `remote_sync`, `metadata_refresh` or `pat_recall`.
+ * Omitted for changes made here.
+ */
+source?: string,
+/**
+ * ID of the chat.
+ */
+threadId: string, };
+export type ThreadReadStateEvent = {
+/**
+ * False when a sync command marked only part of the chat read. Omitted otherwise.
+ */
+completeControl?: boolean,
+/**
+ * IDs of the messages marked read, when particular messages were. Omitted otherwise.
+ */
+messageIds?: Array<string>,
+/**
+ * Where the read came from, such as `remote_read`, when another device marked the chat read.
+ * Omitted for reads made here.
+ */
+origin?: string,
+/**
+ * What the change did in the profile, when another device marked the chat read. Null when
+ * nothing was recorded.
+ */
+projection?: ThreadReadEffect | null,
+/**
+ * `thread` when the whole chat up to `throughTime` was marked read. Omitted otherwise.
+ */
+readScope?: string,
+/**
+ * Messages up to this time, in Unix seconds, were marked read. Omitted when particular
+ * messages were.
+ */
+throughTime?: number,
+/**
+ * ID of the chat.
+ */
+threadId: string,
+/**
+ * The chat's new `readStateVersion`, when the read was made here. Omitted otherwise.
+ */
+version?: string, };
+export type GroupUpdatedEvent = {
+/**
+ * The change an operation made, such as `rename` or `add_members`, when an operation made
+ * it. Omitted otherwise.
+ */
+action?: string,
+/**
+ * Whether the group's announcement was fetched again, after a sync. Omitted otherwise.
+ */
+announcementRefreshed?: boolean,
+/**
+ * ID of the group. Null only when an operation finished before WeChat named the group.
+ */
+groupId: string | null,
+/**
+ * Whether the group's members were fetched again. Omitted when that was not attempted.
+ */
+membersRefreshed?: boolean,
+/**
+ * ID of the operation that changed the group, when one did. Omitted otherwise.
+ */
+operationId?: string,
+/**
+ * How the change arrived, such as `live`, `catchup` or `contact_sync`. Omitted when
+ * `source` says it.
+ */
+origin?: string,
+/**
+ * Whether the whole change reached the profile.
+ */
+profileProjection: ProfileProjection,
+/**
+ * How many of the operation's steps WeChat answered, for an operation. Omitted otherwise.
+ */
+receiptCount?: number,
+/**
+ * `accepted_steps` when WeChat accepted an operation's steps. Omitted otherwise.
+ */
+remoteOutcome?: string,
+/**
+ * What changed the group: `native_mutation`, `remote_sync`, `remote_sync_refresh` or
+ * `metadata_refresh`.
+ */
+source: string, };
+export type ContactUpdatedEvent = {
+/**
+ * The change an operation made, such as `update_remark` or `mute`, when an operation made
+ * it. Omitted otherwise.
+ */
+action?: string,
+/**
+ * ID of the contact. Null only when an operation did not record it.
+ */
+contactId: string | null,
+/**
+ * ID of the operation that changed the contact, when one did. Omitted otherwise.
+ */
+operationId?: string,
+/**
+ * How the change arrived: `live`, `catchup` or `contact_sync` when it came from WeChat,
+ * `native_mutation` for a mute set here, `lookup` when a lookup that gave up released the
+ * contact's saved settings. Omitted for other edits made here.
+ */
+origin?: string,
+/**
+ * The contact's new relationship to this account, such as `removed`, when that changed.
+ * Omitted otherwise.
+ */
+relationship?: string,
+/**
+ * ID of a friend request the operation recorded, for an edit operation such as
+ * `update_remark`. Null when it recorded none; omitted for other changes.
+ */
+requestId?: string | null,
+/**
+ * Where the change came from, for a change WeChat sent. Omitted otherwise.
+ */
+source?: ContactChangeSource, };
+export type FriendRequestUpdatedEvent = {
+/**
+ * The change an operation made, such as `accept_friend`, when an operation made it.
+ * Omitted otherwise.
+ */
+action?: string,
+/**
+ * ID of the contact the operation recorded, for an operation. Null when it recorded none;
+ * omitted otherwise.
+ */
+contactId?: string | null,
+/**
+ * ID of the operation that changed the request, when one did. Omitted otherwise.
+ */
+operationId?: string,
+/**
+ * ID of the friend request. Null only when an operation did not record it.
+ */
+requestId: string | null,
+/**
+ * What changed the request: `contact_sync` or `remote_sync`. Omitted for operations.
+ */
+source?: string, };
+export type ContactLabelsUpdatedEvent = {
+/**
+ * How many labels the account has now.
+ */
+labelCount: number, };
+export type AccountUpdatedEvent = {
+/**
+ * ID of the account.
+ */
+accountId: string,
+/**
+ * The account's new sign-in state, such as `logged_out` or `saved_unvalidated`, when it
+ * changed. Omitted otherwise.
+ */
+authentication?: string,
+/**
+ * True when signing out also stopped the saved sign-in from being used again. Omitted
+ * otherwise.
+ */
+autoLoginSuppressed?: boolean,
+/**
+ * The account's new connection state, `disconnected`, when it changed. Omitted otherwise.
+ */
+connection?: string, };
+export type AccountConnectionEvent = {
+/**
+ * `logged_out` when the account was signed out. Omitted otherwise.
+ */
+authentication?: string,
+/**
+ * The renewal tried before signing out, when one was. Omitted otherwise.
+ */
+renewal?: RenewalReport,
+/**
+ * WeChat's service code, `-13` when it rejected the session. Null when the session was
+ * missing rather than rejected; omitted when unrelated to a rejection.
+ */
+serviceCode?: number | null,
+/**
+ * The kind of request WeChat rejected. Omitted when unrelated to a rejection.
+ */
+source?: string,
+/**
+ * What happened.
+ */
+state: ConnectionState, };
+export type AccountSettingsUpdatedEvent = {
+/**
+ * ID of the account.
+ */
+accountId: string,
+/**
+ * The settings as they were saved.
+ */
+settings: AccountSettings, };
+export type OperationUpdatedEvent = {
+/**
+ * ID of the operation. Read it with the operations route for its result.
+ */
+id: string,
+/**
+ * Kind of operation, such as `login`, `logout`, `recall`, `group_mutation` or `moment_post`.
+ */
+kind: string,
+/**
+ * The operation's new state, such as `running`, `succeeded`, `failed` or `needs_review`.
+ */
+state: string, };
+export type SendUpdatedEvent = NativeSendIntent | JobUpdatedEvent;
+export type JobUpdatedEvent = {
+/**
+ * ID of the account the job belongs to.
+ */
+accountId: string,
+/**
+ * ID of the attachment being downloaded. Null for sends.
+ */
+assetId: string | null,
+/**
+ * How many times the job has been started.
+ */
+attempts: number,
+/**
+ * True when a cancel has been requested for the job.
+ */
+cancelRequested: boolean,
+/**
+ * Bytes transferred so far, when the job reports progress.
+ */
+completedBytes: number | null,
+/**
+ * When the job was created, as an RFC 3339 time.
+ */
+createdAt: string,
+/**
+ * Job ID.
+ */
+id: string,
+/**
+ * Job ID again, under the name other events use.
+ */
+jobId: string,
+/**
+ * Kind of job, such as `send`, `download` or `sticker_prepare`.
+ */
+kind: string,
+/**
+ * Current step, such as `queued`, `uploading`, `submitting` or `completed`.
+ */
+phase: string,
+/**
+ * Error code of the last failure. Null when there has been none.
+ */
+reason: string | null,
+/**
+ * Details of the outcome. Its fields depend on the job; null until there is something to
+ * report.
+ */
+result: unknown,
+/**
+ * True when the job can be retried.
+ */
+retryable: boolean,
+/**
+ * WeChat's ID of the sent message once WeChat accepted it.
+ */
+serverMessageId: string | null,
+/**
+ * ID of the uploaded source being sent. Null for downloads.
+ */
+sourceId: string | null,
+/**
+ * Where the job stands, such as `queued`, `running`, `available`, `accepted`, `failed` or
+ * `needs_review`.
+ */
+state: string,
+/**
+ * ID of the chat a send goes to. Null for downloads.
+ */
+threadId: string | null,
+/**
+ * Total bytes to transfer, when known.
+ */
+totalBytes: number | null,
+/**
+ * When the job last changed, as an RFC 3339 time.
+ */
+updatedAt: string, };
+export type MediaReadyEvent = {
+/**
+ * ID of the account.
+ */
+accountId: string,
+/**
+ * ID of the attachment whose bytes can now be read.
+ */
+assetId: string,
+/**
+ * ID of the job that fetched it. Null when no job did, such as bytes found in the profile.
+ */
+jobId: string | null, };
+export type FavoritesSyncEvent = { "state": "complete",
+/**
+ * What the run saved.
+ */
+report: FavoritesReport,
+/**
+ * Why the run started.
+ */
+scene: "opened" | "notified" | "login", } | { "state": "failed",
+/**
+ * Error code of the failure, when it has one. Null otherwise.
+ */
+errorCode: string | null,
+/**
+ * Why the run started.
+ */
+scene: "opened" | "notified" | "login", };
+export type StickerCollectionsChangedEvent = {
+/**
+ * Which collection changed.
+ */
+collectionId: StickerCollectionId,
+/**
+ * The collection's new revision.
+ */
+revision: string, };
+export type MetadataChangedEvent = {
+/**
+ * How many fetched items could not be saved.
+ */
+failedItems: number,
+/**
+ * What was fetched.
+ */
+kind: MetadataKind,
+/**
+ * Whether everything fetched was saved.
+ */
+profileProjection: ProfileProjection,
+/**
+ * ID of the fetch.
+ */
+receiptId: string,
+/**
+ * How many records were saved.
+ */
+recordCount: number, };
+export type MomentNoticeReadEvent = {
+/**
+ * Where the read came from: `local` or `remote`.
+ */
+origin: MomentNoticeReadOrigin,
+/**
+ * Read-through cutoff in Unix seconds: for `local` reads, the highest
+ * `create_time` across stored notices (or null when none has a positive
+ * timestamp); for `remote` reads, the cutoff sent by the other device (or
+ * null when the remote control omitted one to clear all unread notices).
+ */
+upTo: number | null,
+/**
+ * How many stored unread notices were marked read.
+ */
+updated: number, };
+/** The data of each documented event kind. */
+export type NativeEventDataMap = {
+  "message.committed": MessageCommittedEvent;
+  "message.updated": MessageUpdatedEvent;
+  "message.recalled": MessageRecalledEvent;
+  "thread.updated": ThreadUpdatedEvent;
+  "thread.read-state": ThreadReadStateEvent;
+  "group.updated": GroupUpdatedEvent;
+  "contact.updated": ContactUpdatedEvent;
+  "friend_request.updated": FriendRequestUpdatedEvent;
+  "contacts.labels.updated": ContactLabelsUpdatedEvent;
+  "account.updated": AccountUpdatedEvent;
+  "account.connection": AccountConnectionEvent;
+  "account.settings_updated": AccountSettingsUpdatedEvent;
+  "operation.updated": OperationUpdatedEvent;
+  "send.updated": SendUpdatedEvent;
+  "job.updated": JobUpdatedEvent;
+  "media.ready": MediaReadyEvent;
+  "favorites.sync": FavoritesSyncEvent;
+  "sticker-collections.changed": StickerCollectionsChangedEvent;
+  "metadata.changed": MetadataChangedEvent;
+  "moment_notice.committed": MomentNotice;
+  "moment_notice.removed": MomentNoticeRemoved;
+  "moment_notice.read": MomentNoticeReadEvent;
+};
+/** An event kind documented for consumers, with a typed payload. */
+export type NativeConsumerEventKind = keyof NativeEventDataMap;
+/** An event kind kept for diagnosis. Its data is untyped and may change or disappear without notice. */
+export type NativeDiagnosticEventKind = Exclude<EventKind, NativeConsumerEventKind>;
+/** A `NativeEvent` of consumer kind `K`, with its typed data. */
+export type NativeEventOf<K extends NativeConsumerEventKind> = Omit<NativeEvent, "kind" | "data"> & { kind: K; data: NativeEventDataMap[K] };
+/** A `NativeEvent` of a kind this SDK knows, which narrows on `kind`. */
+export type NativeKnownEvent = { [K in NativeConsumerEventKind]: NativeEventOf<K> }[NativeConsumerEventKind] | (Omit<NativeEvent, "kind"> & { kind: NativeDiagnosticEventKind });
+/** Every consumer event kind. */
+export const NATIVE_CONSUMER_EVENT_KINDS = ["message.committed", "message.updated", "message.recalled", "thread.updated", "thread.read-state", "group.updated", "contact.updated", "friend_request.updated", "contacts.labels.updated", "account.updated", "account.connection", "account.settings_updated", "operation.updated", "send.updated", "job.updated", "media.ready", "favorites.sync", "sticker-collections.changed", "metadata.changed", "moment_notice.committed", "moment_notice.removed", "moment_notice.read"] as const;
+/** Every diagnostic event kind. */
+export const NATIVE_DIAGNOSTIC_EVENT_KINDS = ["account.push", "projection.blocked", "group.refresh_blocked"] as const;

@@ -113,6 +113,8 @@ const EXACT_MEDIA_ERROR_CODES: &[&str] = &[
     "wxgf_invalid",
     "wxgf_partition_missing",
     "wxgf_partition_limit",
+    "wxgf_unsupported",
+    "wxgf_key_picture_missing",
     "wxgf_decode_failed",
     "wxgf_decoder_unavailable",
     "wxgf_decode_timeout",
@@ -142,6 +144,12 @@ pub(super) fn classified_chain_codes(error: &anyhow::Error) -> Vec<&'static str>
 }
 
 pub(crate) fn classify_error(error: &anyhow::Error) -> String {
+    if wechat_error::codes::MEDIA_EXPIRED.is(error) {
+        return wechat_error::codes::MEDIA_EXPIRED.as_str().into();
+    }
+    if wechat_error::codes::TRANSPORT_UNAVAILABLE.is(error) {
+        return wechat_error::codes::TRANSPORT_UNAVAILABLE.as_str().into();
+    }
     if let Some((stage, code)) = service_diagnostic(error) {
         if is_media_auth_rejected(error) {
             return "auth_required".into();

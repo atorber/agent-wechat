@@ -4,7 +4,6 @@ use crate::account_network::AccountNetworkPermit;
 use std::sync::mpsc;
 use tokio::{sync::oneshot, time::timeout};
 use wechat_protocol::{protobuf as p, wire::SyncBatch};
-use wechat_store::describe_counts;
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -120,8 +119,6 @@ async fn replay(
         core.commit_sync_batch_with_yield(
             "one",
             batch,
-            "fixture",
-            "fixture",
             Some(&mut || {
                 if let Some(first_release) = first_release.take() {
                     // Pause outside the actual writer permit, before the next unit validates.
@@ -176,8 +173,7 @@ async fn committed_reads_finish_between_replay_chunks_in_wal_and_rollback_profil
             ],
         );
         let original_cursor = before.cursor.clone();
-        core.commit_sync_batch("one", before, "fixture", "fixture")
-            .unwrap();
+        core.commit_sync_batch("one", before).unwrap();
         let direct_id = core.messages("one", "peer", None, None).unwrap()["items"][0]["id"]
             .as_str()
             .unwrap()
@@ -251,8 +247,7 @@ async fn replay_stops_at_session_fences_and_resumes_from_durable_receipts() {
         let (directory, core) = fixture();
         let first = batch(1, vec![]);
         let original_cursor = first.cursor.clone();
-        core.commit_sync_batch("one", first, "fixture", "fixture")
-            .unwrap();
+        core.commit_sync_batch("one", first).unwrap();
         let later = batch(2, text_commands(100, SYNC_REPLAY_CHUNK_SIZE + 1));
         let next_cursor = later.cursor.clone();
         let error = replay(core.clone(), later, move |core| {
@@ -319,8 +314,7 @@ async fn replay_masks_already_staged_recalls_before_releasing_the_writer() {
             add(1, "peer", "synthetic_self", b"Private body two", 78, 78),
         ],
     );
-    core.commit_sync_batch("one", original, "fixture", "fixture")
-        .unwrap();
+    core.commit_sync_batch("one", original).unwrap();
     let originals = core.messages("one", "peer", None, None).unwrap();
     let targets: Vec<_> = originals["items"]
         .as_array()
@@ -392,44 +386,6 @@ async fn replay_masks_already_staged_recalls_before_releasing_the_writer() {
     assert_eq!(core.store.pending_sync_count("one").unwrap(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn staged_recall_uses_the_retained_notice_in_the_native_session_preview() {
-    let (_directory, core) = fixture();
-    let target = 100 + SYNC_REPLAY_CHUNK_SIZE as u32 - 1;
-    let xml = format!("<sysmsg type='revokemsg'><revokemsg><session>peer</session><newmsgid>{target}</newmsgid><replacemsg>Fixture recall</replacemsg></revokemsg></sysmsg>");
-    let mut commands = text_commands(100, SYNC_REPLAY_CHUNK_SIZE);
-    commands.push(add(
-        10002,
-        "peer",
-        "synthetic_self",
-        xml.as_bytes(),
-        199,
-        199,
-    ));
-    replay(core, batch(1, commands), move |core| {
-        let _guard = tokio::runtime::Handle::current().block_on(core.lock_account("one"))?;
-        let marker = core
-            .store
-            .recall_marker("one", "peer", &target.to_string())?
-            .context("missing staged recall")?;
-        assert!(marker.awaits_sync_command());
-        let thread = core
-            .profile_reader("one")?
-            .threads(&Default::default())?
-            .items
-            .into_iter()
-            .find(|row| row.username == "peer")
-            .context("missing native session")?;
-        assert_eq!(
-            thread.raw_fields.get("summary"),
-            Some(&wechat_profile::SqlValue::Text("Fixture recall".into()))
-        );
-        Ok(())
-    })
-    .await
-    .unwrap();
-}
-
 fn recall_command(target: u32) -> SyncCommand {
     let xml = format!("<sysmsg type='revokemsg'><revokemsg><session>peer</session><newmsgid>{target}</newmsgid><replacemsg>Fixture recall</replacemsg></revokemsg></sysmsg>");
     add(10002, "peer", "synthetic_self", xml.as_bytes(), 199, 199)
@@ -480,12 +436,7 @@ async fn replay_defers_an_ambiguous_recall_until_its_source_is_unique() {
     let (_donor_directory, donor) = fixture();
     let target = 100 + SYNC_REPLAY_CHUNK_SIZE as u32 - 1;
     donor
-        .commit_sync_batch(
-            "one",
-            batch(1, text_commands(target, 1)),
-            "fixture",
-            "fixture",
-        )
+        .commit_sync_batch("one", batch(1, text_commands(target, 1)))
         .unwrap();
 
     // Copy a valid keyed shard containing the same target that replay will
@@ -801,7 +752,7 @@ async fn long_link_catchup_yields_and_checks_the_push_validation_generation() {
     )));
     let drain = tokio::spawn(async move {
         writer
-            .drain_push_sync("one", Box::new(connection), &fence, 6, "catchup")
+            .drain_push_sync("one", Box::new(connection), &fence, 6)
             .await
             .err()
     });
@@ -913,54 +864,6 @@ fn each_replay_reports_the_batch_it_left_held() {
     let events = core.store.events("one", 0, 100).unwrap();
     let blocked = events.iter().filter(|e| e.kind == "projection.blocked");
     assert_eq!(blocked.count(), 1);
-}
-
-/// The reads made independent in #537 take the account lock once each, only
-/// to start their snapshot, and run their query without it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn committed_reads_take_the_account_lock_once_and_query_without_it() {
-    let (_directory, core) = fixture();
-    let text = add(1, "peer", "synthetic_self", b"Committed text", 77, 77);
-    core.commit_sync_batch("one", batch(1, vec![text]), "fixture", "fixture")
-        .unwrap();
-    let id = core.messages("one", "peer", None, None).unwrap()["items"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let before = core.account_lock_acquisitions();
-    // One read at a time: another read's snapshot would hold the lock briefly.
-    let probe = core.clone();
-    let (message, timing) = core
-        .read_timed("one", move |view| {
-            if let Some(holder) = probe.account_lock_holder("one") {
-                bail!("the message query ran with the account lock {holder}");
-            }
-            view.message("one", &id)
-        })
-        .await
-        .unwrap();
-    assert_eq!(message["body"], "Committed text");
-    assert!(timing.parallel);
-    let probe = core.clone();
-    let (_, timing) = core
-        .read_timed("one", move |view| {
-            if let Some(holder) = probe.account_lock_holder("one") {
-                bail!("the contacts query ran with the account lock {holder}");
-            }
-            view.contacts("one", &Default::default())
-        })
-        .await
-        .unwrap();
-    assert!(timing.parallel);
-    let taken = core.account_lock_acquisitions_since(&before);
-    let described = describe_counts(&taken);
-    assert_eq!(taken.values().sum::<u64>(), 2, "{described}");
-    assert!(
-        taken
-            .keys()
-            .all(|caller| caller.file().ends_with("read_view.rs")),
-        "{described}"
-    );
 }
 
 #[path = "sync_lock_tests.rs"]

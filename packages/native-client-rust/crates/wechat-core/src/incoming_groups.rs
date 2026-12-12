@@ -29,12 +29,31 @@ struct Refresh {
     detail: bool,
     member_version: u32,
     detail_version: u32,
+    #[serde(
+        default,
+        deserialize_with = "crate::media::plan_bytes::option::deserialize"
+    )]
     epoch: Option<Vec<u8>>,
     attempts: u8,
+    #[serde(
+        default,
+        deserialize_with = "crate::media::plan_bytes::option::deserialize"
+    )]
     contact_raw: Option<Vec<u8>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::media::plan_bytes::option::deserialize"
+    )]
     roster_raw: Option<Vec<u8>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::media::plan_bytes::option::deserialize"
+    )]
     detail_raw: Option<Vec<u8>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::media::plan_bytes::option::deserialize"
+    )]
     contact_revision: Option<Vec<u8>>,
     #[serde(default)]
     not_before: i64,
@@ -254,15 +273,16 @@ impl Core {
         self.store.append_event_once(
             account,
             &format!("group-refreshed:{}", job.source),
-            "group.updated",
-            &json!({
-                "groupId": job.group,
-                "origin": job.origin,
-                "source": "remote_sync_refresh",
-                "membersRefreshed": job.members,
-                "announcementRefreshed": job.detail,
-                "profileProjection": "partial"
-            }),
+            &crate::GroupUpdatedEvent {
+                announcement_refreshed: Some(job.detail),
+                members_refreshed: Some(job.members),
+                origin: Some(job.origin.clone()),
+                ..crate::GroupUpdatedEvent::of(
+                    &job.group,
+                    "remote_sync_refresh",
+                    wechat_store::ProfileProjection::Partial,
+                )
+            },
         )?;
         // Store the source receipt so retention can match this marker
         // against unfinished sync batches.
@@ -492,13 +512,15 @@ impl Core {
                         self.store.append_event_once(
                             account,
                             &format!("group-refresh-held:{}", job.source),
-                            "group.refresh_blocked",
-                            &json!({
-                                "groupId": job.group,
-                                "source": "remote_sync",
-                                "reason": "metadata_refresh_unavailable",
-                                "retryable": false
-                            }),
+                            &wechat_store::Diagnostic::new(
+                                wechat_store::EventKind::GroupRefreshBlocked,
+                                json!({
+                                    "groupId": job.group,
+                                    "source": "remote_sync",
+                                    "reason": "metadata_refresh_unavailable",
+                                    "retryable": false
+                                }),
+                            ),
                         )?;
                     } else if !codes::GROUP_REFRESH_SUPERSEDED.is(&error) {
                         let fail_now = chrono::Utc::now().timestamp();
@@ -546,7 +568,10 @@ impl Core {
         let command = commands
             .get(index)
             .context(codes::INVALID_GROUP_SOURCE_RECEIPT)?;
-        ensure!(command.id == 2, codes::GROUP_SOURCE_COMMAND_MISMATCH);
+        ensure!(
+            matches!(command.id, 2 | 17),
+            codes::GROUP_SOURCE_COMMAND_MISMATCH
+        );
         ensure!(
             wechat_protocol::wire::decode_contact_record(&command.payload)?.username == job.group,
             codes::GROUP_SOURCE_COMMAND_MISMATCH
@@ -593,12 +618,14 @@ impl Core {
             .iter()
             .find(|c| c.username == job.group)
             .context(codes::GROUP_REFRESH_UNAVAILABLE)?;
-        wechat_profile::apply_contact_patch(
-            &location,
-            &keys,
-            &super::metadata::contact_patch(contact)?,
-            &options,
+        let target = (&location, &keys, &options);
+        let projection = self.contact_record_projection(
+            account,
+            target,
+            contact,
+            super::contact_record::RecordPath::Contacts,
         )?;
+        self.save_contact_record(account, target, contact, &projection)?;
         self.mark_group_revision(account, &job.group, intent)?;
         wechat_profile::apply_group_patch(
             &location,
@@ -714,8 +741,52 @@ impl Core {
         Ok(())
     }
 }
+/// Compact receipt view of [`Refresh`] serialized with base64 byte fields for
+/// investigation receipts (`incoming-group-receipt:` and
+/// `incoming-group-superseded:`). In-flight `incoming-group-pending:` jobs
+/// keep [`Refresh`]'s legacy array serialization so a downgrade to 4.4.0 can
+/// still deserialize queued refreshes without error.
+#[derive(Serialize)]
+struct CompactRefreshReceipt<'a> {
+    group: &'a str,
+    source: &'a str,
+    origin: &'a str,
+    members: bool,
+    detail: bool,
+    member_version: u32,
+    detail_version: u32,
+    #[serde(serialize_with = "crate::media::plan_bytes::option::serialize")]
+    epoch: &'a Option<Vec<u8>>,
+    attempts: u8,
+    #[serde(serialize_with = "crate::media::plan_bytes::option::serialize")]
+    contact_raw: &'a Option<Vec<u8>>,
+    #[serde(serialize_with = "crate::media::plan_bytes::option::serialize")]
+    roster_raw: &'a Option<Vec<u8>>,
+    #[serde(serialize_with = "crate::media::plan_bytes::option::serialize")]
+    detail_raw: &'a Option<Vec<u8>>,
+    #[serde(serialize_with = "crate::media::plan_bytes::option::serialize")]
+    contact_revision: &'a Option<Vec<u8>>,
+    not_before: i64,
+}
 fn sealed_receipt(core: &Core, account: &str, key: &str, job: &Refresh) -> Result<Vec<u8>> {
-    core.vault.seal(account, key, &serde_json::to_vec(job)?)
+    let compact = CompactRefreshReceipt {
+        group: &job.group,
+        source: &job.source,
+        origin: &job.origin,
+        members: job.members,
+        detail: job.detail,
+        member_version: job.member_version,
+        detail_version: job.detail_version,
+        epoch: &job.epoch,
+        attempts: job.attempts,
+        contact_raw: &job.contact_raw,
+        roster_raw: &job.roster_raw,
+        detail_raw: &job.detail_raw,
+        contact_revision: &job.contact_revision,
+        not_before: job.not_before,
+    };
+    core.vault
+        .seal(account, key, &serde_json::to_vec(&compact)?)
 }
 
 #[cfg(test)]

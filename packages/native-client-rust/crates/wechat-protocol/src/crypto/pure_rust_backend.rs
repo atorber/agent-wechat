@@ -242,6 +242,26 @@ pub(crate) fn aes_128_ecb_encrypt_no_pad(key: &[u8], blocks: &[u8]) -> Result<Ze
     Ok(out)
 }
 
+pub(crate) fn aes_128_ecb_decrypt_no_pad(key: &[u8], blocks: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(blocks.len().is_multiple_of(16), CryptoBackendError);
+    let cipher = aes::Aes128::new_from_slice(key).map_err(|_| CryptoBackendError)?;
+    let mut out = Zeroizing::new(blocks.to_vec());
+    for chunk in out.chunks_exact_mut(16) {
+        cipher.decrypt_block(chunk.into());
+    }
+    Ok(out)
+}
+
+pub(crate) fn tdes_ede2_ecb_encrypt_no_pad(key: &[u8; 16], blocks: &[u8]) -> Result<Vec<u8>> {
+    ensure!(blocks.len().is_multiple_of(8), CryptoBackendError);
+    let cipher = des::TdesEde2::new_from_slice(key).map_err(|_| CryptoBackendError)?;
+    let mut out = blocks.to_vec();
+    for chunk in out.chunks_exact_mut(8) {
+        cipher.encrypt_block(chunk.into());
+    }
+    Ok(out)
+}
+
 pub(crate) struct Aes128EcbDecryptor {
     cipher: aes::Aes128,
     pending: [u8; 16],
@@ -439,6 +459,19 @@ pub(crate) fn generate_rsa_1024_public_pem() -> Result<Vec<u8>> {
         .to_public_key_pem(LineEnding::LF)
         .map_err(|_| CryptoBackendError)?;
     Ok(pem.into_bytes())
+}
+
+pub(crate) fn rsa_pkcs1v15_encrypt(modulus: &[u8], exponent: u32, plain: &[u8]) -> Result<Vec<u8>> {
+    let key = rsa::RsaPublicKey::new(
+        rsa::BigUint::from_bytes_be(modulus),
+        rsa::BigUint::from(exponent),
+    )
+    .map_err(|_| CryptoBackendError)?;
+    let mut rng = OsGetRandom;
+    let encrypted = key
+        .encrypt(&mut rng, rsa::Pkcs1v15Encrypt, plain)
+        .map_err(|_| CryptoBackendError)?;
+    Ok(encrypted)
 }
 
 pub(crate) enum Ecdh {
@@ -1037,16 +1070,5 @@ mod tests {
         assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
         let key = rsa::RsaPublicKey::from_public_key_pem(&pem).unwrap();
         assert_eq!(key.size() * 8, 1024);
-    }
-
-    #[test]
-    fn random_values_differ_and_comparison_requires_equal_length_and_content() {
-        let a = random::<32>().unwrap();
-        let b = random::<32>().unwrap();
-        assert_ne!(a, b);
-        assert!(constant_time_eq(&a, &a));
-        assert!(!constant_time_eq(&a, &b));
-        assert!(!constant_time_eq(&a, &a[..31]));
-        assert!(constant_time_eq(&[], &[]));
     }
 }

@@ -7,7 +7,7 @@ import { desktopMultipart } from "./desktop-multipart.ts";
 import type { Route } from "./routes.ts";
 import { t } from "./i18n.ts";
 export const desktop = isTauri();
-export type DesktopSession = { id: string; endpoint: string; local: boolean; status?: NativeStatus };
+export type DesktopSession = { id: string; endpoint: string; local: boolean; status?: NativeStatus; mediaStreamBaseUrl?: string };
 export type LocalHubState = "idle" | "starting" | "running" | "stopped" | "crashed" | "failed" | "official_conflict";
 export type LocalHubStatus = {
   state: LocalHubState;
@@ -83,6 +83,7 @@ export async function desktopConnect(session: DesktopSession): Promise<Connectio
     callTransportFactory: (account, client) => new DesktopCallTransport(session.id, account, client),
   });
   connection.desktopId = session.id;
+  connection.desktopMediaStreamBaseUrl = session.mediaStreamBaseUrl;
   return connection;
 }
 export type DesktopCallAction = {
@@ -360,15 +361,78 @@ export async function saveDesktopFile(blob: Blob, name: string): Promise<void> {
 }
 
 /**
+ * Builds a streamable loopback HTTP proxy URL (`http://127.0.0.1:<port>/<token>/v1/...`)
+ * for a desktop hub media content route (`/v1/accounts/.../content`).
+ */
+export function desktopMediaStreamUrl(connectionId: string, contentPath: string, baseUrl: string): string {
+  if (!connectionId || /[\r\n]/.test(connectionId)) throw new Error("Invalid desktop connection ID");
+  if (!baseUrl || /[\r\n]/.test(baseUrl)) throw new Error("Invalid desktop media stream base URL");
+  let base: URL;
+  try {
+    base = new URL(baseUrl);
+  } catch {
+    throw new Error("Invalid desktop media stream base URL");
+  }
+  const tokenPath = base.pathname.replace(/\/+$/, "");
+  if (
+    base.protocol !== "http:" ||
+    base.hostname !== "127.0.0.1" ||
+    !base.port ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash ||
+    !/^\/[0-9a-f]{32,128}$/i.test(tokenPath)
+  ) {
+    throw new Error("Invalid desktop media stream base URL");
+  }
+  if (!contentPath.startsWith("/v1/") || contentPath.startsWith("//") || contentPath.includes("://")) {
+    throw new Error("Invalid desktop media content path");
+  }
+  const parsed = new URL(contentPath, base.origin);
+  if (parsed.origin !== base.origin || !parsed.pathname.startsWith("/v1/")) {
+    throw new Error("Invalid desktop media content path");
+  }
+  parsed.searchParams.set("connectionId", connectionId);
+  return `${base.origin}${tokenPath}${parsed.pathname}${parsed.search}`;
+}
+
+/**
+ * Non-throwing wrapper around `desktopMediaStreamUrl` for render-time or
+ * fallback paths: returns `null` when the base URL or path is missing/invalid.
+ */
+export function tryDesktopMediaStreamUrl(connectionId: string, contentPath: string, baseUrl: string | undefined): string | null {
+  if (!connectionId || !baseUrl) return null;
+  try {
+    return desktopMediaStreamUrl(connectionId, contentPath, baseUrl);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Streams a hub media or download content route directly from the active desktop
+ * hub into a user-chosen file without buffering bytes in WebView memory.
+ * Returns `true` when saved and `false` if the user cancelled the Save dialog.
+ */
+export async function saveDesktopContent(connectionId: string, contentPath: string, name: string): Promise<boolean> {
+  if (!connectionId || /[\r\n]/.test(connectionId)) throw new Error("Invalid desktop connection ID");
+  if (!contentPath.startsWith("/v1/") || contentPath.startsWith("//") || contentPath.includes("://")) {
+    throw new Error("Invalid desktop download content path");
+  }
+  return invoke<boolean>("desktop_save_download", {
+    connectionId,
+    path: contentPath,
+    name,
+  });
+}
+
+/**
  * Streams a ready message download directly from the active desktop hub into a
  * user-chosen file without buffering the download bytes in WebView memory.
  * Returns `true` when saved and `false` if the user cancelled the Save dialog.
  */
 export async function saveDesktopDownload(connectionId: string, account: string, downloadId: string, name: string): Promise<boolean> {
   const path = `/v1/accounts/${encodeURIComponent(account)}/downloads/${encodeURIComponent(downloadId)}/content`;
-  return invoke<boolean>("desktop_save_download", {
-    connectionId,
-    path,
-    name,
-  });
+  return saveDesktopContent(connectionId, path, name);
 }

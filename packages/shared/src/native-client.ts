@@ -5,11 +5,15 @@ export * from "./native-calls.ts";
 /** Native v1 HTTP transport. This does not start a daemon or use the legacy API. */
 import type {
   NativeContactSearch,
+  NativeContactSearchRequest,
   NativeContactRequestPage,
   NativeContactRequest,
   NativeContactRequestSend,
   NativeContactRequestAccept,
   NativeContactUpdate,
+  NativeTransferPage,
+  TransferDirection,
+  TransferActionResult,
   TextMentions,
 } from "./native.generated.js";
 export type NativeTextSendOptions = { quote?: QuoteSendReference; mentions?: TextMentions };
@@ -17,6 +21,7 @@ export type NativeTextMentionOptions = NativeTextSendOptions & { mentions: TextM
 import type {
   AccountSettings,
   ContactCardSendRequest,
+  FavoriteMediaTransferRequest,
   PatSendRequest,
   LoginRequest,
   MediaAsset,
@@ -53,11 +58,16 @@ import type {
 export type * from "./native.generated.js";
 export { NATIVE_MAX_SOURCE_BYTES, NATIVE_MAX_ORDINARY_SOURCE_BYTES, NATIVE_MAX_VIDEO_SOURCE_BYTES } from "./native.generated.ts";
 import { NATIVE_MAX_SOURCE_BYTES } from "./native.generated.ts";
-import { olderPath } from "./renamed-routes.ts";
-import type { NativeGroupCreateRequest, NativeGroupMemberLookup } from "./native.generated.js";
+import { decimal, id, listQuery, NativeApiError } from "./native-transport.ts";
+import { NativeSocialMethods } from "./native-social.ts";
+export { NativeApiError, validateNativeBaseUrl } from "./native-transport.ts";
+export type { NativeClientOptions, NativeListOptions } from "./native-transport.ts";
+export type { NativeBinaryContent, NativeImageQuality } from "./native-images.ts";
 /** Contact lists default to confirmed saved friends; all includes other cached people. */
-export type NativeContactListOptions = NativeListOptions & { relation?: "friend" | "non_contact" | "unknown" | "all" };
-export type NativeListOptions = { cursor?: string; limit?: number; query?: string; kind?: string };
+export type NativeContactListOptions = NativeListOptions & { relation?: "friend" | "non_contact" | "unknown" | "all"; blocked?: boolean };
+/** Chat lists can keep only folded chats (in "Minimized Groups") or only the others. */
+export type NativeThreadListOptions = NativeListOptions & { folded?: boolean };
+import type { NativeListOptions } from "./native-transport.ts";
 export function isNativeTombstone(value: unknown): value is NativeTombstone {
   const item = value as Partial<NativeTombstone> | null;
   return item?.deleted === true && typeof item.id === "string" && typeof item.version === "string";
@@ -79,23 +89,7 @@ export function validateNativeRecallMetadata(value: unknown): void {
 function validateMessageRecall(message: NativeMessage): void {
   if (message.recall != null) validateNativeRecallMetadata(message.recall);
 }
-function listQuery(input?: string | NativeListOptions): string {
-  const options = typeof input === "string" ? { cursor: input } : input;
-  if (!options) return "";
-  if (options.limit != null && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 200)) throw new Error("Invalid native page limit");
-  const query = new URLSearchParams();
-  for (const [key, value] of Object.entries(options)) if (value != null) query.set(key, String(value));
-  return query.size ? `?${query}` : "";
-}
 export type NativeLoginOptions = Partial<Omit<LoginRequest, "qrRefresh">> & { qrRefresh?: Partial<QrRefresh> };
-export type NativeClientOptions = {
-  baseUrl: string;
-  token: string;
-  fetch?: typeof fetch;
-  timeoutMs?: number;
-  mediaTimeoutMs?: number;
-  streamIdleTimeoutMs?: number;
-};
 export type NativeMediaContentOptions = { maxBytes?: number; range?: string; representation?: "original" | "preview"; signal?: AbortSignal };
 export type NativeMediaContentMetadata = { contentType: string; etag: string | null; contentRange: string | null; sourceSha256: string | null; status: number };
 export type NativeMediaContentStream = NativeMediaContentMetadata & { stream: AsyncIterable<Uint8Array>; cancel: () => Promise<void> };
@@ -108,127 +102,8 @@ export type NativeDownloadContentStream = {
   contentLength: number | null;
   status: number;
 };
-export class NativeApiError extends Error {
-  readonly status: number;
-  readonly code: string;
-  readonly retryable: boolean;
-  constructor(status: number, code: string, retryable = false) {
-    super(`Native API request failed (${status}, ${code})`);
-    this.name = "NativeApiError";
-    this.status = status;
-    this.code = code;
-    this.retryable = retryable;
-  }
-}
-export function validateNativeBaseUrl(input: string): URL {
-  const url = new URL(input);
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase());
-  if (url.username || url.password || url.search || url.hash || !["http:", "https:"].includes(url.protocol) || (url.protocol === "http:" && !loopback))
-    throw new Error("Native API requires verified HTTPS or a loopback HTTP endpoint, without embedded credentials");
-  if (!url.pathname.endsWith("/")) url.pathname += "/";
-  return url;
-}
-const id = (value: string): string => {
-  if (typeof value !== "string" || !value || value === "." || value === ".." || value.length > 4096 || /[\u0000-\u001f\u007f]/.test(value))
-    throw new Error("Invalid native resource ID");
-  return encodeURIComponent(value);
-};
-const decimal = (value: string): string => {
-  if (typeof value !== "string" || !/^\d+$/.test(value)) throw new Error("Native cursors must be decimal strings");
-  return value;
-};
-export class NativeWeChatClient {
+export class NativeWeChatClient extends NativeSocialMethods {
   private mediaBatchSupported = true;
-  /** False once the hub has answered a renamed route as unknown; later requests use the older paths. */
-  private renamedRoutesSupported = true;
-  readonly baseUrl: URL;
-  private readonly token: string;
-  private readonly fetchImpl: typeof fetch;
-  private readonly timeoutMs: number;
-  private readonly mediaTimeoutMs: number;
-  private readonly streamIdleTimeoutMs: number;
-  constructor(options: NativeClientOptions) {
-    this.baseUrl = validateNativeBaseUrl(options.baseUrl);
-    const nodeEnvironment = (globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }).process?.env;
-    if (this.baseUrl.protocol === "https:" && nodeEnvironment?.NODE_TLS_REJECT_UNAUTHORIZED === "0")
-      throw new Error("Native API refuses HTTPS with TLS verification disabled");
-    if (typeof options.token !== "string" || !options.token || /[\r\n]/.test(options.token)) throw new Error("Native API bearer token is required");
-    this.token = options.token;
-    this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.timeoutMs = options.timeoutMs ?? 30000;
-    this.mediaTimeoutMs = options.mediaTimeoutMs ?? 60 * 60000;
-    if (!Number.isInteger(this.mediaTimeoutMs) || this.mediaTimeoutMs < 1 || this.mediaTimeoutMs > 60 * 60000) throw new Error("Invalid native media timeout");
-    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? 45000;
-    if (!Number.isInteger(this.streamIdleTimeoutMs) || this.streamIdleTimeoutMs < 1 || this.streamIdleTimeoutMs > 300000)
-      throw new Error("Invalid native stream idle timeout");
-  }
-  private async response(path: string, init: RequestInit = {}, stream = false, timeoutMs = this.timeoutMs): Promise<Response> {
-    const older = olderPath(path);
-    const target = older && !this.renamedRoutesSupported ? older : path;
-    const headers = new Headers(init.headers);
-    headers.set("Authorization", `Bearer ${this.token}`);
-    if (init.body != null && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
-    const started = Date.now();
-    const timeout = stream ? undefined : AbortSignal.timeout(timeoutMs);
-    const signal = init.signal && timeout ? AbortSignal.any([init.signal, timeout]) : (init.signal ?? timeout);
-    const response = await this.fetchImpl(new URL(target, this.baseUrl), { ...init, headers, redirect: "error", signal });
-    if (!response.ok) {
-      let code = "request_failed";
-      let retryable = response.status >= 500;
-      let json = false;
-      try {
-        const bytes = await this.readBounded(response, 64 * 1024);
-        const body = JSON.parse(new TextDecoder().decode(bytes));
-        json = true;
-        if (typeof body.error?.code === "string" && /^[a-z0-9_]{1,80}$/.test(body.error.code)) code = body.error.code;
-        if (typeof body.error?.retryable === "boolean") retryable = body.error.retryable;
-      } catch {
-        /* Do not expose response content or token-bearing URLs. */
-      }
-      // A hub from before the rename has no route there and answers 404 with a body that is not JSON.
-      // A missing job or operation comes with a JSON error instead.
-      if (older && target !== older && response.status === 404 && !json) {
-        this.renamedRoutesSupported = false;
-        return this.response(older, init, stream, Math.max(1, timeoutMs - (Date.now() - started)));
-      }
-      throw new NativeApiError(response.status, code, retryable);
-    }
-    return response;
-  }
-  private async readBounded(response: Response, max = 16 * 1024 * 1024): Promise<Uint8Array> {
-    const reader = response.body?.getReader();
-    if (!reader) return new Uint8Array();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > max) throw new Error("Native API response exceeds its bound");
-        chunks.push(value);
-      }
-    } catch (error) {
-      await reader.cancel().catch(() => {});
-      throw error;
-    } finally {
-      reader.releaseLock();
-    }
-    const result = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-      result.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return result;
-  }
-  async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    // Paths are constructed by these methods, never supplied as caller URLs.
-    if (!path.startsWith("v1/") || path.includes("://")) throw new Error("Invalid native API path");
-    const response = await this.response(path, init);
-    if (response.status === 204) return undefined as T;
-    return JSON.parse(new TextDecoder().decode(await this.readBounded(response))) as T;
-  }
   calls(
     accountId: string,
     webSocketFactory: NativeCallWebSocketFactory,
@@ -324,6 +199,22 @@ export class NativeWeChatClient {
       throw new Error("Native recall operation identity is invalid");
     return operation;
   }
+  /** Transfers still waiting for their receiver, newest first, read from the saved profile. */
+  pendingTransfers(accountId: string, direction?: TransferDirection, signal?: AbortSignal): Promise<NativeTransferPage> {
+    const query = direction ? `?${new URLSearchParams({ direction })}` : "";
+    return this.request(`v1/accounts/${id(accountId)}/transfers${query}`, { signal });
+  }
+  /**
+   * Accept or send back the transfer in a received message. The daemon checks the transfer is still pending,
+   * sends the action once and checks again; the result says how it ended. Calling it again is safe: it checks first.
+   */
+  async actOnTransfer(accountId: string, messageId: string, action: "accept" | "refuse", signal?: AbortSignal): Promise<TransferActionResult> {
+    if (action !== "accept" && action !== "refuse") throw new Error("Invalid transfer action");
+    return this.request<TransferActionResult>(`v1/accounts/${id(accountId)}/messages/${id(messageId)}/transfer/${action}`, {
+      method: "POST",
+      signal,
+    });
+  }
   cancelOperation(accountId: string, operationId: string): Promise<NativeOperation> {
     return this.request(`v1/accounts/${id(accountId)}/account-operations/${id(operationId)}`, { method: "DELETE" });
   }
@@ -353,29 +244,17 @@ export class NativeWeChatClient {
       body: JSON.stringify({ confirm: true }),
     });
   }
-  threads(accountId: string, options?: string | NativeListOptions): Promise<NativePage<NativeThread>> {
+  threads(accountId: string, options?: string | NativeThreadListOptions): Promise<NativePage<NativeThread>> {
     return this.request(`v1/accounts/${id(accountId)}/threads${listQuery(options)}`);
   }
   contacts(accountId: string, options?: string | NativeContactListOptions, signal?: AbortSignal): Promise<NativePage<NativeContact>> {
     return this.request(`v1/accounts/${id(accountId)}/contacts${listQuery(options)}`, { signal });
-  }
-  groups(accountId: string, options?: string | NativeListOptions, signal?: AbortSignal): Promise<NativePage<NativeGroup>> {
-    return this.request(`v1/accounts/${id(accountId)}/groups${listQuery(options)}`, { signal });
   }
   thread(accountId: string, threadId: string, signal?: AbortSignal): Promise<NativeThread> {
     return this.request(`v1/accounts/${id(accountId)}/threads/${id(threadId)}`, { signal });
   }
   contact(accountId: string, username: string, signal?: AbortSignal): Promise<NativeContact> {
     return this.request(`v1/accounts/${id(accountId)}/contacts/${id(username)}`, { signal });
-  }
-  group(accountId: string, roomId: string, signal?: AbortSignal): Promise<NativeGroup> {
-    return this.request(`v1/accounts/${id(accountId)}/groups/${id(roomId)}`, { signal });
-  }
-  groupMembers(accountId: string, roomId: string, options?: string | NativeListOptions, signal?: AbortSignal): Promise<NativePage<NativeGroupMember>> {
-    return this.request(`v1/accounts/${id(accountId)}/groups/${id(roomId)}/members${listQuery(options)}`, { signal });
-  }
-  groupMember(accountId: string, roomId: string, username: string, signal?: AbortSignal): Promise<NativeGroupMemberLookup> {
-    return this.request(`v1/accounts/${id(accountId)}/groups/${id(roomId)}/members/${id(username)}`, { signal });
   }
   /** Look up one or two exact known usernames without saving them or proving friendship. */
   lookupContacts(
@@ -385,9 +264,13 @@ export class NativeWeChatClient {
   ): Promise<{ items: Array<{ id: string; username: string; displayName: string }>; results: number[] }> {
     return this.request(`v1/accounts/${id(accountId)}/contacts/lookup`, { method: "POST", body: JSON.stringify({ ids }), signal });
   }
-  /** Search WeChat once. Returned recipient references are private and account/session bound. */
-  searchContacts(accountId: string, query: string, signal?: AbortSignal): Promise<NativeContactSearch> {
-    return this.request(`v1/accounts/${id(accountId)}/search/contacts`, { method: "POST", body: JSON.stringify({ query }), signal });
+  /**
+   * Search WeChat once. Returned recipient references are private and account/session bound.
+   * Pass `{ query, groupId }` to find a WeCom (`@openim`) person in an `@chatroom` group they are in.
+   */
+  searchContacts(accountId: string, query: string | NativeContactSearchRequest, signal?: AbortSignal): Promise<NativeContactSearch> {
+    const body: NativeContactSearchRequest = typeof query === "string" ? { query } : query;
+    return this.request(`v1/accounts/${id(accountId)}/search/contacts`, { method: "POST", body: JSON.stringify(body), signal });
   }
   /** Read incoming and outgoing request history from the official profile. */
   contactRequests(
@@ -399,6 +282,81 @@ export class NativeWeChatClient {
     for (const [k, v] of Object.entries(options ?? {})) if (v != null) query.set(k, String(v));
     return this.request(`v1/accounts/${id(accountId)}/contact-requests${query.size ? `?${query}` : ""}`, { signal });
   }
+  /** List saved favorites, newest change first. Reading the list also starts reading changes from WeChat in the background. */
+  favorites(
+    accountId: string,
+    options?: { type?: import("./native.generated.js").FavoriteType; tag?: number; limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<import("./native.generated.js").FavoriteList> {
+    const query = new URLSearchParams();
+    for (const [k, v] of Object.entries(options ?? {})) if (v != null) query.set(k, String(v));
+    return this.request(`v1/accounts/${id(accountId)}/favorites${query.size ? `?${query}` : ""}`, { signal });
+  }
+  /** Read one saved favorite with the fields of its type. Attachments are described, not downloaded. */
+  favorite(accountId: string, favoriteId: number, signal?: AbortSignal): Promise<import("./native.generated.js").Favorite> {
+    return this.request(`v1/accounts/${id(accountId)}/favorites/${id(String(favoriteId))}`, { signal });
+  }
+  /** List the saved Favorites tags with how many favorites carry each. */
+  favoriteTags(accountId: string, signal?: AbortSignal): Promise<import("./native.generated.js").FavoriteTags> {
+    return this.request(`v1/accounts/${id(accountId)}/favorite-tags`, { signal });
+  }
+  /**
+   * Add a chat message (a text, link, location, picture or video), a piece of text on its own,
+   * or a note (plain text, or ordered text, picture, video and file blocks) to Favorites on WeChat.
+   * Adding the same message or text again moves its favorite to the top, so a repeat is safe.
+   * Each note is new: adding the same note again makes a second note.
+   * Uses `mediaTimeoutMs` (when longer than `timeoutMs`) because large files up to 200 MiB can take minutes to upload.
+   */
+  addFavorite(
+    accountId: string,
+    input: { messageId: string } | { text: string } | { note: import("./native.generated.js").FavoriteNoteInput },
+  ): Promise<import("./native.generated.js").FavoriteAdd> {
+    return this.favoriteChange("favorites", accountId, "POST", input, Math.max(this.timeoutMs, this.mediaTimeoutMs));
+  }
+  /** Delete a favorite on WeChat. The change is sent once; after an uncertain result, read the favorite before sending it again. */
+  deleteFavorite(accountId: string, favoriteId: number): Promise<import("./native.generated.js").FavoriteChange> {
+    return this.favoriteChange(`favorites/${id(String(favoriteId))}`, accountId, "DELETE", undefined);
+  }
+  /** Add tags to a favorite and remove tags from it on WeChat, in one request. Names no tag has create tags. */
+  updateFavoriteTags(
+    accountId: string,
+    favoriteId: number,
+    change: { addTags?: import("./native.generated.js").FavoriteTagName[]; removeTags?: import("./native.generated.js").FavoriteTagName[] },
+  ): Promise<import("./native.generated.js").FavoriteTagsChange> {
+    return this.favoriteChange(`favorites/${id(String(favoriteId))}`, accountId, "PATCH", change);
+  }
+  /**
+   * Replace a note's text or blocks on WeChat, as WeChat's note editor saves an edit.
+   * Pass a string (or `{ text }`) to replace the text while keeping stored pictures, videos and files,
+   * or `{ blocks }` to set text and media in order (using `{ kind: "existing", dataId }` to keep stored items).
+   * Sent once; if the note changed elsewhere (-435), saves the edit as a conflict-copy note
+   * (`outcome: "conflict_copy"`, `conflictCopyId`) and leaves the original untouched.
+   * Uses `mediaTimeoutMs` (when longer than `timeoutMs`) because large files up to 200 MiB can take minutes to upload.
+   */
+  editFavoriteNote(
+    accountId: string,
+    favoriteId: number,
+    input: string | import("./native.generated.js").FavoriteNoteInput,
+  ): Promise<import("./native.generated.js").FavoriteNoteChange> {
+    return this.favoriteChange(
+      `favorites/${id(String(favoriteId))}/note`,
+      accountId,
+      "PUT",
+      typeof input === "string" ? { text: input } : input,
+      Math.max(this.timeoutMs, this.mediaTimeoutMs),
+    );
+  }
+  /** Rename a Favorites tag on WeChat. */
+  renameFavoriteTag(accountId: string, tagId: number, name: string): Promise<import("./native.generated.js").FavoriteChange> {
+    return this.favoriteChange(`favorite-tags/${id(String(tagId))}`, accountId, "PATCH", { name });
+  }
+  /** Delete a Favorites tag on WeChat, which removes it from every favorite. */
+  deleteFavoriteTag(accountId: string, tagId: number): Promise<import("./native.generated.js").FavoriteChange> {
+    return this.favoriteChange(`favorite-tags/${id(String(tagId))}`, accountId, "DELETE", undefined);
+  }
+  private favoriteChange<T>(path: string, accountId: string, method: string, body: unknown, timeoutMs?: number): Promise<T> {
+    return this.request(`v1/accounts/${id(accountId)}/${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body) }, timeoutMs);
+  }
   /** Read the current request version before accepting or deleting it. */
   contactRequest(accountId: string, requestId: string, signal?: AbortSignal): Promise<NativeContactRequest> {
     return this.request(`v1/accounts/${id(accountId)}/contact-requests/${id(requestId)}`, { signal });
@@ -408,15 +366,16 @@ export class NativeWeChatClient {
     path: string,
     method: string,
     input: unknown,
-    key: string,
+    key: string | null,
     action: string,
     signal?: AbortSignal,
   ): Promise<NativeOperation> {
-    if (!key || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key)) throw Error("A stable contact idempotency key is required");
+    // `null` for a change that sets a value, which takes no key.
+    if (key !== null && (!key || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key))) throw Error("A stable contact idempotency key is required");
     const op = await this.request<NativeOperation>(`v1/accounts/${id(accountId)}/${path}`, {
       method,
       body: input == null ? undefined : JSON.stringify(input),
-      headers: { "Idempotency-Key": key },
+      ...(key === null ? {} : { headers: { "Idempotency-Key": key } }),
       signal,
     });
     if (op.accountId !== accountId || op.kind !== "contact_mutation" || !op.id || (op.result as Record<string, unknown>)?.action !== action)
@@ -445,130 +404,38 @@ export class NativeWeChatClient {
       signal,
     );
   }
-  /** Save privacy or the remark once against the inspected version; retain the original key after uncertainty. */
-  updateContact(accountId: string, username: string, input: NativeContactUpdate, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.contactMutation(
-      accountId,
-      `contacts/${id(username)}`,
-      "PATCH",
-      input,
-      key,
-      input.remark !== undefined ? "update_remark" : "update_privacy",
-      signal,
-    );
+  /** Save privacy, the remark, the labels, a star or a block against the inspected version. It sets values, so after an uncertain result, send it again. */
+  updateContact(accountId: string, username: string, input: NativeContactUpdate, signal?: AbortSignal): Promise<NativeOperation> {
+    const action =
+      input.labelIds !== undefined
+        ? "set_labels"
+        : input.remark !== undefined
+          ? "update_remark"
+          : input.starred !== undefined
+            ? "star"
+            : input.blocked !== undefined
+              ? "block"
+              : "update_privacy";
+    return this.contactMutation(accountId, `contacts/${id(username)}`, "PATCH", input, null, action, signal);
   }
-  /** Delete this account's local request history; no server rejection or cancellation. */
-  deleteContactRequest(accountId: string, requestId: string, expectedVersion: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.contactMutation(accountId, `contact-requests/${id(requestId)}`, "DELETE", { expectedVersion }, key, "delete_request", signal);
+  /** Delete this account's local request history; no server rejection or cancellation. Repeating it is harmless. */
+  deleteContactRequest(accountId: string, requestId: string, expectedVersion: string, signal?: AbortSignal): Promise<NativeOperation> {
+    return this.contactMutation(accountId, `contact-requests/${id(requestId)}`, "DELETE", { expectedVersion }, null, "delete_request", signal);
   }
-  /** Remove this account's contact relationship while preserving chat history. */
-  removeContact(accountId: string, username: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.contactMutation(accountId, `contacts/${id(username)}`, "DELETE", null, key, "remove_contact", signal);
+  /** Remove this account's contact relationship while preserving chat history. Repeating it is harmless. */
+  removeContact(accountId: string, username: string, signal?: AbortSignal): Promise<NativeOperation> {
+    return this.contactMutation(accountId, `contacts/${id(username)}`, "DELETE", null, null, "remove_contact", signal);
   }
   /** Recover the original operation after losing its response; never resend with a new key. */
   contactMutationByKey(accountId: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
     return this.request(`v1/accounts/${id(accountId)}/contact-mutations/by-idempotency-key?${new URLSearchParams({ key })}`, { signal });
   }
 
-  private async groupMutation(
-    accountId: string,
-    path: string,
-    method: string,
-    body: unknown,
-    key: string,
-    action: string,
-    target: string | null,
-    signal?: AbortSignal,
-  ): Promise<NativeOperation> {
-    if (typeof key !== "string" || !key || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key)) throw new Error("A stable group idempotency key is required");
-    const operation = await this.request<NativeOperation>(`v1/accounts/${id(accountId)}/${path}`, {
-      method,
-      body: JSON.stringify(body),
-      headers: { "Idempotency-Key": key },
-      signal,
-    });
-    const result = operation?.result as Record<string, unknown> | undefined;
-    if (
-      !operation ||
-      operation.accountId !== accountId ||
-      operation.kind !== "group_mutation" ||
-      typeof operation.id !== "string" ||
-      !operation.id ||
-      !result ||
-      result.action !== action ||
-      result.targetId !== target
-    )
-      throw new Error("Native group operation identity is invalid");
-    return operation;
-  }
-  /** A repeated key returns the same operation. Uncertain mutations must be inspected, never repeated with a new key. */
-  createGroup(accountId: string, input: NativeGroupCreateRequest, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, "groups", "POST", input, key, "create", null, signal);
-  }
-  renameGroup(accountId: string, groupId: string, name: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, `groups/${id(groupId)}`, "PATCH", { name }, key, "rename", groupId, signal);
-  }
-  leaveGroup(accountId: string, groupId: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, `groups/${id(groupId)}/leave`, "POST", {}, key, "leave", groupId, signal);
-  }
-  addGroupMembers(accountId: string, groupId: string, members: string[], key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, `groups/${id(groupId)}/members`, "POST", { members }, key, "add_members", groupId, signal);
-  }
-  removeGroupMembers(accountId: string, groupId: string, members: string[], key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, `groups/${id(groupId)}/members`, "DELETE", { members }, key, "remove_members", groupId, signal);
-  }
-  setMyGroupName(accountId: string, groupId: string, displayName: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, `groups/${id(groupId)}/my-name`, "PUT", { displayName }, key, "my_name", groupId, signal);
-  }
-  clearGroupAnnouncement(accountId: string, groupId: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, `groups/${id(groupId)}/announcement`, "DELETE", {}, key, "clear_announcement", groupId, signal);
-  }
-  setThreadMuted(accountId: string, threadId: string, muted: boolean, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.groupMutation(accountId, `threads/${id(threadId)}/notifications`, "PUT", { muted }, key, "mute", threadId, signal);
-  }
-  setThreadPinned(accountId: string, threadId: string, pinned: boolean, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    if (typeof pinned !== "boolean") throw new Error("Thread pinned state must be a boolean");
-    return this.groupMutation(accountId, `threads/${id(threadId)}/pin`, "PUT", { pinned }, key, "pin", threadId, signal);
-  }
-  groupMutationByKey(accountId: string, key: string, signal?: AbortSignal): Promise<NativeOperation> {
-    return this.request(`v1/accounts/${id(accountId)}/group-mutations/by-idempotency-key?${new URLSearchParams({ key })}`, { signal });
-  }
-  refreshAvatar(accountId: string, username: string, options: { roomId?: string } = {}): Promise<NativeOperation> {
-    return this.request(`v1/accounts/${id(accountId)}/avatars/${id(username)}/refresh`, { method: "POST", body: JSON.stringify(options) });
-  }
-  async avatar(accountId: string, username: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; contentType: string; etag: string | null }> {
-    const response = await this.response(`v1/accounts/${id(accountId)}/avatars/${id(username)}`, { signal });
-    const type = response.headers.get("content-type") ?? "";
-    if (!type.startsWith("image/")) {
-      await response.body?.cancel();
-      throw new Error("Cached avatar is not an image");
-    }
-    return { bytes: await this.readBounded(response, 16 * 1024 * 1024), contentType: type, etag: response.headers.get("etag") };
-  }
-  /** Fetch the avatar image for a stored contact-card message. */
-  async messageCardAvatar(accountId: string, messageId: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; contentType: string }> {
-    const response = await this.response(`v1/accounts/${id(accountId)}/messages/${id(messageId)}/card-avatar`, { signal });
-    const type = response.headers.get("content-type") ?? "";
-    if (!type.startsWith("image/")) {
-      await response.body?.cancel();
-      throw new Error("Contact card avatar is not an image");
-    }
-    return { bytes: await this.readBounded(response, 16 * 1024 * 1024), contentType: type };
-  }
   refreshContact(accountId: string, username: string, signal?: AbortSignal): Promise<NativeOperation> {
     return this.request(`v1/accounts/${id(accountId)}/contacts/${id(username)}/refresh`, { method: "POST", body: "{}", signal });
   }
-  refreshGroup(accountId: string, roomId: string): Promise<NativeOperation> {
-    return this.request(`v1/accounts/${id(accountId)}/groups/${id(roomId)}/refresh`, { method: "POST", body: "{}" });
-  }
-  refreshGroupMembers(accountId: string, roomId: string): Promise<NativeOperation> {
-    return this.request(`v1/accounts/${id(accountId)}/groups/${id(roomId)}/members/refresh`, { method: "POST", body: "{}" });
-  }
   syncContacts(accountId: string): Promise<NativeOperation> {
     return this.request(`v1/accounts/${id(accountId)}/contact-sync`, { method: "POST", body: "{}" });
-  }
-  syncGroups(accountId: string): Promise<NativeOperation> {
-    return this.request(`v1/accounts/${id(accountId)}/group-sync`, { method: "POST", body: "{}" });
   }
   async messages(accountId: string, threadId: string, options?: string | NativeListOptions, signal?: AbortSignal): Promise<NativePage<NativeMessage>> {
     const result = await this.request<NativePage<NativeMessage>>(`v1/accounts/${id(accountId)}/threads/${id(threadId)}/messages${listQuery(options)}`, {
@@ -1065,6 +932,15 @@ export class NativeWeChatClient {
   /** Start downloading one copy of a forwarded chat-history item's attachment. */
   transferChatHistoryItemMedia(accountId: string, itemId: string, input: MediaTransferRequest): Promise<MediaJob> {
     const path = `v1/accounts/${id(accountId)}/messages/${id(input.messageId)}/items/${id(itemId)}/media-transfers`;
+    return this.request(path, { method: "POST", body: JSON.stringify(input) });
+  }
+  /** List the media copies of one favorite item's picture, video, file or note body (`dataId` from `dataItems`). Never downloads. */
+  favoriteItemMedia(accountId: string, favoriteId: number, dataId: string, signal?: AbortSignal): Promise<NativeMediaAssets> {
+    return this.request(`v1/accounts/${id(accountId)}/favorites/${id(String(favoriteId))}/items/${id(dataId)}/media`, { signal });
+  }
+  /** Start downloading one copy of a favorite item's attachment or note body. */
+  transferFavoriteItemMedia(accountId: string, favoriteId: number, dataId: string, input: FavoriteMediaTransferRequest): Promise<MediaJob> {
+    const path = `v1/accounts/${id(accountId)}/favorites/${id(String(favoriteId))}/items/${id(dataId)}/media-transfers`;
     return this.request(path, { method: "POST", body: JSON.stringify(input) });
   }
   mediaAsset(accountId: string, assetId: string): Promise<MediaAsset> {

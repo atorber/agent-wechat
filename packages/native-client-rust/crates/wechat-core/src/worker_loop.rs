@@ -62,6 +62,9 @@ impl Default for WorkerSchedule {
 impl Core {
     /// Start the account's worker loop.
     pub(super) fn spawn_account_worker(self: &Arc<Self>, account: String) {
+        // Fetch the contact label list once per worker start, as the official
+        // client does at initialization; it runs on the first connected tick.
+        self.queue_contact_label_refresh(&account);
         let core = self.clone();
         let waker = self.account_waker(&account);
         tokio::spawn(async move {
@@ -79,6 +82,7 @@ impl Core {
                     break;
                 }
             }
+            core.drop_contact_label_refresh(&account);
         });
     }
 
@@ -127,16 +131,25 @@ impl Core {
                 schedule.next_poll_heartbeat = deadline;
             }
             Err(error) => {
-                let code = if authentication_required(&error) {
-                    "auth_required"
+                let (code, state) = if authentication_required(&error) {
+                    ("auth_required", crate::ConnectionState::AuthRequired)
                 } else {
-                    "connection_unavailable"
+                    (
+                        "connection_unavailable",
+                        crate::ConnectionState::ConnectionUnavailable,
+                    )
+                };
+                let event = crate::AccountConnectionEvent {
+                    authentication: None,
+                    renewal: None,
+                    service_code: None,
+                    source: None,
+                    state,
                 };
                 let _ = self.store.append_event_once(
                     account,
                     &format!("worker:{code}:{}", wechat_store::unix_seconds() / 60),
-                    "account.connection",
-                    &json!({"state":code}),
+                    &event,
                 );
                 schedule.next_poll_heartbeat = None;
                 schedule.delay = (schedule.delay * 2).clamp(5, 60);

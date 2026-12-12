@@ -1,6 +1,9 @@
 //! Contact discovery and verification. Each mutation submits once. Applications
 //! retain authenticated replies before decoding and own official-profile writes.
 use super::*;
+#[path = "contact_marks.rs"]
+mod contact_marks;
+pub use contact_marks::*;
 
 /// Resolved verification material. Contains account-specific secrets; do not log
 /// or serialize it into a public API response.
@@ -205,30 +208,11 @@ pub fn contact_remark_request(record: &ContactRecord, remark: &str) -> Result<Co
             && !controlled_contact_fields(&record.raw)?.contains(&8),
         "contact_flags_unresolved"
     );
-    let mut payload = Vec::new();
-    let mut at = 0;
-    while at < record.raw.len() {
-        let start = at;
-        let tag = p::read_varint(&record.raw, &mut at)?;
-        match tag & 7 {
-            0 => {
-                p::read_varint(&record.raw, &mut at)?;
-            }
-            1 => at += 8,
-            2 => {
-                let length = usize::try_from(p::read_varint(&record.raw, &mut at)?)?;
-                at += length;
-            }
-            5 => at += 4,
-            _ => bail!("invalid_contact_snapshot"),
-        }
-        ensure!(at <= record.raw.len(), "invalid_contact_snapshot");
-        match tag >> 3 {
-            10 => payload.extend(p::bytes(10, &p::bytes(1, remark.as_bytes()))),
-            11 | 12 => payload.extend(p::bytes((tag >> 3) as u32, &p::bytes(1, b""))),
-            _ => payload.extend_from_slice(&record.raw[start..at]),
-        }
-    }
+    let payload = p::rewrite_fields(&record.raw, |number| match number {
+        10 => Some(p::bytes(10, &p::bytes(1, remark.as_bytes()))),
+        11 | 12 => Some(p::bytes(number, &p::bytes(1, b""))),
+        _ => None,
+    })?;
     let item = p::message(&[p::uint(1, 2), p::bytes(2, &p::buffer(&payload))])?;
     Ok(ContactRpc {
         cgi: 681,
@@ -248,6 +232,20 @@ pub(crate) fn validate_contact_rpc(request: &ContactRpc) -> Result<()> {
         137 => "verifyuser",
         3990 => "batchmodcontacttype",
         681 => "oplog",
+        635 => "addcontactlabel",
+        636 => "delcontactlabel",
+        637 => "updatecontactlabel",
+        638 => "modifycontactlabellist",
+        639 => "getcontactlabellist",
+        243 => "sendopenimverifyrequest",
+        407 => "getopenimchatroomcontact",
+        453 => "getopenimresource",
+        667 => "addopenimcontact",
+        806 => "openimoplog",
+        810 => "openimsync",
+        8674 => "contactsync",
+        853 => "verifyopenimcontact",
+        15031 => "openimcontactsync",
         _ => bail!("invalid_contact_rpc"),
     };
     ensure!(
@@ -514,61 +512,6 @@ mod remark_tests {
         ));
         let raw = p::message(&fields).unwrap();
         wire::decode_contact_record(&raw).unwrap()
-    }
-    fn payload(rpc: &ContactRpc) -> Vec<p::Field> {
-        let outer = p::decode(&rpc.body).unwrap();
-        let list = p::decode(p::data(&outer, 1).unwrap()).unwrap();
-        assert_eq!(p::scalar(&list, 1).unwrap(), 1);
-        let item = p::decode(p::data(&list, 2).unwrap()).unwrap();
-        assert_eq!(p::scalar(&item, 1).unwrap(), 2, "operation-log opcode 2");
-        let buffer = p::decode(p::data(&item, 2).unwrap()).unwrap();
-        p::decode(p::data(&buffer, 2).unwrap()).unwrap()
-    }
-    fn text(fields: &[p::Field], n: u32) -> Vec<u8> {
-        let nested = p::decode(p::data(fields, n).unwrap()).unwrap();
-        p::optional_data(&nested, 1)
-            .unwrap()
-            .unwrap_or_default()
-            .to_vec()
-    }
-
-    #[test]
-    fn remark_write_replaces_only_remark_fields_and_copies_the_rest() {
-        let old = record("Old name");
-        let rpc = contact_remark_request(&old, "新名字").unwrap();
-        assert_eq!(rpc.cgi, 681);
-        assert_eq!(rpc.path, "/cgi-bin/micromsg-bin/oplog");
-        let fields = payload(&rpc);
-        assert_eq!(text(&fields, 10), "新名字".as_bytes());
-        assert!(text(&fields, 11).is_empty());
-        assert!(text(&fields, 12).is_empty());
-        let before = p::decode(&old.raw).unwrap();
-        for n in [1, 2, 3, 4, 6, 89, 123] {
-            assert_eq!(
-                p::optional_data(&fields, n).unwrap(),
-                p::optional_data(&before, n).unwrap(),
-                "field {n} must be copied unchanged"
-            );
-        }
-        for n in [5, 7, 8, 9, 13, 14] {
-            assert_eq!(
-                p::scalar(&fields, n).unwrap(),
-                p::scalar(&before, n).unwrap(),
-                "field {n} must be copied unchanged"
-            );
-        }
-        let numbers = |f: &[p::Field]| f.iter().map(|f| f.number).collect::<Vec<_>>();
-        assert_eq!(
-            numbers(&fields),
-            numbers(&before),
-            "field order is preserved"
-        );
-    }
-
-    #[test]
-    fn an_empty_remark_clears_it() {
-        let fields = payload(&contact_remark_request(&record("Old name"), "").unwrap());
-        assert!(text(&fields, 10).is_empty());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::{
     io::Read,
 };
 #[path = "thread_previews.rs"]
-mod thread_previews;
+pub(crate) mod thread_previews;
 
 /// Split a search query into lowercased whitespace-separated terms.
 fn search_terms(search: Option<&str>) -> Vec<String> {
@@ -371,7 +371,7 @@ impl ProfileReader {
     pub fn require_writable(&self) -> Result<()> {
         Err(ProfileError::WritesUnsupported)
     }
-    fn role(&self, basename: &str, capability: &str) -> Result<&str> {
+    pub(crate) fn role(&self, basename: &str, capability: &str) -> Result<&str> {
         let candidates: Vec<_> = self
             .snapshot
             .inventory

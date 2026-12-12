@@ -446,11 +446,17 @@ async fn retry_completed_upload(
 async fn content(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
+    method: axum::http::Method,
     Path((a, id)): Path<(String, String)>,
     Query(query): Query<ContentQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     c.require(Some(&a), "media")?;
+    let _ = &query.ticket;
+    if let Some(filename) = query.filename.as_deref() {
+        crate::media_tickets::validate_download_filename(filename)?;
+    }
+    let prefix = format!("media-{id}");
     if matches!(query.representation, ContentRepresentation::Preview) {
         // A still preview is decoded when asked for and is small.
         let (media, timing) = app
@@ -459,8 +465,40 @@ async fn content(
             .preview(&id)
             .await
             .map_err(ApiError::from)?;
-        return Ok(timed_response(content_response(media, &headers)?, timing));
+        let disposition = crate::media_tickets::download_disposition(
+            query.download,
+            query.filename.as_deref(),
+            &prefix,
+            &media.content_type,
+        )?;
+        return Ok(timed_response(
+            content_response(media, &headers, disposition.as_deref())?,
+            timing,
+        ));
     }
+    let range_request = crate::moments::media_range_request(&method, &headers);
+    if let Some(stream) = app
+        .core
+        .media(&a)
+        .try_stream_video(&id, range_request)
+        .await
+        .map_err(ApiError::from)?
+    {
+        let moment_query = crate::moments::MomentMediaQuery {
+            variant: None,
+            ticket: query.ticket.clone(),
+            download: query.download,
+            filename: query.filename.clone(),
+        };
+        return crate::moments::media_stream_response(
+            stream,
+            &headers,
+            method == axum::http::Method::HEAD,
+            &moment_query,
+            &prefix,
+        );
+    }
+    let head_only = method == axum::http::Method::HEAD;
     let wanted = ContentRequest::new(&headers);
     let (media, timing) = app
         .core
@@ -468,7 +506,16 @@ async fn content(
         .content(&id, move |total, sha256| wanted.range(total, sha256))
         .await
         .map_err(ApiError::from)?;
-    Ok(timed_response(stream_response(media, &headers)?, timing))
+    let disposition = crate::media_tickets::download_disposition(
+        query.download,
+        query.filename.as_deref(),
+        &prefix,
+        &media.content_type,
+    )?;
+    Ok(timed_response(
+        stream_response(media, &headers, head_only, disposition.as_deref())?,
+        timing,
+    ))
 }
 /// The conditional and range headers of a content request, kept so the range
 /// can be chosen once the attachment's length and digest are known.
@@ -495,14 +542,21 @@ impl ContentRequest {
     /// Nothing is read for a request answered with 304 or 416.
     fn range(&self, total: u64, sha256: &str) -> Option<(u64, u64)> {
         let etag = format!("\"{sha256}\"");
-        if self.if_none_match.as_deref() == Some(etag.as_str()) {
+        if self
+            .if_none_match
+            .as_deref()
+            .is_some_and(|v| wechat_core::etag_matches(v, &etag))
+        {
             return None;
         }
-        if self.if_range.as_deref().is_some_and(|value| value != etag) {
+        if self
+            .if_range
+            .as_deref()
+            .is_some_and(|value| value.trim() != etag)
+        {
             return None;
         }
-        let (start, end) = byte_range(self.range.as_deref()?, usize::try_from(total).ok()?)?;
-        Some((start as u64, end as u64))
+        wechat_core::parse_byte_range_u64(self.range.as_deref()?, total)
     }
 }
 /// A content response whose body is read from `media` as it is sent. Headers
@@ -510,6 +564,8 @@ impl ContentRequest {
 fn stream_response(
     media: wechat_core::media_types::MediaContentStream,
     headers: &HeaderMap,
+    head_only: bool,
+    disposition: Option<&str>,
 ) -> ApiResult<Response> {
     let total = media.byte_length;
     let etag = format!("\"{}\"", media.sha256);
@@ -519,7 +575,8 @@ fn stream_response(
         .header("etag", &etag);
     if headers
         .get("if-none-match")
-        .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| wechat_core::etag_matches(v, &etag))
     {
         return Ok(response
             .status(StatusCode::NOT_MODIFIED)
@@ -529,8 +586,9 @@ fn stream_response(
     let requested = headers.get("range").is_some()
         && headers
             .get("if-range")
-            .is_none_or(|v| v.as_bytes() == etag.as_bytes());
-    let (status, length, response) = match media.range {
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|v| v.trim() == etag);
+    let (status, length, mut response) = match media.range {
         Some((start, end)) => (
             StatusCode::PARTIAL_CONTENT,
             end - start + 1,
@@ -545,12 +603,22 @@ fn stream_response(
         }
         None => (StatusCode::OK, total, response),
     };
+    if let Some(disposition) = disposition {
+        response = response
+            .header("x-content-type-options", "nosniff")
+            .header("content-disposition", disposition);
+    }
+    let body = if head_only {
+        axum::body::Body::empty()
+    } else {
+        streaming_body(media.body)
+    };
     // MIME is validated when bytes are cached, and never taken from a URL.
     response
         .header("content-type", media.content_type)
         .header("content-length", length)
         .status(status)
-        .body(streaming_body(media.body))
+        .body(body)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_media_response"))
 }
 /// A response body read from `body` on a blocking thread, at most a few steps
@@ -586,6 +654,7 @@ pub(super) fn streaming_body(mut body: Box<dyn std::io::Read + Send>) -> axum::b
 fn content_response(
     media: wechat_core::media_types::MediaContent,
     headers: &HeaderMap,
+    disposition: Option<&str>,
 ) -> ApiResult<Response> {
     let bytes = axum::body::Bytes::from(media.bytes);
     let total = bytes.len();
@@ -612,7 +681,10 @@ fn content_response(
             .is_none_or(|v| v.as_bytes() == etag.as_bytes())
     });
     let (status, body) = if let Some(value) = range {
-        let selected = value.to_str().ok().and_then(|r| byte_range(r, total));
+        let selected = value
+            .to_str()
+            .ok()
+            .and_then(|r| wechat_core::parse_byte_range_u64(r, total as u64));
         let Some((start, end)) = selected else {
             return Ok(response
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -621,10 +693,18 @@ fn content_response(
                 .expect("valid range response"));
         };
         response = response.header("content-range", format!("bytes {start}-{end}/{total}"));
-        (StatusCode::PARTIAL_CONTENT, bytes.slice(start..=end))
+        (
+            StatusCode::PARTIAL_CONTENT,
+            bytes.slice(start as usize..=end as usize),
+        )
     } else {
         (StatusCode::OK, bytes)
     };
+    if let Some(disposition) = disposition {
+        response = response
+            .header("x-content-type-options", "nosniff")
+            .header("content-disposition", disposition);
+    }
     // MIME is validated when bytes are cached, and never taken from a URL.
     response = response
         .header("content-type", media.content_type)
@@ -635,9 +715,20 @@ fn content_response(
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_media_response"))
 }
 /// Which bytes of a media asset to return.
-#[derive(Default, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
-enum ContentRepresentation {
+pub(crate) enum ContentRepresentation {
     /// The file itself.
     #[default]
     Original,
@@ -651,23 +742,19 @@ pub(super) struct ContentQuery {
     /// The file itself or its preview. Defaults to the original.
     #[serde(default)]
     representation: ContentRepresentation,
-}
-fn byte_range(value: &str, total: usize) -> Option<(usize, usize)> {
-    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
-    if total == 0 || end.contains(',') {
-        return None;
-    }
-    if start.is_empty() {
-        let suffix = end.parse::<usize>().ok()?;
-        return (suffix > 0).then(|| (total.saturating_sub(suffix), total - 1));
-    }
-    let start = start.parse::<usize>().ok()?;
-    let end = if end.is_empty() {
-        total - 1
-    } else {
-        end.parse::<usize>().ok()?.min(total - 1)
-    };
-    (start < total && end >= start).then_some((start, end))
+    /// Short-lived multi-use stream ticket from `POST /v1/accounts/{a}/media-tickets`
+    /// for callers that cannot send an `Authorization` header.
+    #[serde(default)]
+    ticket: Option<String>,
+    /// When true or `1`, respond with `Content-Disposition: attachment` for saving to disk.
+    #[serde(
+        default,
+        deserialize_with = "crate::media_tickets::deserialize_optional_query_bool"
+    )]
+    download: Option<bool>,
+    /// Optional safe attachment basename used when `download` is enabled.
+    #[serde(default)]
+    filename: Option<String>,
 }
 pub(super) async fn send(
     State(app): State<App>,
@@ -695,7 +782,10 @@ pub(super) async fn send(
             ),
         ));
     }
-    if input.get("kind").is_some_and(|v| v == "share") {
+    if input
+        .get("kind")
+        .is_some_and(|v| v == "share" || v == "music")
+    {
         let request: wechat_core::ShareSendRequest = serde_json::from_value(input)
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_request"))?;
         request
@@ -798,3 +888,6 @@ pub(super) async fn send(
 #[cfg(test)]
 #[path = "media_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "video_stream_route_tests.rs"]
+mod video_stream_route_tests;

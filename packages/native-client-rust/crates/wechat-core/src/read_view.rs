@@ -144,17 +144,21 @@ impl Core {
             ) {
                 Ok(reader) => (reader, true),
                 Err(ProfileError::ParallelSnapshotUnavailable) => (
-                    slot.cache.as_mut().unwrap().read(
-                        location,
-                        keys,
-                        ReadOptions {
-                            stopped_or_consistent_snapshot: true,
-                            ..Default::default()
-                        },
-                    )?,
+                    slot.cache
+                        .as_mut()
+                        .unwrap()
+                        .read(
+                            location,
+                            keys,
+                            ReadOptions {
+                                stopped_or_consistent_snapshot: true,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(crate::profile::reader_error)?,
                     false,
                 ),
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(crate::profile::reader_error(error)),
             };
             let (reader, parallel) = reader;
             let store = Arc::new(core.store.read_snapshot(&account)?);
@@ -275,7 +279,13 @@ pub(crate) mod tests {
             .unwrap();
         core.store.put_runtime("one", "value", b"new").unwrap();
         core.store
-            .append_event("one", "test", &serde_json::json!({}))
+            .append_event(
+                "one",
+                &wechat_store::Diagnostic::new(
+                    wechat_store::EventKind::AccountPush,
+                    serde_json::json!({}),
+                ),
+            )
             .unwrap();
         drop(writer);
         assert!(core

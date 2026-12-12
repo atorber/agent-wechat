@@ -1,7 +1,10 @@
 //! The hub's work counts (#960), served by `wx-dev hub` so the soak test and
 //! developers can read them from a running hub: the store's connections,
 //! transactions and statements by label, account lock acquisitions by
-//! caller, and the passes of its background loops. Only the development
+//! caller, the passes of its background loops, and the sync and background
+//! work the account event log doesn't record (push notices, sync batches,
+//! profile checkpoints, contact and WeChat Work syncs, auto-downloads,
+//! observed controls, and startup/recovery diagnostics). Only the development
 //! executable serves this route; the daemon's HTTP API (`wechat-api`) has no
 //! such route. The counts live in memory, and reading them writes nothing.
 use axum::{
@@ -45,6 +48,27 @@ pub struct TransactionCount {
     pub count: u64,
 }
 
+/// Query scan counters and distinct executed SQL statements observed by the
+/// `#960` trace hook, exposed under `store.queries` on `/wx-dev/counts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryReport {
+    pub fullscan_steps: Vec<Count>,
+    pub autoindex_rows: Vec<Count>,
+    pub executed_sql: Vec<wechat_store::query_plan_guard::ObservedQuery>,
+}
+
+/// Admission descriptor opens/closes, validation copies, and cached-control
+/// evictions, by label.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmissionReport {
+    pub raw_fd_opens: Vec<Count>,
+    pub raw_fd_closes_while_open: Vec<Count>,
+    pub validation_copies: Vec<Count>,
+    pub control_evictions: Vec<Count>,
+}
+
 /// [`StoreCounts`] by label; see its fields for what each one counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +82,9 @@ pub struct StoreReport {
     pub empty_writes: Vec<Count>,
     pub rollbacks: Vec<Count>,
     pub abandoned: Vec<Count>,
+    #[serde(default)]
+    pub queries: QueryReport,
+    pub admission: AdmissionReport,
 }
 
 /// [`LoopSnapshot`] by loop name, such as `push` or `eventStream`.
@@ -84,6 +111,11 @@ pub struct CountsReport {
     /// Account writer lock acquisitions, by the source location that took
     /// the lock.
     pub account_locks: Vec<Count>,
+    /// Sync and background diagnostic work by kind: `pushNotice`, `syncBatch`,
+    /// `profileCheckpoint`, contact and WeChat Work sync passes, auto-downloads,
+    /// `controlObserved:<projection>:<classification>`, and profile/recovery
+    /// diagnostics. The account event log no longer records these.
+    pub sync: Vec<Count>,
     /// The background loops, read after the store counts: a pass that began
     /// before the store counts were read is in `started`, so these bound what
     /// a window ending at this report may contain.
@@ -133,19 +165,41 @@ impl CountsReport {
                 empty_writes: counts(&store.empty_writes),
                 rollbacks: counts(&store.rollbacks),
                 abandoned: counts(&store.abandoned),
+                queries: QueryReport {
+                    fullscan_steps: counts(&store.fullscan_steps),
+                    autoindex_rows: counts(&store.autoindex_rows),
+                    executed_sql: Vec::new(),
+                },
+                admission: AdmissionReport {
+                    raw_fd_opens: counts(&store.admission.raw_fd_opens),
+                    raw_fd_closes_while_open: counts(&store.admission.raw_fd_closes_while_open),
+                    validation_copies: counts(&store.admission.validation_copies),
+                    control_evictions: counts(&store.admission.control_evictions),
+                },
             },
             account_locks: counts(account_locks),
+            sync: Vec::new(),
             loops: LoopReport::new(loops),
         }
     }
 
-    /// What `core` has counted so far: the loops, the store and locks, then
-    /// the loops again.
+    /// What `core` has counted so far: the loops, the store and locks, the
+    /// sync work, then the loops again.
     pub fn of(core: &Core) -> Self {
         let before = core.loop_counts();
         let store = core.store.counts();
+        let executed_sql = core
+            .store
+            .executed_sql()
+            .iter()
+            .map(wechat_store::query_plan_guard::ObservedQuery::from)
+            .collect();
         let locks = core.account_lock_acquisitions();
-        Self::new(&before, &store, &locks, &core.loop_counts())
+        let sync = counts(&core.sync_counts());
+        let mut report = Self::new(&before, &store, &locks, &core.loop_counts());
+        report.store.queries.executed_sql = executed_sql;
+        report.sync = sync;
+        report
     }
 }
 
