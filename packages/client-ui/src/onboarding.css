@@ -133,7 +133,7 @@ body {
 .chat-time {
   color: #82848a;
 }
-.icon-btn:hover {
+.icon-btn:hover:where(:not(:disabled)) {
   color: var(--ink);
   background: #ededeb;
 }
@@ -268,11 +268,6 @@ body {
 .project-links svg {
   height: 12px;
   width: 12px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
   color: #858783;
 }
 .illustration-viewport {
@@ -629,19 +624,6 @@ body {
   height: 15px;
   margin-top: 2px;
 }
-.spinner {
-  width: 14px;
-  height: 14px;
-  border: 2px solid #ffffff50;
-  border-top-color: #fff;
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
-}
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 .login-accounts {
   display: flex;
   flex-direction: column;
@@ -898,7 +880,7 @@ body {
   color: var(--accent-ink);
 }
 .dark .chat-row:hover,
-.dark .icon-btn:hover {
+.dark .icon-btn:hover:where(:not(:disabled)) {
   background: #3a3c38;
   color: var(--ink);
 }

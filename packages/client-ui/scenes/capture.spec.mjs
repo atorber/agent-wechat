@@ -8,18 +8,19 @@
 // helper that waits for the page to be stable (fonts, images, busy markers), pauses
 // GIFs and applies masks before calling Playwright. It only writes files; nothing is
 // uploaded (playwright.config.mjs has no upload reporter).
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test as base, expect } from "@playwright/test";
 import { argosScreenshot } from "@argos-ci/playwright";
 import { formatRoute } from "../src/routes.ts";
+import { collectSceneInvariants } from "./invariants.mjs";
 import { FIXED_TIME, scenes, viewports } from "./scenes.mjs";
 import { uiBundle } from "./shared.mjs";
 import { startUiServer } from "./server.mjs";
 import { seeder, templateStore } from "./seed.mjs";
-import { settle, trackRequests } from "./settle.mjs";
+import { activeVideosInView, freezeVideos, settle, trackRequests } from "./settle.mjs";
 import { startStack } from "./stack.mjs";
 
 /**
@@ -191,12 +192,17 @@ for (const scene of scenes) {
             root: testInfo.outputPath("argos"),
             // Moving the pointer to suppress hover would move an active drag too.
             disableHover: !scene.preservePointer,
+            beforeScreenshot: async () => {
+              await freezeVideos(page);
+              await requests.idle();
+            },
             mask: scene.mask?.(page, world) ?? [],
             maskColor: "#000000",
           });
           // A GIF in view that is unmarked until now loaded after the page settled, so the
           // screenshot showed it playing or not loaded yet: settle() did not wait for it.
           expect(await markBlobGifs(page), "GIFs in view that loaded after the page settled").toEqual([]);
+          expect(await activeVideosInView(page), "videos in view that loaded or resumed playing during capture").toEqual([]);
           // Keep a copy outside Playwright's result folders for looking at locally.
           const png = attachments.find((attachment) => attachment.contentType === "image/png");
           if (png) {
@@ -204,8 +210,18 @@ for (const scene of scenes) {
             await copyFile(png.path, join(outputRoot, "screenshots", `${name}.png`));
           }
         };
+        const invariantFailures = [];
+        const recordInvariants = async (entryName, language) => {
+          const result = await collectSceneInvariants(page, scene, { name: entryName, viewport, language });
+          await mkdir(join(outputRoot, "invariants"), { recursive: true });
+          await writeFile(join(outputRoot, "invariants", `${entryName}.json`), `${JSON.stringify(result, null, 2)}\n`);
+          for (const check of result.checks) {
+            if (check.status === "failed") invariantFailures.push(`${entryName} [${check.rule}]: ${check.detail}`);
+          }
+        };
         // A covered scene only runs its checks; the scene it names takes the screenshot.
         const name = `${scene.name}@${viewport}`;
+        await recordInvariants(name, "en");
         if (!scene.coveredBy) await capture(name);
         const translations = scene.coveredBy || viewport !== translationViewport(scene) ? [] : TRANSLATIONS;
         for (const language of translations) {
@@ -215,9 +231,13 @@ for (const scene of scenes) {
           }, language);
           await page.waitForFunction((language) => document.documentElement.lang === language, language);
           await settle(page, requests, sim.avatarInitials);
+          await recordInvariants(`${name}@${language}`, language);
           await capture(`${name}@${language}`);
         }
         expect(errors, "uncaught page errors").toEqual([]);
+        if (process.env.SCENES_COLLECT_INVARIANTS !== "1") {
+          expect(invariantFailures, "UI invariants failed").toEqual([]);
+        }
       });
     });
   }

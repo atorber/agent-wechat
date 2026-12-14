@@ -72,26 +72,6 @@
   overflow: visible;
 }
 
-.group-extras-dialog .contact-request-heading > .icon-btn,
-.group-qr-dialog .contact-request-heading > .icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--muted);
-}
-
-.group-extras-dialog .contact-request-heading > .icon-btn:hover,
-.group-qr-dialog .contact-request-heading > .icon-btn:hover {
-  background: var(--canvas);
-  color: var(--ink);
-}
-
 .group-field-block {
   display: grid;
   gap: 8px;
@@ -171,7 +151,7 @@
   overflow: visible;
 }
 
-.group-qr-heading {
+.group-qr-dialog > .modal-header.group-qr-heading {
   margin-bottom: 18px;
 }
 
@@ -190,21 +170,6 @@
   min-height: 180px;
   color: var(--muted);
   font-size: 13px;
-}
-
-.group-qr-spinner {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  border: 2px solid var(--line);
-  border-top-color: var(--accent);
-  animation: group-qr-spin 0.75s linear infinite;
-}
-
-@keyframes group-qr-spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 .group-qr-card {
@@ -352,9 +317,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .group-qr-row,
-  .group-qr-action,
-  .group-qr-spinner {
+  .group-qr-action {
     transition: none;
-    animation: none;
   }
 }

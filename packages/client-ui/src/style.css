@@ -47,6 +47,7 @@ textarea {
 }
 button svg {
   pointer-events: none;
+  flex-shrink: 0;
 }
 svg.icon {
   width: 21px;
@@ -159,12 +160,13 @@ h1 {
 .icon-btn {
   display: grid;
   place-items: center;
+  padding: 0;
   width: 34px;
   height: 34px;
   border-radius: 8px;
   color: #828283;
 }
-.icon-btn:hover {
+.icon-btn:hover:where(:not(:disabled)) {
   background: #ebebec;
   color: #47464a;
 }
@@ -694,8 +696,13 @@ h1 {
   background: #eaeaeb;
   width: 28px;
   height: 28px;
+  padding: 0;
   display: grid;
   place-items: center;
+}
+.voice button .icon {
+  width: 16px;
+  height: 16px;
 }
 .wave {
   display: flex;
@@ -736,8 +743,8 @@ h1 {
   gap: 3px;
 }
 .composer-tools .icon-btn {
-  width: 29px;
-  height: 29px;
+  width: 30px;
+  height: 30px;
 }
 .composer-tools .icon {
   width: 18px;
@@ -1123,20 +1130,6 @@ h1 {
   border-radius: 17px;
   box-shadow: 0 24px 90px #16102633;
 }
-.modal-head {
-  padding: 24px 28px 20px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid var(--line);
-}
-.modal-head h2 {
-  font:
-    750 20px "Manrope",
-    var(--font);
-  margin: 0;
-  letter-spacing: -0.7px;
-}
 .modal-body {
   padding: 24px 28px;
 }
@@ -1383,7 +1376,7 @@ h1 {
   color: #c6c5c7;
 }
 .dark .chat-row:hover,
-.dark .icon-btn:hover {
+.dark .icon-btn:hover:where(:not(:disabled)) {
   background: #383839;
 }
 .compact .chat-row {

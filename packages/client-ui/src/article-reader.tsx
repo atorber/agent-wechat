@@ -8,7 +8,9 @@ import { type ArticleProblem, ArticleReader, type ArticleSource } from "./articl
 import type { Connection } from "./connection.ts";
 import { emojiText } from "./emoji-text.ts";
 import { formatLocale, t } from "./i18n.ts";
+import { Spinner } from "./primitives/spinner.tsx";
 import { Icon } from "./ui.tsx";
+import { ModalHeader } from "./primitives/modal-header.tsx";
 import "./article-reader.css";
 
 function problemText(problem: ArticleProblem): string {
@@ -120,37 +122,39 @@ export function ArticleReaderDialog(props: ArticleReaderDialogProps) {
       onTouchMove={(event) => event.stopPropagation()}
       onTouchEnd={(event) => event.stopPropagation()}
     >
-      <div className="contact-request-heading article-bar">
-        <h2>{emojiText(article?.accountName?.trim() || fallbackSource?.trim() || t("articleReader.label"))}</h2>
-        {original && (
-          <>
-            <button
-              type="button"
-              className="article-copy"
-              aria-label={copied ? t("messageActions.copied") : t("articleReader.copyLink")}
-              onClick={() => {
-                void navigator.clipboard
-                  .writeText(original)
-                  .then(() => {
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1800);
-                  })
-                  .catch(() => {});
-              }}
-            >
-              {copied ? <Check aria-hidden="true" size={14} /> : <Copy aria-hidden="true" size={14} />}
-              <span>{copied ? t("messageActions.copied") : t("articleReader.copyLink")}</span>
-            </button>
-            <a className="article-original" href={original} target="_blank" rel="noopener noreferrer">
-              {t("articleReader.openOriginal")}
-              <ArrowUpRight aria-hidden="true" size={14} />
-            </a>
-          </>
-        )}
-        <button type="button" aria-label={t("contactsUi.close")} onClick={close}>
-          <Icon name="close" />
-        </button>
-      </div>
+      <ModalHeader
+        className="article-bar"
+        title={emojiText(article?.accountName?.trim() || fallbackSource?.trim() || t("articleReader.label"))}
+        actions={
+          original ? (
+            <>
+              <button
+                type="button"
+                className="article-copy"
+                aria-label={copied ? t("messageActions.copied") : t("articleReader.copyLink")}
+                onClick={() => {
+                  void navigator.clipboard
+                    .writeText(original)
+                    .then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1800);
+                    })
+                    .catch(() => {});
+                }}
+              >
+                {copied ? <Check aria-hidden="true" size={14} /> : <Copy aria-hidden="true" size={14} />}
+                <span>{copied ? t("messageActions.copied") : t("articleReader.copyLink")}</span>
+              </button>
+              <a className="article-original" href={original} target="_blank" rel="noopener noreferrer">
+                {t("articleReader.openOriginal")}
+                <ArrowUpRight aria-hidden="true" size={14} />
+              </a>
+            </>
+          ) : undefined
+        }
+        onClose={close}
+        closeLabel={t("contactsUi.close")}
+      />
       {article ? (
         <ArticleContent article={article} title={title} />
       ) : view.status === "failed" ? (
@@ -166,7 +170,7 @@ export function ArticleReaderDialog(props: ArticleReaderDialogProps) {
         </div>
       ) : (
         <div className="article-status" role="status">
-          <span className="media-spinner" />
+          <Spinner size="md" />
           <strong>{emojiText(cardTitle)}</strong>
           <p>{t("articleReader.loading")}</p>
         </div>

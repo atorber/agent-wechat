@@ -161,8 +161,9 @@
   border: 1px solid var(--line);
   border-radius: 5px;
 }
-.settings-modal .modal-head {
+.settings-modal .modal-header {
   padding: 20px 24px;
+  border-bottom: 1px solid var(--line);
 }
 .settings-modal .modal-body {
   padding: 0 24px 24px;
@@ -590,7 +591,7 @@ input:focus-visible {
 .composer-attachments-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; margin-bottom: 8px; font-size: 12px; }
 .composer-attachment-list { display: flex; gap: 9px; overflow-x: auto; list-style: none; padding: 0 0 5px; margin: 0; }
 .composer-attachment { position: relative; display: flex; align-items: center; gap: 9px; flex: 0 0 235px; min-width: 0; padding: 8px 30px 8px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
-.composer-attachment > button { position: absolute; top: 3px; right: 3px; width: 25px; height: 25px; }
+.composer-attachment > button { position: absolute; top: 3px; right: 3px; }
 .composer-attachment .attachment-review-preview { width: 60px; height: 60px; flex: none; border-radius: 5px; object-fit: cover; }
 .composer-attachment .attachment-file { flex: 1; min-width: 0; gap: 7px; }
 .composer-attachment .attachment-file > .icon { width: 22px; height: 22px; }
@@ -767,16 +768,11 @@ input:focus-visible {
   border: 1px solid var(--line);
   max-height: calc(100dvh - 32px);
 }
-.new-chat .modal-head,
-.group-edit .modal-head {
-  padding: 0 0 20px;
-  border: 0;
+.new-chat > .modal-header,
+.group-edit > .modal-header {
+  margin: 0 0 20px;
+  padding: 0;
   gap: 16px;
-}
-.new-chat .modal-head h2,
-.group-edit .modal-head h2 {
-  font-weight: 650;
-  letter-spacing: -0.4px;
 }
 .modal.new-chat .search,
 .modal.group-edit .search {
@@ -1198,19 +1194,6 @@ input:focus-visible {
   min-height: 54px;
   border-radius: 28px;
 }
-.media-spinner {
-  width: 16px;
-  height: 16px;
-  border: 2px solid var(--line);
-  border-top-color: var(--muted);
-  border-radius: 50%;
-  animation: media-spin 1s linear infinite;
-}
-@keyframes media-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 .media-download {
   position: relative;
   display: flex;
@@ -1261,10 +1244,6 @@ input:focus-visible {
   width: 64px;
   height: 4px;
   accent-color: var(--accent);
-}
-.media-download .icon-btn {
-  width: 24px;
-  height: 24px;
 }
 .media-transfer-cancel {
   padding: 5px 6px;
@@ -1412,11 +1391,6 @@ input:focus-visible {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .media-spinner,
-  .pending-ring.indeterminate,
-  .pending-ring.indeterminate > span {
-    animation: none;
-  }
   .quote-target .bubble {
     animation-duration: 0.01ms;
   }
@@ -1447,40 +1421,12 @@ input:focus-visible {
 }
 .pending-slot button {
   display: grid;
+  place-items: center;
   padding: 4px;
   border-radius: 50%;
 }
 .pending-slot button[aria-disabled="true"] {
   cursor: default;
-}
-.pending-ring {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: conic-gradient(
-    var(--accent) var(--progress, 25%),
-    color-mix(in srgb, var(--muted) 35%, transparent) 0
-  );
-}
-.pending-ring > span {
-  display: grid;
-  place-items: center;
-  width: 19px;
-  height: 19px;
-  border-radius: 50%;
-  background: var(--canvas);
-}
-.pending-ring .icon {
-  width: 11px;
-  height: 11px;
-}
-.pending-ring.indeterminate {
-  animation: media-spin 1s linear infinite;
-}
-.pending-ring.indeterminate > span {
-  animation: media-spin 1s linear infinite reverse;
 }
 .pending-mark {
   flex-shrink: 0;
@@ -1574,11 +1520,11 @@ input:focus-visible {
 }
 .message-actions .icon-btn,
 .message-menu summary {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 29px;
-  height: 27px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: 28px;
+  height: 28px;
   border-radius: 4px;
 }
 .message-actions .icon {
@@ -1765,7 +1711,10 @@ input:focus-visible {
   align-items: center;
   justify-content: center;
 }
-.photo-viewer-body.has-arrows .photo-stage {
+/* Keep arrow-clearance padding on .photo-viewer-body, never on .photo-stage:
+   react-zoom-pan-pinch computes center/bounds from wrapper.clientWidth vs
+   content.offsetWidth and assumes zero wrapper padding. */
+.photo-viewer-body.has-arrows {
   padding: 0 76px;
 }
 .photo-image-stage {
@@ -1931,6 +1880,11 @@ input:focus-visible {
   }
   .photo-viewer-tools .icon-btn {
     width: 30px;
+    height: 30px;
+  }
+  .photo-viewer-tools .icon-btn .icon {
+    width: 18px;
+    height: 18px;
   }
   .photo-viewer-tools .media-download {
     padding-left: 6px;
@@ -1938,7 +1892,7 @@ input:focus-visible {
   .photo-thumbnails {
     padding: 8px 10px 12px;
   }
-  .photo-viewer-body.has-arrows .photo-stage {
+  .photo-viewer-body.has-arrows {
     padding: 0 46px;
   }
 }
@@ -1955,7 +1909,7 @@ input:focus-visible {
   }
 }
 @media (pointer: coarse) {
-  .photo-viewer-body.has-arrows .photo-stage {
+  .photo-viewer-body.has-arrows {
     padding: 0;
   }
   .photo-viewer-body > .photo-previous,
@@ -1991,8 +1945,7 @@ input:focus-visible {
 .profile-row .login-account > span {
   min-width: 0;
 }
-.profile-manage,
-.profile-close {
+.profile-manage {
   display: grid;
   place-items: center;
   flex: 0 0 40px;
@@ -2003,12 +1956,16 @@ input:focus-visible {
   border-radius: 7px;
   background: transparent;
   color: var(--muted);
-}
-.profile-manage {
   margin-right: 8px;
 }
+.profile-close.icon-btn {
+  flex: 0 0 40px;
+  border-radius: 7px;
+  color: var(--muted);
+}
 .profile-manage:hover,
-.profile-close:hover {
+.profile-close.icon-btn:hover:not(:disabled),
+.dark .profile-close.icon-btn:hover:not(:disabled) {
   background: var(--bubble);
   color: var(--ink);
 }
@@ -2212,6 +2169,7 @@ input:focus-visible {
   pointer-events: none;
 }
 .thread-row-actions button {
+  padding: 0;
   width: 26px;
   height: 26px;
   color: var(--muted);
@@ -2360,21 +2318,6 @@ input:focus-visible {
   font-size: inherit;
   white-space: nowrap;
 }
-.pin-spinner {
-  display: inline-block;
-  flex-shrink: 0;
-  width: 13px;
-  height: 13px;
-  border: 1.5px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  animation: pin-spin 0.8s linear infinite;
-}
-@keyframes pin-spin {
-  to {
-    rotate: 360deg;
-  }
-}
 @media (max-width: 720px), (pointer: coarse), (hover: none) {
   .thread-row-status {
     display: none;
@@ -2403,11 +2346,6 @@ input:focus-visible {
     display: none;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .pin-spinner {
-    animation: none;
-  }
-}
 
 
 /* Inline group mentions share the message field and the bottom action row. */
@@ -2424,9 +2362,12 @@ input:focus-visible {
 .mention-editor[aria-disabled="true"] { opacity: .5; }
 .inline-mention { display: inline; color: var(--accent-ink); }
 .inline-mention-remove {
-  display: inline-flex; align-items: center; justify-content: center; vertical-align: baseline;
-  width: 18px; height: 22px; padding: 0; margin-right: 2px; border: 0; border-radius: 3px;
-  color: var(--muted); background: transparent; font-size: 14px;
+  display: inline-grid; place-items: center; vertical-align: middle;
+  width: 18px; height: 18px; padding: 0; margin: 0 2px 1px 0; border: 0; border-radius: 4px;
+  color: var(--muted); background: transparent;
+}
+.inline-mention-remove > svg.icon {
+  width: 11px; height: 11px; stroke-width: 2;
 }
 .inline-mention-remove:hover, .inline-mention-remove:focus-visible { color: var(--ink); background: var(--accent-soft); }
 .mention-picker {
@@ -2452,12 +2393,10 @@ input:focus-visible {
 .mention-error button, .mention-more { color: var(--accent-ink); }
 .mention-more { width: 100%; padding: 9px; }
 .mention-loading { display: flex; padding: 8px; justify-content: center; }
-.mention-loading > .icon { width: 16px; height: 16px; animation: mention-spin 1s linear infinite; }
-@keyframes mention-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .mention-loading > .icon { animation: none; } }
 @media (max-width: 720px) {
   .mention-editor, .mention-search input { font-size: 16px; }
-  .inline-mention-remove { width: 26px; height: 28px; }
+  .inline-mention-remove { width: 26px; height: 26px; }
+  .inline-mention-remove > svg.icon { width: 13px; height: 13px; }
   .mention-option { min-height: 48px; }
   .composer-bottom { gap: 8px; }
 }

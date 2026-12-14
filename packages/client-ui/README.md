@@ -96,7 +96,10 @@ state. To keep a named synthetic workspace:
 
 ```sh
 pnpm client:dev --data-dir /path/to/new-simulator-data
+pnpm client:dev --seed
 ```
+
+`--seed` signs in a synthetic account and pre-populates direct and group chats, photos, a video, Favorites and Moments for interactive previewing.
 
 For tests, `WX_DEV_BINARY` selects an already built `wx-dev`. `CLIENT_UI_PORT`
 selects the local Vite port. `CLIENT_UI_ORIGIN` can declare an HTTPS reverse-proxy
@@ -222,8 +225,7 @@ change the official profile or the browser's separate temporary-storage budget.
 Incoming images show a thumbnail while a permitted standard version downloads,
 then use standard quality once verified. Clicking a photo or video opens a
 shared viewer with previous/next controls, a thumbnail strip, and **Show message**.
-Images zoom and pan on the full viewer canvas, behind the fixed navigation arrows
-and thumbnail tray. Animated zoom, drag panning, wheel and pinch gestures use
+Images zoom and pan between the fixed navigation arrows and above the thumbnail tray. Animated zoom, drag panning, wheel and pinch gestures use
 `react-zoom-pan-pinch`; **Reset zoom** returns to the centered fit view. A single image
 click toggles zoom; dragging pans without toggling. Enter or Space on the image canvas
 also toggles zoom, and `+`, `-`, and `0` zoom in, out, and reset. Reduced-motion preferences
@@ -517,7 +519,7 @@ what the screen needs by role and text, never by sleeping, and mask what is rand
 QR code, the hub address). The tests fail when a route has no scene.
 
 The page settles before a scene's actions and again before the screenshot: warmed
-avatars, photos and stickers shown, no hub request in flight, two frames painted. A photo
+avatars, photos, stickers and videos shown, no hub request in flight, two frames painted. A photo
 or sticker placeholder in view means "not yet", so a scene shows only photos and stickers
 that load. A click or
 hover scrolls its target into view only when it isn't visible yet, so acting on a page
@@ -530,6 +532,11 @@ the hub to it.
 
 Animated GIFs show their first frame. A GIF that loads after the page settled would
 show whichever frame was playing, so the scene fails instead, naming the image.
+Videos are paused before capture with settled native controls, and file-backed videos
+are rewound to their initial frame (`srcObject` streams such as call self-views stay
+paused on their current frame; autoplay video scenes verify real decoding and playback
+first with `expectVideoStarted`). A visible video still playing, ended, seeking, or
+unready after capture fails the scene by name.
 
 Chromium redraws whole raster tiles (`--disable-partial-raster` in
 `scenes/playwright.config.mjs`). When it redrew only the changed rectangle, rounded

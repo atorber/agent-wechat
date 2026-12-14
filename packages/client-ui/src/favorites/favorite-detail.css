@@ -38,18 +38,21 @@
   font-weight: 550;
 }
 
-.fav-tag-chip-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
+.fav-tag-chip-remove.icon-btn {
   color: #6b6a70;
 }
 
-.fav-tag-chip-remove:hover {
+.fav-tag-chip-remove.icon-btn:hover:not(:disabled) {
   background: #dcdcdf;
+  color: var(--ink);
+}
+
+.dark .fav-tag-chip-remove.icon-btn {
+  color: #a6a5ac;
+}
+
+.dark .fav-tag-chip-remove.icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
   color: var(--ink);
 }
 
@@ -457,11 +460,8 @@
   color: var(--ink);
 }
 
-.fav-modal h2 {
-  margin: 0 0 8px;
-  font:
-    700 17px/1.3 "Manrope",
-    var(--font);
+.fav-modal > .modal-header {
+  margin-bottom: 8px;
 }
 
 .fav-modal-copy {
