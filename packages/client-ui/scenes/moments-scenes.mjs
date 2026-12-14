@@ -1,4 +1,5 @@
 import { ACCOUNT } from "./accounts.mjs";
+import { assertLightboxCentered, expectVideoStarted } from "./shared.mjs";
 
 /**
  * Seeds a Moments-rich world with single-photo hero, multi-photo collage, video,
@@ -444,9 +445,8 @@ export const momentsScenes = [
       await expect(lightbox.locator(".photo-thumbnails")).toHaveCount(0);
       await expect(lightbox.locator(".photo-previous, .photo-next")).toHaveCount(0);
       const videoEl = lightbox.locator("video.moments-lightbox-video");
-      await expect(videoEl).toBeVisible();
-      await expect(videoEl).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
-      await assertCenteredBelowHeader(lightbox, videoEl, expect);
+      await expectVideoStarted(videoEl, expect);
+      await assertLightboxCentered(lightbox, videoEl, expect);
       await page.keyboard.press("Escape");
       await expect(lightbox).toBeHidden();
       await page.evaluate(() => {
@@ -475,9 +475,8 @@ export const momentsScenes = [
       await expect(lightbox.locator(".photo-thumbnails")).toHaveCount(0);
       await expect(lightbox.locator(".photo-previous, .photo-next")).toHaveCount(0);
       const videoEl = lightbox.locator("video.moments-lightbox-video");
-      await expect(videoEl).toBeVisible();
-      await expect(videoEl).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
-      await assertCenteredBelowHeader(lightbox, videoEl, expect);
+      await expectVideoStarted(videoEl, expect);
+      await assertLightboxCentered(lightbox, videoEl, expect);
     },
   },
   {
@@ -503,9 +502,8 @@ export const momentsScenes = [
       await expect(lightbox.locator(".photo-thumbnails")).toHaveCount(0);
       await expect(lightbox.locator(".photo-previous, .photo-next")).toHaveCount(0);
       const videoEl = lightbox.locator("video.moments-lightbox-video");
-      await expect(videoEl).toBeVisible();
-      await expect(videoEl).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
-      await assertCenteredBelowHeader(lightbox, videoEl, expect);
+      await expectVideoStarted(videoEl, expect);
+      await assertLightboxCentered(lightbox, videoEl, expect);
     },
   },
   {
@@ -530,7 +528,61 @@ export const momentsScenes = [
       const img = lightbox.locator(".photo-viewer-body img.media-preview");
       await expect(img).toBeVisible();
       await expect(img).toHaveJSProperty("complete", true);
-      await assertCenteredBelowHeader(lightbox, img, expect);
+      await assertLightboxCentered(lightbox, img, expect);
+    },
+  },
+  {
+    name: "moments-viewer-carousel",
+    route: "moments",
+    description:
+      "Multi-photo Moments carousel lightbox at desktop and phone widths with centered image, prev/next arrows, filmstrip thumbnails, navigation, and zoom reset.",
+    viewports: ["desktop", "narrow"],
+    setup: momentsWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    ready: async ({ page, expect, world }) => {
+      await expect(page.locator(`[data-moment-id="${world.collagePost}"]`)).toBeVisible();
+    },
+    actions: async ({ page, expect, world }) => {
+      const collagePost = page.locator(`[data-moment-id="${world.collagePost}"]`);
+      await collagePost.scrollIntoViewIfNeeded();
+      await collagePost.locator(".moments-photo-tile").first().click();
+
+      const lightbox = page.getByRole("dialog");
+      await expect(lightbox).toBeVisible();
+      await expect(lightbox.locator(".photo-viewer-body.has-arrows")).toHaveCount(1);
+      await expect(lightbox.locator(".photo-previous")).toBeVisible();
+      await expect(lightbox.locator(".photo-next")).toBeVisible();
+      await expect(lightbox.locator(".photo-thumbnail")).toHaveCount(5);
+
+      const waitLoadedStageImage = async () => {
+        const img = lightbox.locator(".photo-viewer-body img.media-preview");
+        await expect(img).toBeVisible();
+        await expect.poll(() => img.evaluate((el) => el.complete && el.naturalWidth > 0)).toBe(true);
+        return img;
+      };
+
+      await expect(lightbox.locator(".photo-viewer-info")).toContainText("1 / 5");
+      await assertLightboxCentered(lightbox, await waitLoadedStageImage(), expect);
+
+      // Navigate via arrow and via filmstrip to verify ResetPhotoZoom keeps each item centered.
+      await lightbox.getByRole("button", { name: "Next item" }).click();
+      await expect(lightbox.locator(".photo-viewer-info")).toContainText("2 / 5");
+      await assertLightboxCentered(lightbox, await waitLoadedStageImage(), expect);
+
+      await lightbox.locator(".photo-thumbnail").nth(2).click();
+      await expect(lightbox.locator(".photo-viewer-info")).toContainText("3 / 5");
+      await assertLightboxCentered(lightbox, await waitLoadedStageImage(), expect);
+
+      // Zoom in and reset zoom (playwright.config.mjs already sets reducedMotion: "reduce",
+      // so react-zoom-pan-pinch completes synchronously under the fixed clock).
+      await lightbox.getByRole("button", { name: "Zoom in" }).click();
+      await expect(lightbox.locator(".photo-zoom-level")).not.toHaveText("100%");
+      await lightbox.getByRole("button", { name: "Reset zoom" }).click();
+      await expect(lightbox.locator(".photo-zoom-level")).toHaveText("100%");
+      await assertLightboxCentered(lightbox, await waitLoadedStageImage(), expect);
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
     },
   },
   {
@@ -662,8 +714,7 @@ export const momentsScenes = [
       const lightbox = page.getByRole("dialog");
       await expect(lightbox).toBeVisible();
       const channelsVideo = lightbox.locator("video.moments-lightbox-video");
-      await expect(channelsVideo).toBeVisible();
-      await expect(channelsVideo).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
+      await expectVideoStarted(channelsVideo, expect);
       await page.keyboard.press("Escape");
       await expect(lightbox).toBeHidden();
 
@@ -689,8 +740,7 @@ export const momentsScenes = [
 
       await posterHit.tap();
       const videoEl = videoPost.locator("video.moments-video-el");
-      await expect(videoEl).toBeVisible();
-      await expect(videoEl).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
+      await expectVideoStarted(videoEl, expect);
       await expect(videoPost.getByRole("button", { name: "Download" })).toBeVisible();
       await expect(videoPost.getByRole("button", { name: "Open video in lightbox" })).toBeVisible();
     },
@@ -832,8 +882,7 @@ export const momentsScenes = [
       await expect(lightbox.locator(".photo-video-stage")).toHaveCount(1);
       await expect(lightbox.locator(".photo-transform")).toHaveCount(0);
       const videoEl = lightbox.locator("video.moments-lightbox-video");
-      await expect(videoEl).toBeVisible();
-      await expect(videoEl).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
+      await expectVideoStarted(videoEl, expect);
 
       // 3. Enter native video fullscreen via our Full screen button (targets <video> directly).
       await lightbox.getByRole("button", { name: "Full screen" }).tap();
@@ -899,25 +948,7 @@ export const momentsScenes = [
       } finally {
         await cdp.detach().catch(() => {});
       }
-      await assertCenteredBelowHeader(lightbox, videoEl, expect);
+      await assertLightboxCentered(lightbox, videoEl, expect);
     },
   },
 ];
-
-async function assertCenteredBelowHeader(lightbox, media, expect) {
-  const headBox = await lightbox.locator(".photo-viewer-head").boundingBox();
-  const bodyBox = await lightbox.locator(".photo-viewer-body").boundingBox();
-  const mediaBox = await media.boundingBox();
-  expect(headBox).not.toBeNull();
-  expect(bodyBox).not.toBeNull();
-  expect(mediaBox).not.toBeNull();
-  expect(mediaBox.width).toBeGreaterThan(240);
-  expect(mediaBox.y).toBeGreaterThanOrEqual(headBox.y + headBox.height - 1);
-  expect(mediaBox.y + mediaBox.height).toBeLessThanOrEqual(bodyBox.y + bodyBox.height + 1);
-  const bodyCenterX = bodyBox.x + bodyBox.width / 2;
-  const mediaCenterX = mediaBox.x + mediaBox.width / 2;
-  const bodyCenterY = bodyBox.y + bodyBox.height / 2;
-  const mediaCenterY = mediaBox.y + mediaBox.height / 2;
-  expect(Math.abs(mediaCenterX - bodyCenterX)).toBeLessThanOrEqual(3);
-  expect(Math.abs(mediaCenterY - bodyCenterY)).toBeLessThanOrEqual(3);
-}

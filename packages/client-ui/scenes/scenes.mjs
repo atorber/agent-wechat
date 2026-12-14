@@ -30,11 +30,12 @@ import { contactDetailsScenes } from "./contact-details-scenes.mjs";
 import { contactScenes } from "./contact-scenes.mjs";
 import { downloadScenes } from "./download-scenes.mjs";
 import { fileUploadScenes } from "./file-upload-scenes.mjs";
+import { redPacketScenes } from "./red-packet-scenes.mjs";
 import { groupExtrasScenes } from "./group-extras-scenes.mjs";
 import { foldScenes } from "./fold-scenes.mjs";
 import { favoritesScenes } from "./favorites-scenes.mjs";
 import { momentsScenes } from "./moments-scenes.mjs";
-import { FIXED_TIME, expectDirectHeaderLayout, row, standardWorld, viewports } from "./shared.mjs";
+import { FIXED_TIME, assertLightboxCentered, expectDirectHeaderLayout, row, standardWorld, viewports } from "./shared.mjs";
 import { patScenes } from "./pat-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
 
@@ -423,7 +424,7 @@ export const scenes = [
       const tray = page.getByRole("region", { name: "Staged attachments" });
       await expect(tray.getByText("2 attachments")).toBeVisible();
       await expect(tray.getByRole("img", { name: "Staged image" })).toBeVisible();
-      // Settling waits for images, not videos: wait for the first frame to show.
+      // Wait for the staged video's first frame before checking the Original toggle.
       await expect.poll(() => tray.locator("video").evaluate((video) => video.readyState)).toBeGreaterThanOrEqual(2);
       const original = tray.getByRole("checkbox", { name: "Original media quality" });
       await expect(original).not.toBeChecked();
@@ -613,6 +614,13 @@ export const scenes = [
       const viewer = page.getByRole("dialog", { name: "Media viewer" });
       await expect(viewer).toBeVisible();
       await expect(viewer.locator("img").first()).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      const viewer = page.getByRole("dialog", { name: "Media viewer" });
+      const img = viewer.locator(".photo-viewer-body img.media-preview");
+      await expect(img).toBeVisible();
+      await expect.poll(() => img.evaluate((el) => el.complete && el.naturalWidth > 0)).toBe(true);
+      await assertLightboxCentered(viewer, img, expect);
     },
   },
   {
@@ -1357,4 +1365,5 @@ export const scenes = [
   ...patScenes,
   ...contactDetailsScenes,
   ...favoritesScenes,
+  ...redPacketScenes,
 ];

@@ -1,6 +1,6 @@
 import { ACCOUNT } from "./accounts.mjs";
 import { ARTICLE_TITLE, serveArticlePictures } from "./article-scenes.mjs";
-import { standardWorld } from "./shared.mjs";
+import { assertLightboxCentered, expectVideoStarted, standardWorld } from "./shared.mjs";
 
 async function favoritesWorld(sim) {
   return sim.snapshot("favorites", async () => {
@@ -241,6 +241,7 @@ export const favoritesScenes = [
       await waitForLoadedImages(page, "dialog.photo-viewer .photo-viewer-body img.media-preview", 1, expect);
       await expect(viewer.locator(".photo-thumbnails")).toHaveCount(0);
       await expect(viewer.locator(".photo-previous, .photo-next")).toHaveCount(0);
+      await assertLightboxCentered(viewer, viewer.locator(".photo-viewer-body img.media-preview"), expect);
     },
   },
   {
@@ -339,8 +340,7 @@ export const favoritesScenes = [
 
       await playOverlay.tap();
       const videoEl = detail.locator("video.fav-video-player");
-      await expect(videoEl).toBeVisible();
-      await expect(videoEl).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
+      await expectVideoStarted(videoEl, expect);
       await expect(detail.locator(".fav-video-foot").getByRole("button", { name: "Full screen" })).toBeVisible();
       await expect(detail.locator(".fav-video-foot").getByRole("button", { name: "Download" })).toBeVisible();
     },
@@ -374,8 +374,7 @@ export const favoritesScenes = [
       await expect(lightbox.locator(".photo-thumbnails")).toHaveCount(0);
       await expect(lightbox.locator(".photo-previous, .photo-next")).toHaveCount(0);
       const videoEl = lightbox.locator("video.moments-lightbox-video");
-      await expect(videoEl).toBeVisible();
-      await expect(videoEl).toHaveAttribute("src", /^(blob:|https?:\/\/|\/)/);
+      await expectVideoStarted(videoEl, expect);
       await page.keyboard.press("Escape");
       await expect(lightbox).toBeHidden();
       await page.evaluate(() => {
