@@ -712,7 +712,7 @@ pub(crate) const ROUTES: &[Route] = &[
         response: Body::Type("NativeMessagePage"),
         status: 200,
         sdk: &[("response", "NativePage<NativeMessage>")],
-        summary: "List the saved messages of one chat, newest first.",
+        summary: "List the saved messages of one chat, newest first. A page ending inside a media group may include up to 100 extra items to finish the group.",
     },
     Route {
         method: "GET",
@@ -809,8 +809,8 @@ pub(crate) const ROUTES: &[Route] = &[
         query: Body::None,
         response: Body::Untyped,
         status: 202,
-        sdk: &[("request", "NativeTextSendRequest|ShareSendRequest|ContactCardSendRequest|MediaSendRequest|StickerSendRequest|GroupNoteSendRequest|PatSendRequest"), ("response", "NativeSendIntent|MediaJob")],
-        summary: "Send text, a share card, a contact card, staged media, a stable sticker reference, a Group Note entry or a pat. The body shape follows its kind; the same Idempotency-Key returns the original send.",
+        sdk: &[("request", "NativeTextSendRequest|ShareSendRequest|ContactCardSendRequest|MediaSendRequest|MediaBatchSendRequest|StickerSendRequest|GroupNoteSendRequest|PatSendRequest"), ("response", "NativeSendIntent|MediaJob")],
+        summary: "Send text, a share card, a contact card, staged media, a batch of staged images and videos, a stable sticker reference, a Group Note entry or a pat. The body shape follows its kind; the same Idempotency-Key returns the original send.",
     },
     Route {
         method: "GET",
@@ -1115,6 +1115,23 @@ pub(crate) const ROUTES: &[Route] = &[
         status: 202,
         sdk: &[("response", "NativeOperation")],
         summary: "Fold a chat into \"Minimized Groups\" or take it out. Only a muted chat can be folded (`fold_requires_mute`), and folding a pinned chat also unpins it. Repeating it sets the same state, so no Idempotency-Key is needed. A WeCom chat's change is a contact operation (`kind: contact_mutation`) with the same `action` and `targetId`.",
+    },
+    Route {
+        method: "PUT",
+        path: "/v1/accounts/{a}/threads/{id}/typing",
+        id: "setThreadTyping",
+        tag: "threads",
+        scope: Scope::One("send"),
+        idempotency: Idempotency::No,
+        request: Body::Type("TypingSendRequest"),
+        query: Body::None,
+        response: Body::Type("TypingUpdate"),
+        status: 200,
+        sdk: &[
+            ("request", "TypingSendRequest"),
+            ("response", "TypingUpdate"),
+        ],
+        summary: "Send or clear a typing or voice-recording indicator in a 1:1 personal chat. Best-effort; unsupported chat types, missing tickets and offline push sessions return delivered=false. Repeating it sets the same transient state, so no Idempotency-Key is needed.",
     },
     Route {
         method: "GET",

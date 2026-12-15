@@ -4059,6 +4059,109 @@
         ],
         "type": "object"
       },
+      "MediaBatchItem": {
+        "additionalProperties": false,
+        "description": "One image or video of a batch send. Its fields mean the same as in a single media send.",
+        "properties": {
+          "imageQuality": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImageSendQuality"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`original` includes a full-resolution original; `standard`, the default, offers only\ncompressed standard and thumbnail copies. Only valid for images."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MediaKind",
+            "description": "`image` or `video`."
+          },
+          "playSeconds": {
+            "description": "Length of a video in seconds, from 1 to 3600. Optional, because the daemon measures the\nvideo itself.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sourceId": {
+            "description": "ID of the uploaded source to send, as returned by the upload route.",
+            "type": "string"
+          },
+          "standardSourceId": {
+            "description": "ID of an uploaded JPEG to use as the standard-size copy of an image instead of generating\none. Only valid for images.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thumbnailSourceId": {
+            "description": "ID of an uploaded JPEG to use as the thumbnail instead of generating one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "videoQuality": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VideoSendQuality"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How to send a video, `normal` by default or `original`. Only valid for videos."
+          }
+        },
+        "required": [
+          "kind",
+          "sourceId"
+        ],
+        "type": "object"
+      },
+      "MediaBatchSendKind": {
+        "const": "media_batch",
+        "description": "Discriminator for a batch of images and videos on the messages resource.",
+        "type": "string"
+      },
+      "MediaBatchSendRequest": {
+        "additionalProperties": false,
+        "description": "Request to send 2 to 99 uploaded images and videos to one chat. They are sent one after\nanother in the order given, each as its own message. With `asSet`, WeChat shows them together\nas one set. The response is a `send_batch` media job.",
+        "properties": {
+          "asSet": {
+            "description": "Show the items together as one set, as WeChat's option to show photos merged after\nsending does. Needs at least 3 items. False when omitted.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "items": {
+            "description": "The images and videos to send, 2 to 99, in the order they are sent.",
+            "items": {
+              "$ref": "#/components/schemas/MediaBatchItem"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MediaBatchSendKind",
+            "description": "Must be `media_batch`."
+          },
+          "threadId": {
+            "description": "ID of the chat to send to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "threadId",
+          "items"
+        ],
+        "type": "object"
+      },
       "MediaImagePreview": {
         "description": "A separately hashed still image. Its bytes never replace the source asset.",
         "properties": {
@@ -4138,7 +4241,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`send`, `download`, `sticker_prepare`, `sticker_saved`, `sticker_pack`,\n`sticker_acquire` or `sticker_send`.",
+            "description": "`send`, `send_batch`, `download`, `sticker_prepare`, `sticker_saved`, `sticker_pack`,\n`sticker_acquire` or `sticker_send`.",
             "type": "string"
           },
           "phase": {
@@ -4153,7 +4256,7 @@
             ]
           },
           "result": {
-            "description": "Details of the outcome. Its fields depend on the job, and it is null until there is\nsomething to report."
+            "description": "Details of the outcome. Its fields depend on the job, and it is null until there is\nsomething to report. A `send_batch` job reports a `MediaBatchResult`."
           },
           "retryable": {
             "description": "True when the job can be retried.",
@@ -4174,7 +4277,7 @@
             ]
           },
           "state": {
-            "description": "Where the job stands: `queued`, `running`, `available` (operation finished), `accepted`\n(WeChat took the send), `needs_review` (the outcome is unknown, so check before sending\nagain), `cancelled`, `expired`, `unsupported` or `failed`.",
+            "description": "Where the job stands: `queued`, `running`, `available` (operation finished), `accepted`\n(WeChat took the send), `partial` (WeChat took some items of a `send_batch` but not all),\n`needs_review` (the outcome is unknown, so check before sending again), `cancelled`,\n`expired`, `unsupported` or `failed`.",
             "type": "string"
           },
           "threadId": {
@@ -9055,6 +9158,33 @@
         ],
         "type": "object"
       },
+      "NativeMediaGroup": {
+        "description": "A group of photos and videos sent together. Each one is its own message; messages of one group\nshare its `id` and follow each other in the chat.",
+        "properties": {
+          "count": {
+            "description": "How many photos and videos the sender put in the group, or 0 when the message does not say.\nSome of them may not have arrived, or may have been recalled.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "The ID every message of the group shares, as WeChat sent it.",
+            "type": "string"
+          },
+          "type": {
+            "description": "WeChat's type for the group: 1 for photos and videos sent together, or 0 when the message\ndoes not say.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "count",
+          "type"
+        ],
+        "type": "object"
+      },
       "NativeMediaJobRetryRequest": {
         "additionalProperties": false,
         "description": "Options for retrying a media job.",
@@ -9339,6 +9469,17 @@
             "description": "Always an empty list today. Use the message's media routes to list its attachments.",
             "items": true,
             "type": "array"
+          },
+          "mediaGroup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeMediaGroup"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The group of photos and videos this photo or video was sent in, which WeChat shows together\nas one collage. Kept when the message is recalled. Omitted for other messages."
           },
           "mentions": {
             "$ref": "#/components/schemas/NativeMentions",
@@ -12603,6 +12744,104 @@
             "type": "string"
           }
         ]
+      },
+      "TypingDeliveryStatus": {
+        "description": "Outcome of a best-effort typing indicator request.",
+        "oneOf": [
+          {
+            "const": "sent",
+            "description": "The typing frame was written to the active push connection.",
+            "type": "string"
+          },
+          {
+            "const": "unsupported_thread",
+            "description": "WeChat only supports typing indicators on 1:1 personal contacts (not groups, WeCom or system chats).",
+            "type": "string"
+          },
+          {
+            "const": "ticket_unavailable",
+            "description": "No per-contact typing ticket was issued by WeChat for this peer.",
+            "type": "string"
+          },
+          {
+            "const": "disconnected",
+            "description": "The account has no active push long-link connection right now.",
+            "type": "string"
+          }
+        ]
+      },
+      "TypingMode": {
+        "description": "Indicator kind sent to a 1:1 personal contact.",
+        "oneOf": [
+          {
+            "const": "typing",
+            "description": "Text typing indicator (`对方正在输入...` / `Typing...`).",
+            "type": "string"
+          },
+          {
+            "const": "recording",
+            "description": "Voice-recording indicator (`对方正在讲话...` / `Speaking...`).",
+            "type": "string"
+          }
+        ]
+      },
+      "TypingSendRequest": {
+        "additionalProperties": false,
+        "description": "Request body for setting or clearing a thread's typing indicator.",
+        "properties": {
+          "active": {
+            "description": "True to start or refresh the indicator; false to clear it immediately.",
+            "type": "boolean"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TypingMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Indicator kind: `typing` (default) or `recording`."
+          }
+        },
+        "required": [
+          "active"
+        ],
+        "type": "object"
+      },
+      "TypingUpdate": {
+        "description": "Result returned when setting or clearing a thread's typing indicator.",
+        "properties": {
+          "active": {
+            "description": "Whether the request asked to show (`true`) or clear (`false`) the indicator.",
+            "type": "boolean"
+          },
+          "delivered": {
+            "description": "True when the typing frame was submitted to WeChat.",
+            "type": "boolean"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/TypingMode",
+            "description": "Indicator mode that was requested."
+          },
+          "status": {
+            "$ref": "#/components/schemas/TypingDeliveryStatus",
+            "description": "Outcome status explaining delivery or why the request was skipped."
+          },
+          "threadId": {
+            "description": "Target conversation ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "active",
+          "mode",
+          "delivered",
+          "status"
+        ],
+        "type": "object"
       },
       "UpdateAccountRequest": {
         "additionalProperties": false,
@@ -20776,7 +21015,7 @@
             ]
           }
         ],
-        "summary": "Send text, a share card, a contact card, staged media, a stable sticker reference, a Group Note entry or a pat. The body shape follows its kind; the same Idempotency-Key returns the original send.",
+        "summary": "Send text, a share card, a contact card, staged media, a batch of staged images and videos, a stable sticker reference, a Group Note entry or a pat. The body shape follows its kind; the same Idempotency-Key returns the original send.",
         "tags": [
           "messages"
         ],
@@ -20793,6 +21032,9 @@
           },
           {
             "$ref": "#/components/schemas/MediaSendRequest"
+          },
+          {
+            "$ref": "#/components/schemas/MediaBatchSendRequest"
           },
           {
             "$ref": "#/components/schemas/StickerSendRequest"
@@ -22284,6 +22526,80 @@
         ]
       }
     },
+    "/v1/accounts/{a}/threads/{id}/typing": {
+      "put": {
+        "operationId": "setThreadTyping",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Chat ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TypingSendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TypingUpdate"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Send or clear a typing or voice-recording indicator in a 1:1 personal chat. Best-effort; unsupported chat types, missing tickets and offline push sessions return delivered=false. Repeating it sets the same transient state, so no Idempotency-Key is needed.",
+        "tags": [
+          "threads"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/TypingSendRequest"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/TypingUpdate"
+          }
+        ]
+      }
+    },
     "/v1/accounts/{a}/threads/{thread}/messages": {
       "get": {
         "operationId": "listThreadMessages",
@@ -22342,7 +22658,7 @@
             ]
           }
         ],
-        "summary": "List the saved messages of one chat, newest first.",
+        "summary": "List the saved messages of one chat, newest first. A page ending inside a media group may include up to 100 extra items to finish the group.",
         "tags": [
           "messages"
         ],

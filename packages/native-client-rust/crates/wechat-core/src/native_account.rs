@@ -533,6 +533,7 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(download_voice(server_id: u64, length: u32, offset: u32) -> wechat_protocol::VoiceChunk => download_voice_chunk);
     forward!(download_app_attach(request: &wechat_protocol::AppAttachRequest) -> wechat_protocol::AppAttachChunk => download_app_attach_chunk);
     forward!(notify_read(request: &wechat_protocol::SessionReadNotification) -> wechat_protocol::SessionReadReply => notify_read_session);
+    forward!(sync_typing_tickets(synckey: u64, scene: u32) -> wechat_protocol::typing::TypingTicketSyncReply => sync_typing_tickets);
     forward!(notify_moment_notices_read(request: &wechat_protocol::MomentNoticesReadNotification) -> wechat_protocol::SessionReadReply => notify_moment_notices_read);
     forward!(send_share(destination: &str, client_id: &str, created_at: u32, content: &str) -> wechat_protocol::media_send::MediaSendResult => send_share);
     forward!(send_quote(destination: &str, client_id: &str, created_at: u32, content: &str, source: Option<&str>) -> wechat_protocol::media_send::MediaSendResult => send_quote);
@@ -776,6 +777,7 @@ impl crate::upstream::Upstream for BoundUpstream {
         input: crate::upstream::media::MediaSubmission<'_>,
     ) -> Result<wechat_protocol::media_send::MediaSendResult> {
         use crate::upstream::media::MediaBody;
+        let group = input.group;
         mirror(&self.client, state, async |request| match input.body {
             MediaBody::File {
                 upload,
@@ -793,12 +795,18 @@ impl crate::upstream::Upstream for BoundUpstream {
             }
             MediaBody::Image(upload) => {
                 request
-                    .send_image(input.destination, input.client_id, upload)
+                    .send_image_with_group(input.destination, input.client_id, upload, group)
                     .await
             }
             MediaBody::Video { upload, seconds } => {
                 request
-                    .send_video(input.destination, input.client_id, upload, seconds)
+                    .send_video_with_group(
+                        input.destination,
+                        input.client_id,
+                        upload,
+                        seconds,
+                        group,
+                    )
                     .await
             }
             MediaBody::Voice {
@@ -882,6 +890,21 @@ impl crate::upstream::PushConnection for BoundPush {
             self.client.stop()?;
         }
         reply
+    }
+    fn send_typing(
+        &mut self,
+        status: wechat_protocol::typing::TypingStatus,
+        receiver: &str,
+        ticket: &[u8],
+    ) -> Result<()> {
+        let reply = block_on(self.connection.send_typing(status, receiver, ticket));
+        if reply
+            .as_ref()
+            .is_err_and(|error| error.is::<wechat_protocol::AccountPersistenceFailed>())
+        {
+            self.client.stop()?;
+        }
+        reply.map(|_| ())
     }
 }
 

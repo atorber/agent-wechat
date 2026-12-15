@@ -2,9 +2,16 @@
    and Contacts sidebar filters/grouping. */
 
 /* Keep the full Option C1 ContactCard (including primary footer actions) visible on 800px desktop viewports. */
-.contact-detail-dialog {
+dialog.ui-dialog.contact-detail-dialog {
+  width: min(490px, calc(100vw - 32px));
   max-height: min(92vh, 780px);
   padding: 20px 22px;
+}
+@media (max-width: 420px) {
+  dialog.ui-dialog.contact-detail-dialog {
+    padding: 18px;
+    max-height: calc(100dvh - 24px);
+  }
 }
 .contact-detail-dialog > .modal-header {
   margin-bottom: 14px;
@@ -277,39 +284,8 @@
 .contact-switch-row label {
   cursor: pointer;
 }
-.contact-switch-row input[role="switch"] {
-  appearance: none;
-  position: relative;
-  flex-shrink: 0;
-  width: 34px;
-  height: 20px;
-  border-radius: 12px;
-  background: var(--line);
-  cursor: pointer;
-  transition: background 0.15s ease;
-}
-.contact-switch-row input[role="switch"]::before {
-  content: "";
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  left: 3px;
-  top: 3px;
-  border-radius: 50%;
-  background: var(--surface);
-  transition: left 0.15s ease;
-}
-.contact-switch-row input[role="switch"]:checked {
-  background: var(--accent-ink);
-}
-.contact-switch-row input[role="switch"]:checked::before {
-  left: 17px;
-}
-.contact-switch-row input.contact-switch-destructive:checked {
-  background: #b42318;
-}
-.dark .contact-switch-row input.contact-switch-destructive:checked {
-  background: #e05246;
+.contact-switch-row > label {
+  flex: 1;
 }
 
 .contact-block-section {
@@ -510,9 +486,13 @@
   }
 }
 
+@media (pointer: coarse) {
+  .contact-switch-row {
+    min-height: 44px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .contact-switch-row input[role="switch"],
-  .contact-switch-row input[role="switch"]::before,
   .detail-identity-card {
     transition: none;
   }
