@@ -34,6 +34,41 @@ registerHooks({
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = resolve(HERE, "../src");
 const { SettingsDialog } = await import("../src/settings-dialog.tsx");
+const { DesktopWebhookSettings } = await import("../src/settings-webhook.tsx");
+
+test("webhook controls remain available in both desktop settings entry points and retain their actions", async () => {
+  for (const file of ["desktop-ui.tsx", "settings-general-tab.tsx"]) {
+    assert.match(readFileSync(resolve(SRC_ROOT, file), "utf8"), /<DesktopWebhookSettings\s+store=/);
+  }
+  const harness = createSettingsHarness();
+  const toggles = [];
+  let saves = 0;
+  const store = {
+    settings: { webhookEnabled: true, webhookUrl: "https://example.com/old", webhookStatus: "Delivered" },
+    busy: false,
+    webhookUrl: "https://example.com/new",
+    toggleWebhook: (enabled) => toggles.push(enabled),
+    saveWebhook: () => saves++,
+    setWebhookUrl: () => {},
+  };
+  try {
+    await harness.render(createElement(DesktopWebhookSettings, { store }));
+    const toggle = findNodes(harness.doc.body, (node) => node.getAttribute("role") === "switch")[0];
+    assert.ok(toggle);
+    assert.equal(toggle.getAttribute("aria-checked"), "true");
+    assert.ok(findNodes(harness.doc.body, (node) => node.getAttribute("role") === "status" && node.textContent === "Delivered").length);
+    await act(async () => harness.dispatch(toggle, "click"));
+    assert.deepEqual(toggles, [false]);
+    const form = findNodes(harness.doc.body, (node) => node.tagName === "FORM")[0];
+    await act(async () => harness.dispatch(form, "submit"));
+    assert.equal(saves, 1);
+    await harness.render(createElement(DesktopWebhookSettings, { store: { ...store, busy: true } }));
+    await act(async () => harness.dispatch(form, "submit"));
+    assert.equal(saves, 1, "busy settings must not submit twice");
+  } finally {
+    await harness.unmount();
+  }
+});
 
 function walkFiles(dir, exts, out = []) {
   for (const entry of readdirSync(dir)) {
