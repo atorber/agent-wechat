@@ -1,0 +1,148 @@
+---
+title: MCP server
+description: Connect any MCP client — Claude Code, Codex, Cursor, DeepSeek Harness — to the agent-wechat daemon through a standalone stdio server.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The `@agent-wechat/mcp-server` npm package turns the daemon's HTTP API into
+[Model Context Protocol](https://modelcontextprotocol.io) tools over stdio. Any
+MCP client can use it — Claude Code, Codex, Cursor, DeepSeek Harness and other
+agent frameworks. The package is standalone: it depends on nothing else in this
+repository at runtime and couples only to the daemon's [HTTP API](/api/overview/) and
+to the same configuration conventions as the [`wx` CLI](/use/read/).
+
+Before you start you need a running daemon (see [connect your
+account](/start/connect/)) and an API token (see [API
+tokens](/api/tokens/)).
+
+## Tools
+
+| Tool | Token scope | What it does |
+| --- | --- | --- |
+| `wechat_status` | `read` | Daemon connection status and the account list. Never returns the token. |
+| `wechat_push` | `send` | One-way text notification to a chat; can also look up the outcome of an earlier send. |
+
+Create a dedicated least-privilege token for MCP instead of reusing the
+admin token:
+
+```bash
+wx tokens create my-mcp --accounts ACCOUNT_ID --scopes read --scopes send
+```
+
+`wechat_status` works with `read` alone; `wechat_push` needs `send`. With
+several accounts connected, pass `--account` (or `AGENT_WECHAT_ACCOUNT`) to
+pick one — otherwise `wechat_push` reports `no_account` until you do, while
+`wechat_status` still lists every account.
+
+## Configuration
+
+Configuration precedence: command line > environment > `client.toml`, the same
+file the `wx` CLI reads.
+
+| Item | CLI | Environment |
+| --- | --- | --- |
+| Daemon URL | `--url` | `AGENT_WECHAT_URL` |
+| Server entry | `--server <name>` | `AGENT_WECHAT_SERVER` |
+| Token | `--token-file <path>` | `AGENT_WECHAT_TOKEN_FILE`, then `AGENT_WECHAT_TOKEN` |
+| Account | `--account <id>` | `AGENT_WECHAT_ACCOUNT` |
+| Push allowlist (optional) | `--allow <id>` (repeatable) | `AGENT_WECHAT_MCP_ALLOW` (comma-separated) |
+
+`client.toml` lives at `$XDG_CONFIG_HOME/agent-wechat/client.toml` (default
+`~/.config/agent-wechat/client.toml`); `AGENT_WECHAT_CONFIG` selects an
+explicit path. Plain HTTP is restricted to loopback hosts, and startup fails
+closed when no token can be resolved.
+
+<Aside title="Token safety">
+- Prefer `--token-file` or `AGENT_WECHAT_TOKEN_FILE` over `AGENT_WECHAT_TOKEN`
+  so the secret never appears in the client's command line or config export.
+- The server never logs the token and never returns it through a tool result.
+</Aside>
+
+## Run
+
+Smoke-test the server from a terminal — `--help` prints every flag, and the
+process speaks MCP JSON-RPC on stdin/stdout:
+
+```bash
+npx -y @agent-wechat/mcp-server --token-file ~/.config/agent-wechat/api-token
+```
+
+Wire it into your MCP client with the same command; the snippets below differ
+only in configuration format.
+
+### Claude Code
+
+```json
+{
+  "mcpServers": {
+    "agent-wechat": {
+      "command": "npx",
+      "args": ["-y", "@agent-wechat/mcp-server"],
+      "env": { "AGENT_WECHAT_TOKEN_FILE": "/srv/agent-wechat/api-token" }
+    }
+  }
+}
+```
+
+### Codex
+
+In `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.agent-wechat]
+command = "npx"
+args = ["-y", "@agent-wechat/mcp-server"]
+env = { "AGENT_WECHAT_TOKEN_FILE" = "/srv/agent-wechat/api-token" }
+```
+
+### DeepSeek Harness
+
+With the `dsh-mcp-manager` plugin:
+
+```yaml
+- insert:
+    - id: agent-wechat
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: agent-wechat
+        transport: stdio
+        command: npx
+        args: ["-y", "@agent-wechat/mcp-server"]
+        env:
+          AGENT_WECHAT_TOKEN_FILE: /srv/agent-wechat/api-token
+```
+
+Tools appear to the model as `mcp__agent-wechat__wechat_status` and
+`mcp__agent-wechat__wechat_push`.
+
+## Push delivery
+
+`wechat_push` posts your text to the daemon's send API and then reports the
+outcome:
+
+- **Allowlist (optional).** When `--allow` (repeatable) or
+  `AGENT_WECHAT_MCP_ALLOW` is configured, sends are restricted to those
+  targets (exact match). With no allowlist entry, sends to any target are
+  allowed — set one when the MCP client is not fully trusted.
+- **At-most-once.** A send is posted exactly once with an idempotency key
+  (default `mcp:<uuid>`, custom via `key`). The server never retries with a
+  different key: a duplicate WeChat message is worse than an ambiguous
+  outcome.
+- **Readback.** After posting, the server polls the send by key until it
+  reaches a terminal state (`accepted` / `failed` / `needs_review` /
+  `cancelled`) or the readback budget (`--readback-timeout`, default 20
+  seconds) expires.
+
+A send that has not settled is reported with `pending: true` and its
+idempotency key. Look it up later with
+`{ "action": "status", "key": "..." }` — never resend on `pending`.
+
+<Aside title="Good to know">
+- `needs_review` means unknown, not failed: WeChat may still have accepted the
+  message. Look it up by key before doing anything else.
+- `wechat_push` sends text only. For attachments use the [HTTP API](/api/overview/)
+  or the CLI.
+- Every client sharing the token shares the same WeChat account set: the
+  daemon is one login per account, not one per client.
+</Aside>

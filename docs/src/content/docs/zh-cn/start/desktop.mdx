@@ -1,7 +1,7 @@
 ---
 title: 桌面应用
 description: 下载桌面应用，扫描二维码登录，并发送第一条消息。
-sourceHash: "245dc00992eb"
+sourceHash: "f79df6e7dee8"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -36,6 +36,11 @@ import { Aside } from '@astrojs/starlight/components';
 应用的 **设置** 中还有 **安装 wx**，以及 **为其他设备开启 HTTPS 访问**，可让其他机器访问此 Hub（参见[从其他机器访问](/start/remote/)）。
 
 消息通知和通知声音可在[设置](/use/settings/#notifications)中调整。
+
+## 消息 Webhook \{#message-webhook}
+
+在 **设置 → 桌面设置** 中先保存 `http://` 或 `https://` 地址，再打开 **消息 Webhook**。AgentWechat 运行期间，每条新的实时入站消息都会以 JSON（`type: "message.committed"` 加上消息正文）POST 到该地址。投递失败会短暂重试，并在设置中显示状态。该功能与系统通知互相独立，即使关闭通知也仍然有效。详见[设置](/use/settings/#message-webhook)。
+
 
 <Aside title="注意事项">
 - 选择 **此设备** 期间，本地 Hub 会一直运行，窗口关闭到托盘或菜单栏时也是如此。退出 AgentWechat（或应用崩溃）时，以及选择了其他 Hub 时，它会停止，除非开启了 **设置 → 保持此设备的 Hub 运行**。如果之前的会话留下了仍在运行的 Hub，应用会提供 **停止遗留的 Hub**，它只会停止使用此应用数据和访问密钥的 Hub。

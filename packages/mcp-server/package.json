@@ -1,0 +1,45 @@
+{
+  "name": "@agent-wechat/mcp-server",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Standalone MCP stdio server for the agent-wechat daemon — status and push tools for any MCP client; couples only to the daemon HTTP API v1",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/atorber/agent-wechat.git",
+    "directory": "packages/mcp-server"
+  },
+  "bin": {
+    "agent-wechat-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/cli.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/cli.js",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types test/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "smol-toml": "1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "esbuild": "0.27.2",
+    "typescript": "5.9.3"
+  }
+}

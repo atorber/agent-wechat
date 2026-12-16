@@ -36,6 +36,11 @@ The app's **Settings** also has **Install wx**, and **HTTPS access for other dev
 
 Message notifications and notification sound are set in [Settings](/use/settings/#notifications).
 
+## Message webhook
+
+In **Settings → Desktop settings**, save an `http://` or `https://` URL, then turn on **Message webhook**. While AgentWechat is running, each new live incoming message is POSTed there as JSON (`type: "message.committed"` plus the message). Delivery retries briefly on failure and shows status in Settings. This is separate from OS notifications and keeps working when notifications are off. See [Settings](/use/settings/#message-webhook).
+
+
 <Aside title="Good to know">
 - The local hub runs while **This device** is selected, including when the window is closed to the tray or menu bar. It stops when you quit AgentWechat (or if the app crashes), and while another hub is selected unless **Settings → Keep this device’s hub running** is on. If a hub is left running from an earlier session, the app offers **Stop leftover hub**, which stops only a hub that uses this app's data and access key.
 - If the local hub stops or crashes while the app is open, it stays stopped instead of restarting silently. Chat shows a **Troubleshoot** link while **This device** is selected, and **Settings → Troubleshoot** shows its status and lets you start, restart or stop it.

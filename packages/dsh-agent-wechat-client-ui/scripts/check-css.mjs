@@ -1,0 +1,13 @@
+import { readFileSync } from 'node:fs';
+const s = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
+const m = s.match(/meta:\(\)=>({stylesheets:{.*?}})\)}/s);
+const start = s.indexOf('stylesheets:{"');
+const cssStart = s.indexOf('{text:()=>"', start);
+const cssEnd = s.indexOf('"}})})', cssStart);
+let css;
+if (cssStart >= 0 && cssEnd > cssStart) css = JSON.parse('"' + s.slice(cssStart + 11, cssEnd + 1).replace(/"$/, '') + '"');
+console.log('css extracted length:', css?.length);
+const bodyRules = css.match(/body\s*\{[^}]*\}/g) || [];
+bodyRules.forEach((r, i) => console.log(`body#${i}:`, r.replace(/\s+/g, ' ')));
+const rootRules = css.match(/#root\s*\{[^}]*\}/g) || [];
+rootRules.forEach((r, i) => console.log(`#root#${i}:`, r.replace(/\s+/g, ' ')));

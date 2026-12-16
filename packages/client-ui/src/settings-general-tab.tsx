@@ -16,6 +16,7 @@ import { richText, t } from "./i18n.ts";
 import { Switch } from "./primitives/switch.tsx";
 import { translateNotificationStatus, type DesktopSettingsStore } from "./settings-desktop-store.ts";
 import { DOCS_CONNECT_WX_URL } from "./support-prompt.ts";
+import { DesktopWebhookSettings } from "./settings-webhook.tsx";
 import { SupportSettingsLinks } from "./support-prompt.tsx";
 import { Icon, LanguageSelect } from "./ui.tsx";
 
@@ -234,6 +235,7 @@ export function SettingsGeneralTab({
                 onChange={desktopStore.toggleNotificationSound}
               />
             </div>
+            <DesktopWebhookSettings store={desktopStore} />
             <div className="setting settings-row-cli">
               <span>
                 <strong>{t("desktopUi.commandLineTool")}</strong>
