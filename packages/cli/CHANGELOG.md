@@ -1,5 +1,15 @@
 # @agent-wechat/cli
 
+## 4.10.0
+
+### Minor Changes
+
+- [#1309](https://github.com/thisnick/agent-wechat/pull/1309) [`cecfe4b`](https://github.com/thisnick/agent-wechat/commit/cecfe4b6da18466ddea66cc65394fa7d574af468) Thanks [@thisnick](https://github.com/thisnick)! - Add full personal profile management across `wechat-protocol`, `wechat-media`, `wechat-profile`, `wechat-core`, the HTTP API (`/v1/accounts/{account}/profile*`), the TypeScript SDK, the `wx me` CLI, and the client UI (unified **Me** hub and upgraded **My Moments** self album): view and edit nickname, gender, region, What's Up signature, Tickle suffix, own profile photo, Moments cover, and personal QR code (read and reset).
+
+### Patch Changes
+
+- [`2bad565`](https://github.com/thisnick/agent-wechat/commit/2bad56596edc2d2201e072b16d05c1b42c1e446c) Thanks [@thisnick](https://github.com/thisnick)! - Add a repository skill for agents using the native CLI, with account and recipient selection, file-host distinctions, and existing-job recovery. Include an optional argument-preserving Bash helper and offline package tests.
+
 ## 4.9.0
 
 ### Minor Changes

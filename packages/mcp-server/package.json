@@ -1,6 +1,6 @@
 {
   "name": "@agent-wechat/mcp-server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Standalone MCP stdio server for the agent-wechat daemon — status and push tools for any MCP client; couples only to the daemon HTTP API v1",
   "license": "MIT",
