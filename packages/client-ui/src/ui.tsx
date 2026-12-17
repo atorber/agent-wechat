@@ -1,4 +1,5 @@
 import {
+  ArrowLeftRight,
   ArrowUpRight,
   AtSign,
   Bell,
@@ -55,6 +56,8 @@ import {
   SlidersHorizontal,
   Smile,
   Sun,
+  Trash2,
+  User,
   UserPlus,
   Users,
   Video,
@@ -130,6 +133,8 @@ export const LUCIDE_ICONS = {
   minimize: Minimize2,
   pip: PictureInPicture2,
   "user-plus": UserPlus,
+  user: User,
+  "switch-account": ArrowLeftRight,
   sliders: SlidersHorizontal,
   "message-square": MessageSquare,
   eye: Eye,
@@ -140,6 +145,8 @@ export const LUCIDE_ICONS = {
   folder: Folder,
   "folder-output": FolderOutput,
   bookmark: Bookmark,
+  trash: Trash2,
+  external: ArrowUpRight,
 } as const satisfies Record<string, LucideIcon>;
 
 export type IconName = keyof typeof LUCIDE_ICONS | "moments";
@@ -272,7 +279,7 @@ function AppIllustration() {
           AW
         </text>
         <text x="53" y="52" fill="#e6e7e1" fontSize="10" fontWeight="550">
-          {t("ui.chats")}
+          {t("main.messages")}
         </text>
         <path d="M145 45v9m-4-4h8" stroke="#a3a5a0" />
         <path d="M164 31v251" stroke="#ffffff0c" />

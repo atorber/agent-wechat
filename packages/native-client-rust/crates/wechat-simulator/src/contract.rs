@@ -147,6 +147,29 @@ pub enum Request {
         session: Session,
         room: String,
     },
+    OwnProfile {
+        session: Session,
+    },
+    OwnProfileOplog {
+        session: Session,
+        ops: Vec<wechat_protocol::own_profile::OwnProfileOplog>,
+    },
+    UploadOwnAvatar {
+        session: Session,
+        jpeg_bytes: Vec<u8>,
+    },
+    OwnQrCode {
+        session: Session,
+        style: wechat_protocol::own_profile::OwnQrCodeStyle,
+        reset: bool,
+    },
+    DownloadOwnCover {
+        session: Session,
+    },
+    UploadOwnCover {
+        session: Session,
+        cover_bytes: Vec<u8>,
+    },
     Room {
         session: Session,
         room: String,
@@ -205,6 +228,12 @@ impl Request {
             Self::ContactMutation { .. } => "contact_mutation",
             Self::GroupDetail { .. } => "group_detail",
             Self::GroupQrCode { .. } => "group_qr_code",
+            Self::OwnProfile { .. } => "own_profile",
+            Self::OwnProfileOplog { .. } => "own_profile_oplog",
+            Self::UploadOwnAvatar { .. } => "upload_own_avatar",
+            Self::OwnQrCode { .. } => "own_qr_code",
+            Self::DownloadOwnCover { .. } => "download_own_cover",
+            Self::UploadOwnCover { .. } => "upload_own_cover",
             Self::Room { .. } => "room",
             Self::Moments { request, .. } => request.op(),
             Self::Favorites { request, .. } => request.op(),
@@ -585,6 +614,12 @@ pub enum Control {
         /// The contact sending into a group conversation, as for `Inbound`.
         #[serde(default)]
         sender: Option<String>,
+        /// Optional server ID of an earlier message this photo, voice, video or sticker replies to.
+        #[serde(default)]
+        reply_to: Option<String>,
+        /// Deliver as a phone-originated outgoing message from this account.
+        #[serde(default)]
+        self_sent: bool,
     },
     /// Deliver a group of photos and videos sharing one `<extcommoninfo><groupinfo>`
     /// so the hub projects them together as one media set.
@@ -603,6 +638,9 @@ pub enum Control {
         count: Option<u32>,
         #[serde(default)]
         self_sent: bool,
+        /// Optional server ID of an earlier message the first item replies to.
+        #[serde(default)]
+        reply_to: Option<String>,
     },
     /// Deliver an incoming recall control (`<sysmsg type="revokemsg">`) targeting `server_id`.
     RecallMessage {

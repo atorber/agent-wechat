@@ -103,11 +103,12 @@ pub enum VideoSendQuality {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ImageSendQuality {
-    /// Offer a compressed standard copy and thumbnail without an original.
+    /// Send only a standard copy and thumbnail, as the official clients send a photo without
+    /// "Full Image". No original is uploaded.
     #[default]
     Standard,
-    /// Send a JPEG source unchanged as the original copy, or convert another format to JPEG at
-    /// its full resolution.
+    /// Also send the original: a JPEG or PNG source unchanged, or another format converted to a
+    /// JPEG at its full resolution.
     Original,
 }
 /// Request to send an uploaded file, image, video or voice note. Upload the bytes first, then send
@@ -142,6 +143,21 @@ pub struct MediaSendRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub image_quality: Option<ImageSendQuality>,
+    /// Reply to an earlier saved message in the same chat. Valid for image, video and voice sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub quote: Option<crate::QuoteSendReference>,
+}
+impl MediaSendRequest {
+    /// The request as a job plan seals it. `quote` is left out because this type rejects unknown
+    /// fields, so a daemon without reply sending can still read the plan, whose `media_quote`
+    /// carries the reply.
+    pub(crate) fn sealed(&self) -> Self {
+        Self {
+            quote: None,
+            ..self.clone()
+        }
+    }
 }
 /// A separately hashed still image. Its bytes never replace the source asset.
 #[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]

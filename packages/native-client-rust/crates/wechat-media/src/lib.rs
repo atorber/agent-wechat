@@ -9,10 +9,12 @@
 pub mod channels;
 mod image;
 pub mod isaac64;
+mod profile_image;
 #[cfg(not(target_arch = "wasm32"))]
 mod sticker_archive;
 #[cfg(not(target_arch = "wasm32"))]
 mod sticker_export;
+mod sticker_png;
 #[cfg(not(target_arch = "wasm32"))]
 mod sticker_video;
 mod stickers;
@@ -21,12 +23,16 @@ mod wxgf;
 mod wxgf_container;
 
 pub use image::ImageInspection;
+pub use profile_image::{
+    prepare_avatar_image, prepare_moments_cover_image, PreparedMomentsCover, PreparedProfileImage,
+    MAX_AVATAR_EDGE, MAX_COVER_EDGE, MAX_COVER_THUMB_EDGE, MAX_PROFILE_IMAGE_INPUT_BYTES,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sticker_archive::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sticker_export::*;
 #[cfg(not(target_arch = "wasm32"))]
-pub use sticker_video::{prepare_sticker, prepare_sticker_file};
+pub use sticker_video::{prepare_sticker, prepare_sticker_file, prepare_sticker_file_keeping_png};
 pub use stickers::*;
 pub use video::{inspect_video_container, inspect_video_reader};
 #[cfg(not(target_arch = "wasm32"))]

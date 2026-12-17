@@ -16,14 +16,12 @@ import { ensureNativeHost } from "./native-host.ts";
 import { NATIVE_CATCH_UP_LIMIT, NATIVE_CATCH_UP_WINDOW_MS, NativeConsumerState } from "./native-consumer-state.ts";
 import { invalidateNativePreparedInputs, nativeDispatchManifest, nativeSourceMessageSid, trackNativePreparedInput } from "./native-prepared-boundary.ts";
 import { nativeRecallInfo, type NativeRecallObservation } from "./native-recall-state.ts";
-import { submitNativeText } from "./native-send.ts";
 import { createNativeReplyTyping, isOpenClawTypingDisabled } from "./native-typing.ts";
+import { deliverNativeReplyPayload } from "./outbound-media.ts";
 import { nativePayloadMediaOptions } from "./outbound-options.ts";
-import { validateWeChatMentionSend } from "./outbound-mentions.ts";
-import { nativeReplyMessageId, nativeReplyReference, parseWeChatReplyTo, validateWeChatReplySend } from "./outbound-reply.ts";
-import { sameEmbeddedQuote } from "./native-quote.ts";
+import { lostMediaReplyAttribution, quotedContentServerId, sameEmbeddedQuote } from "./native-quote.ts";
 import { sameNativeSummary } from "./native-summary.ts";
-import { prepareNativeAttachment, sendNativeAttachment } from "./native-media.ts";
+import { prepareNativeAttachment } from "./native-media.ts";
 import { buildNativeContext, nativeGroupHistoryLimit, prepareNativeHistory, transcribeNativeAttachment } from "./native-history.ts";
 import { getWeChatRuntime } from "./runtime.ts";
 import { NON_TRIGGER_APP_SUBTYPES, nativeTriggerEligible, nativeWasMentioned } from "./native-trigger.ts";
@@ -216,7 +214,8 @@ async function recheckNativeInput(client: NativeWeChatClient, state: NativeConsu
       invalidateNativePreparedInputs(message.accountId, affected);
       throw new NativeInputInvalidated();
     }
-    if (!quote || !sameEmbeddedQuote(message.quote, quote)) throw Error("Native embedded quote changed; delivery held for review");
+    if (quote ? !sameEmbeddedQuote(message.quote, quote) : !lostMediaReplyAttribution(message, current))
+      throw Error("Native embedded quote changed; delivery held for review");
   }
   if (message.type === 48 && (current.type !== 48 || current.body !== message.body || JSON.stringify(current.location) !== JSON.stringify(message.location))) {
     throw Error("Native location changed; delivery held for review");
@@ -452,7 +451,9 @@ async function dispatchNativeMessageInput(params: NativeDispatchParams, revision
   state.beginDispatch(message.id, dispatchManifest, {
     revision,
     boundary: contextual ? { createdAt: message.createdAt } : undefined,
-    inputServerIds: [message.quote?.serverId, ...admitted.flatMap((item) => [item.serverId, item.quote?.serverId])].filter((id): id is string => !!id),
+    inputServerIds: [quotedContentServerId(message), ...admitted.flatMap((item) => [item.serverId, quotedContentServerId(item)])].filter(
+      (id): id is string => !!id,
+    ),
   });
   const callback =
     readPolicy !== "on_inbound" &&
@@ -487,35 +488,17 @@ async function dispatchNativeMessageInput(params: NativeDispatchParams, revision
         deliver: async (payload: any) => {
           params.signal?.throwIfAborted();
           if (state.get(message.id)?.invalidatedByRecall) return;
-          await beforeSend();
-          const options = nativePayloadMediaOptions(payload);
-          const replyToId = parseWeChatReplyTo(payload.replyToId);
-          validateWeChatMentionSend(options.mentions, { ...payload, ...options, to: message.threadId });
-          validateWeChatReplySend(replyToId, { ...payload, ...options });
-          const original = replyToId ? await client.message(account.native!.accountId, nativeReplyMessageId(replyToId, account.native!.accountId)) : undefined;
-          if (original?.recall) throw new Error("WeChat reply target was recalled");
-          const quote = replyToId && original ? nativeReplyReference(original, account.native!.accountId, message.threadId, replyToId) : undefined;
-          const urls: string[] = payload.mediaUrls?.length ? payload.mediaUrls : payload.mediaUrl ? [payload.mediaUrl] : [];
-          if (urls.length > 16) throw new Error("Native reply media count exceeds its bound");
-          if (payload.audioAsVoice && !urls.length) throw new Error("Native voice reply requires an audio attachment");
-          for (const url of urls) {
-            const key = createHash("sha256").update(`${dispatchManifest.messageSid}\0${delivery++}`).digest("hex");
-            await sendNativeAttachment(
-              client,
-              account,
-              message.threadId,
-              url,
-              payload.audioAsVoice === true,
-              key,
-              replyTyping.wrapAttachmentBeforeSend(beforeSend, payload.audioAsVoice === true),
-            );
-          }
-          if (payload.text) {
-            await beforeSend();
-            const key = createHash("sha256").update(`${dispatchManifest.messageSid}\0${delivery++}`).digest("hex");
-            await submitNativeText(client, account.native!.accountId, message.threadId, payload.text, key, { mentions: options.mentions, quote });
-          }
-          if (urls.length || payload.text) params.onDelivered?.();
+          const delivered = await deliverNativeReplyPayload({
+            client,
+            account,
+            threadId: message.threadId,
+            payload,
+            options: nativePayloadMediaOptions(payload),
+            nextKey: () => createHash("sha256").update(`${dispatchManifest.messageSid}\0${delivery++}`).digest("hex"),
+            beforeSend,
+            beforeAttachmentSend: (voice) => replyTyping.wrapAttachmentBeforeSend(beforeSend, voice),
+          });
+          if (delivered) params.onDelivered?.();
         },
         onError: () => {
           failed = true;

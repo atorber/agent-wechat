@@ -1,7 +1,7 @@
 ---
 title: 管理“我的表情”
 description: 通过 OpenClaw 准备工作区媒体、预览表情并管理“我的表情”。
-sourceHash: "c7789bb5a92f"
+sourceHash: "d6b6c235eee6"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -40,7 +40,7 @@ import { Aside } from '@astrojs/starlight/components';
    {"action":"add","preparationId":"PREPARATION_ID","idempotencyKey":"clip-save-1"}
    ```
 
-   准备本身不会保存或发送任何内容。
+   准备本身不会保存或发送任何内容。静态 PNG 会保持为 PNG，除非它会超过 1 MiB；其他图片会转换为 GIF，动态 PNG 会被拒绝。要下载已准备好的表情，请传入其 `preparationId`，以及扩展名与 `original.contentType` 一致的 `output`：`.png` 或 `.gif`。
 
 5. 通过消息 ID 保存别人发给你的表情：
 
@@ -68,7 +68,7 @@ import { Aside } from '@astrojs/starlight/components';
 {"action":"sticker","channel":"agent-wechat","target":"CONTACT_ID","stickerId":["STICKER_ID"]}
 ```
 
-这会返回一个 Daemon 任务，而不是送达回执。如果结果不确定，请先用同一个 `idempotencyKey` 检查，再决定是否重新发送。
+添加 `"replyTo":"STORED_MESSAGE_ID"` 可以把表情作为对同一聊天中某条已保存消息的回复发送。这会返回一个 Daemon 任务，而不是送达回执。如果结果不确定，请先用同一个 `idempotencyKey` 检查，再决定是否重新发送。
 
 <Aside title="补充说明">
 - “我的表情”是单一的集合。你不能重命名表情或建立文件夹，官方表情包也不在这个工具的范围内。

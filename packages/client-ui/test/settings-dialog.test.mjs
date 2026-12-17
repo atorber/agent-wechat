@@ -8,6 +8,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import ts from "typescript";
 import { SKIP_PREVIEW_STORAGE_KEY } from "../src/calls/call-preferences.ts";
+import { CHAT_FONT_SIZE_STORAGE_KEY, setChatFontSize } from "../src/chat-font-size.ts";
 import { ensureFakeDom } from "./fixtures/react-dom-harness.mjs";
 
 registerHooks({
@@ -34,6 +35,7 @@ registerHooks({
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = resolve(HERE, "../src");
 const { SettingsDialog } = await import("../src/settings-dialog.tsx");
+const { HubAccessKeyCard, LocalHubTroubleshootBlock } = await import("../src/settings-local-daemon-card.tsx");
 const { DesktopWebhookSettings } = await import("../src/settings-webhook.tsx");
 
 test("webhook controls remain available in both desktop settings entry points and retain their actions", async () => {
@@ -460,7 +462,11 @@ test("SettingsDialog opens Accounts tab pre-selected to any hub account and lets
     assert.equal(accountButtons[0].getAttribute("aria-pressed"), "false");
     assert.equal(accountButtons[1].getAttribute("aria-pressed"), "true");
     assert.ok(dialog.textContent.includes("Remove profile"), "signed-out selected account must expose Remove profile");
-    assert.ok(dialog.textContent.includes("Local temporary cache"));
+    assert.ok(dialog.textContent.includes("Local cache"));
+    assert.equal(findNodes(dialog, (node) => node.getAttribute("class")?.includes("settings-group-scope")).length, 0);
+    assert.equal(findNodes(dialog, (node) => node.getAttribute("class")?.includes("settings-rail-context")).length, 0);
+    assert.ok(dialog.textContent.includes("Changes the account name used by the CLI and API"));
+    assert.ok(dialog.textContent.includes("Runs on this hub."));
 
     // Clicking the first account switches the detail view to Lin Wei (signed in).
     await act(async () => {
@@ -619,23 +625,234 @@ test("AccountSettings clears onSignOutPending when unmounted mid-sign-out", asyn
   }
 });
 
-test("Guardrail: ProfileDialog is retired, CLI tool lives in General, and settings-dialog.css covers [open], dark, narrow, coarse, and reduced motion", () => {
+test("HubAccessKeyCard renders documentation link and LocalHubTroubleshootBlock shows Status when healthy and Troubleshoot when unhealthy", async () => {
+  const harness = createSettingsHarness();
+  const baseStore = {
+    settings: { localPort: 6174 },
+    localPort: 6174,
+    localStatus: { state: "running", reason: null, leftover: false, portInUseByOther: false },
+    hasLocal: true,
+    showTroubleshootNotice: false,
+    showReport: false,
+    busy: false,
+    cancelling: false,
+    hubAction: null,
+    revealedKeyFor: () => null,
+    toggleRevealKey: () => {},
+    copyKey: () => {},
+    exportKey: () => {},
+    restartLocal: async () => {},
+    stopLocal: async () => {},
+    cancelStart: async () => {},
+    stopLeftover: async () => {},
+  };
+  try {
+    await harness.render(
+      createElement("div", null, [
+        createElement(HubAccessKeyCard, {
+          key: "key",
+          credentialId: "remote-1",
+          title: "Access key",
+          helpText: "The API token this app uses to authenticate with this hub.",
+          docsUrl: "https://thisnick.github.io/agent-wechat/api/tokens/",
+          docsLabel: "Token docs",
+          desktopStore: baseStore,
+        }),
+        createElement(LocalHubTroubleshootBlock, {
+          key: "healthy",
+          desktopStore: baseStore,
+          supportIssueUrl: "https://github.com/thisnick/agent-wechat/issues/new",
+          className: "settings-local-troubleshoot",
+        }),
+      ]),
+    );
+    const links = findNodes(harness.doc.body, (node) => node.tagName === "A");
+    assert.equal(links.length, 1);
+    assert.equal(links[0].getAttribute("href"), "https://thisnick.github.io/agent-wechat/api/tokens/");
+    assert.ok(links[0].textContent.includes("Token docs"));
+    const healthyBlock = findNodes(harness.doc.body, (node) => node.getAttribute("class")?.includes("settings-local-troubleshoot"))[0];
+    assert.ok(healthyBlock);
+    assert.ok(healthyBlock.textContent.includes("Status"));
+    assert.ok(!healthyBlock.textContent.includes("Troubleshoot"));
+
+    const crashedStore = {
+      ...baseStore,
+      localStatus: { state: "crashed", reason: "signal 9", leftover: false, portInUseByOther: false },
+      showTroubleshootNotice: true,
+      showReport: true,
+    };
+    await harness.render(
+      createElement(LocalHubTroubleshootBlock, {
+        desktopStore: crashedStore,
+        supportIssueUrl: "https://github.com/thisnick/agent-wechat/issues/new",
+        className: "settings-local-troubleshoot",
+      }),
+    );
+    const crashedBlock = findNodes(harness.doc.body, (node) => node.getAttribute("class")?.includes("settings-local-troubleshoot"))[0];
+    assert.ok(crashedBlock);
+    assert.ok(crashedBlock.textContent.includes("Troubleshoot"));
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test("SettingsDialog General Display renders Chat font size slider, updates storage, shows fallback without live chat, and peeks when a chat is behind", async () => {
+  const harness = createSettingsHarness();
+  const prevAdd = globalThis.addEventListener;
+  const prevRemove = globalThis.removeEventListener;
+  const windowListeners = new Map();
+  globalThis.addEventListener = (type, fn) => {
+    const list = windowListeners.get(type) ?? [];
+    list.push(fn);
+    windowListeners.set(type, list);
+  };
+  globalThis.removeEventListener = (type, fn) => {
+    const list = windowListeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  };
+  const reactProps = (node) => node[Object.keys(node).find((key) => key.startsWith("__reactProps$"))];
+  try {
+    setChatFontSize("default");
+    await harness.render(createElement(SettingsDialog, makeSettingsProps({ canPeekChat: false }).props));
+    const dialog = harness.findDialog();
+
+    const slider = findNodes(dialog, (node) => node.tagName === "INPUT" && (node.type === "range" || node.getAttribute("type") === "range"))[0];
+    assert.ok(slider, "General -> Display must render a range slider for Chat font size");
+    assert.equal(slider.getAttribute("aria-valuetext"), "Default (13px)");
+    assert.equal(
+      findNodes(dialog, (node) => node.getAttribute("class")?.includes("font-size-fallback-preview")).length,
+      1,
+      "must show minimal fallback sample bubble when no live chat is behind Settings",
+    );
+    assert.equal(
+      findNodes(dialog, (node) => node.tagName === "BUTTON" && node.textContent.trim() === "Reset").length,
+      0,
+      "Reset button stays hidden at Default",
+    );
+
+    // Without a live chat behind, pointerdown must not enter peek-through mode.
+    await act(async () => {
+      reactProps(slider).onPointerDown({ isPrimary: true, pointerType: "mouse", button: 0 });
+    });
+    assert.ok(!dialog.getAttribute("class")?.includes("ui-dialog--peeking"));
+
+    // Clicking a step stop updates font size, persists to storage, and reveals Reset.
+    const largeStop = findNodes(dialog, (node) => node.tagName === "BUTTON" && node.getAttribute("aria-label") === "Large (16px)")[0];
+    assert.ok(largeStop, "slider must expose clickable Large (16px) stop");
+    await act(async () => {
+      harness.dispatch(largeStop, "click");
+    });
+    assert.equal(slider.getAttribute("aria-valuetext"), "Large (16px)");
+    assert.equal(harness.storageMap.get(CHAT_FONT_SIZE_STORAGE_KEY), "large");
+
+    let sliderFocused = false;
+    slider.focus = () => {
+      sliderFocused = true;
+    };
+    const resetBtn = findNodes(dialog, (node) => node.tagName === "BUTTON" && node.textContent.trim() === "Reset")[0];
+    assert.ok(resetBtn, "non-default font size must reveal Reset button");
+    await act(async () => {
+      harness.dispatch(resetBtn, "click");
+    });
+    assert.equal(slider.getAttribute("aria-valuetext"), "Default (13px)");
+    assert.equal(harness.storageMap.has(CHAT_FONT_SIZE_STORAGE_KEY), false);
+    assert.equal(sliderFocused, true, "Reset must move keyboard focus back to the slider");
+
+    // With a live chat visible behind Settings, fallback disappears and drag toggles peek-through.
+    await harness.render(createElement(SettingsDialog, makeSettingsProps({ canPeekChat: true }).props));
+    assert.equal(
+      findNodes(dialog, (node) => node.getAttribute("class")?.includes("font-size-fallback-preview")).length,
+      0,
+      "must omit fallback sample when live chat can be peeked behind Settings",
+    );
+
+    // Right-click or non-primary pointers must not enter peek-through mode.
+    await act(async () => {
+      reactProps(slider).onPointerDown({ isPrimary: true, pointerType: "mouse", button: 2 });
+      reactProps(slider).onPointerDown({ isPrimary: false, pointerType: "touch", button: 0 });
+    });
+    assert.ok(!dialog.getAttribute("class")?.includes("ui-dialog--peeking"), "right-click and secondary touches must not peek");
+
+    await act(async () => {
+      reactProps(slider).onPointerDown({ isPrimary: true, pointerType: "mouse", button: 0 });
+    });
+    assert.ok(dialog.getAttribute("class")?.includes("ui-dialog--peeking"), "primary pointerdown on slider must yield Settings dialog");
+
+    // Non-primary pointerup must not end the active drag peek.
+    await act(async () => {
+      for (const fn of [...(windowListeners.get("pointerup") ?? [])]) fn({ isPrimary: false });
+    });
+    assert.ok(dialog.getAttribute("class")?.includes("ui-dialog--peeking"));
+
+    await act(async () => {
+      for (const fn of [...(windowListeners.get("pointerup") ?? [])]) fn({ isPrimary: true });
+    });
+    assert.ok(!dialog.getAttribute("class")?.includes("ui-dialog--peeking"), "primary pointerup must restore Settings dialog");
+
+    // Tabbing outside the font-size control cancels an active pulse peek immediately.
+    await act(async () => {
+      harness.dispatch(largeStop, "click");
+    });
+    assert.ok(dialog.getAttribute("class")?.includes("ui-dialog--peeking"), "stop click enters pulse peek");
+    // Blurring to another control inside font-size-setting keeps the pulse peek alive.
+    await act(async () => {
+      reactProps(largeStop).onBlur({ relatedTarget: slider });
+    });
+    assert.ok(dialog.getAttribute("class")?.includes("ui-dialog--peeking"), "moving focus within font-size-setting keeps pulse peek");
+    await act(async () => {
+      reactProps(slider).onBlur({ relatedTarget: dialog });
+    });
+    assert.ok(!dialog.getAttribute("class")?.includes("ui-dialog--peeking"), "blurring out of font-size-setting cancels pulse peek");
+  } finally {
+    if (prevAdd === undefined) delete globalThis.addEventListener;
+    else globalThis.addEventListener = prevAdd;
+    if (prevRemove === undefined) delete globalThis.removeEventListener;
+    else globalThis.removeEventListener = prevRemove;
+    setChatFontSize("default");
+    await harness.unmount();
+  }
+});
+
+test("Guardrail: ProfileDialog is retired, CLI tool lives in General, settings alignment/copy invariants hold across stylesheets and components", () => {
   for (const file of walkFiles(SRC_ROOT, [".ts", ".tsx", ".css"])) {
     const rel = relative(SRC_ROOT, file).replaceAll("\\", "/");
     const content = readFileSync(file, "utf8");
     assert.doesNotMatch(content, /\bProfileDialog\b/, `${rel} must not reintroduce ProfileDialog`);
     assert.doesNotMatch(content, /\.profile-dialog\b/, `${rel} must not reintroduce .profile-dialog styles`);
+    assert.doesNotMatch(content, /wx config server add\b/, `${rel} must use plural "wx config servers add"`);
   }
 
   const generalSrc = readFileSync(resolve(SRC_ROOT, "settings-general-tab.tsx"), "utf8");
   const hubsSrc = readFileSync(resolve(SRC_ROOT, "settings-hubs-tab.tsx"), "utf8");
+  const accountSrc = readFileSync(resolve(SRC_ROOT, "account-settings.tsx"), "utf8");
+  const notificationsSrc = readFileSync(resolve(SRC_ROOT, "account-notifications.tsx"), "utf8");
+  const updatesSrc = readFileSync(resolve(SRC_ROOT, "desktop-updates.tsx"), "utf8");
   assert.match(generalSrc, /desktopUi\.commandLineTool/);
+  assert.match(generalSrc, /wx config servers add/);
+  assert.match(generalSrc, /DOCS_CONNECT_WX_URL/);
   assert.doesNotMatch(hubsSrc, /desktopUi\.commandLineTool/);
+  assert.match(hubsSrc, /settings-hub-actions/);
+  assert.match(hubsSrc, /settings-hub-action-spacer/);
+  assert.match(hubsSrc, /icon="trash"/);
+  assert.doesNotMatch(accountSrc, /className="danger-text"/);
+  assert.match(notificationsSrc, /<strong>\{t\("accountNotifications\.messageNotifications"\)\}<\/strong>/);
+  assert.match(updatesSrc, /<strong>\{t\("desktopUpdates\.appUpdates"\)\}<\/strong>/);
+
+  for (const src of [generalSrc, hubsSrc, accountSrc]) {
+    assert.doesNotMatch(src, /settings-group-scope/, "settings section headers must not render right-hand scope clutter");
+  }
 
   const css = readFileSync(resolve(SRC_ROOT, "settings-dialog.css"), "utf8");
+  const sectionsCss = readFileSync(resolve(SRC_ROOT, "settings-sections.css"), "utf8");
   assert.match(css, /dialog\.ui-dialog\.settings-dialog\[open\]/);
+  assert.match(css, /\.settings-dialog\s+\.settings-card\s+\.setting\s*>\s*select\s*\{[^}]*\bwidth:\s*200px;[^}]*\bmax-width:\s*100%;/);
+  assert.match(css, /\.dark\s+\.settings-inline-doc-link:hover/);
   assert.match(css, /\.dark\s+\.settings-/);
   assert.match(css, /@media \(max-width:\s*720px\)/);
   assert.match(css, /@media \(pointer:\s*coarse\)/);
   assert.match(css, /@media \(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(sectionsCss, /\.settings-selectable-actions\.settings-hub-actions\s*\{[^}]*display:\s*grid;/);
+  assert.match(sectionsCss, /\.settings-dialog\s+\.settings-hub-forget-btn\.icon-btn\s*\{[^}]*padding:\s*0;/);
 });

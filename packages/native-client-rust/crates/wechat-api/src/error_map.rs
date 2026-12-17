@@ -12,11 +12,77 @@
 //! match a string that is not a declared code. `error_map_recorded.rs` lists
 //! what every declared code maps to.
 
-use axum::http::StatusCode;
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::{json, Map};
+
+/// HTTP error response returned by daemon API handlers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) upstream_status: Option<u16>,
+}
+
+impl ApiError {
+    pub(crate) const fn new(status: StatusCode, code: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            reason: None,
+            upstream_status: None,
+        }
+    }
+
+    pub(crate) fn article_unavailable(error: wechat_core::ArticleUnavailable) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            code: wechat_error::codes::ARTICLE_UNAVAILABLE.as_str(),
+            reason: Some(error.reason().as_str()),
+            upstream_status: error.upstream_status(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = Map::new();
+        body.insert("code".into(), json!(self.code));
+        if let Some(reason) = self.reason {
+            body.insert("reason".into(), json!(reason));
+        }
+        if let Some(upstream_status) = self.upstream_status {
+            body.insert("upstreamStatus".into(), json!(upstream_status));
+        }
+        (self.status, Json(json!({ "error": body }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        if let Some(unavailable) = error.downcast_ref::<wechat_core::ArticleUnavailable>() {
+            return Self::article_unavailable(*unavailable);
+        }
+        let (status, code) = classify(&error);
+        if code == wechat_error::codes::ARTICLE_UNAVAILABLE.as_str() {
+            if let Some(unavailable) = wechat_core::ArticleUnavailable::find(&error) {
+                return Self::article_unavailable(unavailable);
+            }
+        }
+        Self::new(status, code)
+    }
+}
 
 #[cfg(test)]
 #[path = "error_map_recorded.rs"]
 mod recorded;
+#[cfg(test)]
+#[path = "error_map_recorded_tail.rs"]
+mod recorded_tail;
 
 /// The error's own message is exactly this code.
 const BY_MESSAGE: &[(&str, StatusCode)] = &[
@@ -29,6 +95,14 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("contact_card_avatar_unavailable", StatusCode::NOT_FOUND),
     ("contact_discovery_rejected", StatusCode::BAD_GATEWAY),
     ("group_qr_code_unavailable", StatusCode::BAD_GATEWAY),
+    ("no_own_profile_change", StatusCode::BAD_REQUEST),
+    ("own_avatar_not_set", StatusCode::NOT_FOUND),
+    ("own_avatar_upload_failed", StatusCode::BAD_GATEWAY),
+    ("own_cover_not_set", StatusCode::NOT_FOUND),
+    ("own_cover_upload_failed", StatusCode::BAD_GATEWAY),
+    ("own_profile_unavailable", StatusCode::BAD_GATEWAY),
+    ("own_profile_update_rejected", StatusCode::BAD_GATEWAY),
+    ("own_qr_code_unavailable", StatusCode::BAD_GATEWAY),
     ("contact_flags_unresolved", StatusCode::CONFLICT),
     ("contact_identity_mismatch", StatusCode::CONFLICT),
     ("contact_label_id_invalid", StatusCode::BAD_REQUEST),
@@ -84,6 +158,7 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("forward_not_found", StatusCode::NOT_FOUND),
     ("forward_payload_too_large", StatusCode::PAYLOAD_TOO_LARGE),
     ("forward_source_thread_mismatch", StatusCode::BAD_REQUEST),
+    ("gender_cannot_be_cleared", StatusCode::BAD_REQUEST),
     ("group_note_send_pending", StatusCode::CONFLICT),
     ("group_note_unavailable", StatusCode::NOT_FOUND),
     ("image_size_limit", StatusCode::PAYLOAD_TOO_LARGE),
@@ -103,6 +178,8 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("invalid_moment_cover_url", StatusCode::BAD_REQUEST),
     ("invalid_moment_post", StatusCode::BAD_REQUEST),
     ("invalid_moments_request", StatusCode::BAD_REQUEST),
+    ("invalid_own_profile_field", StatusCode::BAD_REQUEST),
+    ("invalid_own_profile_image", StatusCode::BAD_REQUEST),
     ("invalid_pat_request", StatusCode::BAD_REQUEST),
     ("invalid_recipient_reference", StatusCode::BAD_REQUEST),
     ("invalid_sticker_download", StatusCode::BAD_REQUEST),
@@ -203,6 +280,7 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("invalid_quote_reference", StatusCode::BAD_REQUEST),
     ("invalid_quote_request", StatusCode::BAD_REQUEST),
     ("mentions_require_group", StatusCode::BAD_REQUEST),
+    ("unsupported_quote_send_kind", StatusCode::BAD_REQUEST),
     ("unsupported_quote_type", StatusCode::BAD_REQUEST),
     ("contact_snapshot_unavailable", StatusCode::CONFLICT),
     ("group_contact_unavailable", StatusCode::CONFLICT),
@@ -630,21 +708,25 @@ mod tests {
     /// is checked raised on its own, not below a message or another code.
     #[test]
     fn every_declared_code_has_its_recorded_status() {
-        use super::recorded::RECORDED;
+        let recorded_rows: Vec<_> = super::recorded::RECORDED
+            .iter()
+            .chain(super::recorded_tail::RECORDED.iter())
+            .copied()
+            .collect();
         let declared: Vec<_> = wechat_error::codes::ALL
             .iter()
             .map(|(_, code)| *code)
             .collect();
-        let recorded: Vec<_> = RECORDED.iter().map(|(code, _, _)| *code).collect();
+        let recorded: Vec<_> = recorded_rows.iter().map(|(code, _, _)| *code).collect();
         assert_eq!(
             declared, recorded,
-            "error_map_recorded.rs must list every code in order"
+            "error_map_recorded.rs + error_map_recorded_tail.rs must list every code in order"
         );
-        for (code, status, public) in RECORDED {
-            let (got_status, got_public) = classify(&anyhow!(*code));
+        for (code, status, public) in recorded_rows {
+            let (got_status, got_public) = classify(&anyhow!(code));
             assert_eq!(
                 (got_status.as_u16(), got_public),
-                (*status, *public),
+                (status, public),
                 "{code}"
             );
             // A code raised as a plain message, as the published crates do, maps the same.
@@ -655,5 +737,53 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn article_unavailable_serializes_factual_reason_and_optional_upstream_status() {
+        use axum::body::to_bytes;
+        use wechat_core::{ArticleUnavailable, ArticleUnavailableReason as Reason};
+
+        let http_err = ApiError::from(anyhow::Error::new(ArticleUnavailable::http_status(404)));
+        let response = http_err.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "error": {
+                    "code": "article_unavailable",
+                    "reason": "http_status",
+                    "upstreamStatus": 404,
+                }
+            })
+        );
+
+        let wrapped = anyhow::Error::new(ArticleUnavailable::new(Reason::Timeout))
+            .context(wechat_error::codes::ARTICLE_UNAVAILABLE);
+        let timeout_err = ApiError::from(wrapped);
+        let response = timeout_err.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "error": {
+                    "code": "article_unavailable",
+                    "reason": "timeout",
+                }
+            })
+        );
+        assert!(body["error"].get("upstreamStatus").is_none());
+
+        // Plain errors without a structured reason keep the minimal `{"error":{"code":...}}` body.
+        let plain = ApiError::from(anyhow!(wechat_error::codes::ARTICLE_UNAVAILABLE));
+        let response = plain.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({ "error": { "code": "article_unavailable" } }));
     }
 }

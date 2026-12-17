@@ -1,7 +1,7 @@
 ---
 title: 发送消息
 description: 发送文本、引用回复、@ 提醒和链接卡片，收款或退还转账，撤回你发出的消息，以及在朋友圈中发表、点赞或评论。
-sourceHash: "5e9ef64d9df6"
+sourceHash: "dd7406f0421d"
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -34,28 +34,67 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 </TabItem>
 </Tabs>
 
+## 显示输入状态 \{#show-typing-status}
+
+在 1:1 个人聊天中，你可以在编写回复或录制语音时显示 **正在输入…**（`typing`）或 **正在说话…**（`recording`）。桌面应用会在你输入时自动发送该状态，并在你停顿、清空草稿或切换聊天时将其清除。
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx chats typing CHAT_ID
+wx chats typing CHAT_ID --mode recording
+wx chats typing CHAT_ID --stop
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"active": true, "mode": "typing"}' \
+  "$WX/accounts/$ACCOUNT/threads/CHAT_ID/typing"
+```
+
+令牌需要 `send` 权限范围，无需 `Idempotency-Key`。编写时每隔几秒刷新一次；如需提前清除，请发送 `{"active": false}`。
+
+</TabItem>
+</Tabs>
+
+<Aside title="使用提示">
+- **仅限 1:1 个人聊天。** 微信不会为群聊、企业微信聊天、公众号或内置系统聊天签发输入状态凭证；对这些聊天的请求会返回 `delivered: false` 和 `status: "unsupported_thread"`。
+- **尽力而为。** 如果账号正在重新连接，或没有该联系人的凭证，请求仍会返回 HTTP `200` 和 `delivered: false`，因此绝不会阻塞消息发送。
+- **仅发出。** 微信只会把输入状态投递到手机客户端，不会投递到桌面会话，因此他人的输入状态不会显示。
+</Aside>
+
 ## 引用消息 \{#quote-a-message}
 
 <Tabs syncKey="client">
 <TabItem label="CLI">
 
-1. 复制你要回复的消息的 `id` 和 `serverId`：
+1. 复制你要回复的消息的 `id`、`serverId` 或两者：
 
    ```bash
    wx messages list CHAT_ID --json
    ```
 
-2. 使用两个引用参数发送回复：
+2. 使用 `--quote-message-id`、`--quote-server-id` 或两者发送回复（两者同时提供时会校验已保存的消息是否仍然具有该服务器 ID）。适用于 `--text`、`--image`、`--video`、`--voice` 以及多项照片/视频发送：
 
    ```bash
    wx messages send CHAT_ID --text "Agreed" \
      --quote-message-id MESSAGE_ID --quote-server-id SERVER_ID --detach
+   wx messages send CHAT_ID --image ./photo.jpg \
+     --quote-message-id MESSAGE_ID --quote-server-id SERVER_ID --wait 3600
+   wx messages send CHAT_ID --voice ./note.wav \
+     --quote-message-id MESSAGE_ID --quote-server-id SERVER_ID --wait 300
    ```
+
+   表情使用 `wx stickers send` 的相同参数。发送多张照片或视频时，或音频超过 60 秒被拆分为多条语音时，只有第一项会带上回复。
 
 </TabItem>
 <TabItem label="HTTP API">
 
-从 `GET /threads/{id}/messages` 中复制 `id` 和 `serverId`，然后放入 `quote` 对象中一起发送：
+从 `GET /threads/{id}/messages` 中复制 `id`、`serverId` 或两者，然后在 `text`、`image`、`video`、`voice`、`media_batch` 或 `sticker` 发送的 `quote` 对象中传入 `messageId`、`serverId` 或两者（两者同时提供时会进行交叉校验）：
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -65,12 +104,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   "$WX/accounts/$ACCOUNT/sends"
 ```
 
-令牌需要 `read` 和 `send` 权限范围。
+令牌需要 `read` 和 `send` 权限范围。文件和其他发送类型不能携带 `quote`（会以 `unsupported_quote_send_kind` 失败）。在 `media_batch` 中，或音频超过 60 秒被拆分为多条语音时，只有第一项会带上回复。
 
 </TabItem>
 </Tabs>
 
-被引用的原消息必须保存在同一个聊天中。缺失、已撤回或不匹配的原消息会被拒绝。以下类型的消息可以被引用：
+被引用的原消息必须保存在同一个聊天中。缺失、已撤回或不匹配的原消息会被拒绝。对于文字回复，以下原消息类型可以被引用（照片、视频、语音和表情的回复可以指向聊天中任何已保存的非系统消息）：
 
 | 原消息 | 能否被引用 |
 | --- | --- |

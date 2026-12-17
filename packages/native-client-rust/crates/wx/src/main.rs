@@ -37,6 +37,7 @@ mod feedback;
 mod job_commands;
 use job_commands::{MediaJobAction, MediaJobsCommand, OperationAction};
 mod login;
+mod me_cli;
 mod messages_send_args;
 mod moments_cli;
 mod outcome;
@@ -266,6 +267,11 @@ enum Command {
         /// Continue from the next-page cursor of the previous result.
         #[arg(long)]
         cursor: Option<String>,
+    },
+    /// Read and edit your account's personal profile, avatar, Moments cover, and QR code.
+    Me {
+        #[command(subcommand)]
+        command: Option<me_cli::MeCommand>,
     },
     /// Read the Moments feed, albums, posts and notices, save their photos and
     /// videos, like or comment on posts, and post and delete your own posts.
@@ -1542,13 +1548,7 @@ impl Remote {
                 let retry = self.response_with_revision(method, older, body, key, left, revision);
                 return Box::pin(retry).await;
             }
-            let error_code = error["error"]["code"].as_str().unwrap_or("request_failed");
-            let exit = outcome::daemon_failure_exit(code.as_u16(), error_code);
-            return Err(failure(
-                exit,
-                error_code,
-                &format!("daemon request failed ({code}): {error_code}"),
-            ));
+            return Err(outcome::daemon_failure(code, &error));
         }
         Ok(response)
     }
@@ -1569,28 +1569,6 @@ impl Remote {
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         self.request(reqwest::Method::POST, path, Some(body), None)
             .await
-    }
-    async fn upload(&self, bytes: Vec<u8>, name: &str) -> Result<Value> {
-        let part = reqwest::multipart::Part::bytes(bytes)
-            .file_name(name.to_string())
-            .mime_str("application/octet-stream")?;
-        let response = self
-            .http
-            .post(self.base.join(&self.path("uploads")?)?)
-            .bearer_auth(self.bearer_token())
-            .timeout(Duration::from_secs(3600))
-            .multipart(reqwest::multipart::Form::new().part("file", part))
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let value: Value = response.json().await.unwrap_or(Value::Null);
-            bail!(
-                "upload failed({status}): {}",
-                value["error"]["code"].as_str().unwrap_or("request_failed")
-            );
-        }
-        Ok(response.json().await?)
     }
 }
 fn encode(s: &str) -> String {
@@ -1674,7 +1652,7 @@ async fn run(cli: Cli) -> Result<()> {
     let mut count_send = matches!(
         &cli.command,
         Command::Stickers {
-            command: stickers_cli::StickerCommand::Send { .. }
+            command: stickers_cli::StickerCommand::Send(_)
         }
     );
     let attached_login = matches!(
@@ -1768,6 +1746,10 @@ async fn serve(
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid profile format key"))?;
         options = options.profile_format_key(key);
+    }
+    if let Some(seconds) = config.session_renewal_seconds {
+        let interval = (seconds > 0).then(|| std::time::Duration::from_secs(seconds));
+        options = options.session_renewal(interval);
     }
     if let Some(address) = config.network_listen {
         let certificate = private_input(config.tls_cert_file.as_deref().unwrap(), 64 * 1024)?;

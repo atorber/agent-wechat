@@ -49,7 +49,7 @@ async fn recall_message(
         .filter(|value| *value > 0)
         .is_none_or(|value| value.to_string() != input.server_id)
     {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_recall_server_id",
         ));
@@ -151,6 +151,9 @@ async fn capabilities(
             "quotedTextSend": true,
             "quotedTextSendScopes": ["read", "send"],
             "quotedTextSendLiveValidated": false,
+            // Covers quoted image, video, voice, media_batch, and sticker sends.
+            "quotedMediaSend": true,
+            "quotedMediaSendScopes": ["read", "send"],
             "mediaUploadMaxBytes": wechat_core::MediaKind::Image.max_source_bytes(),
             "mediaSendMaxBytes": {
                 "file": wechat_core::MediaKind::Image.max_source_bytes(),
@@ -200,6 +203,9 @@ async fn capabilities(
         "quotedTextSend": true,
         "quotedTextSendScopes": ["read", "send"],
         "quotedTextSendLiveValidated": false,
+        // Covers quoted image, video, voice, media_batch, and sticker sends.
+        "quotedMediaSend": true,
+        "quotedMediaSendScopes": ["read", "send"],
         "mediaUploadMaxBytes": wechat_core::MAX_SOURCE_BYTES,
         "mediaSendMaxBytes": media_send_max_bytes(),
         "mediaKinds": ["image", "file", "video", "voice"],
@@ -275,7 +281,10 @@ async fn forget(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     c.require(Some(&a), "login")?;
     if !input.confirm {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "confirmation_required"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required",
+        ));
     }
     let key = idempotency_key(&headers)?;
     let op = app.core.forget_credentials(&a, key).await?;
@@ -300,7 +309,10 @@ async fn send_by_key(
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "send")?;
     if q.key.is_empty() || q.key.len() > 200 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_idempotency_key"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+        ));
     }
     let result = match app.core.store.send_by_key(&a, &q.key) {
         Ok(send) => serde_json::to_value(send),
@@ -382,7 +394,7 @@ async fn refresh_avatar(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     c.require(Some(&a), "media")?;
     let input = RefreshAvatarRequest::from_body(&body)
-        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_avatar_request"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_avatar_request"))?;
     // Starting a metadata operation needs the read scope as well.
     c.require(Some(&a), "read")?;
     started(
@@ -433,6 +445,8 @@ mod tests {
         assert_eq!(body["quotedTextSend"], true);
         assert_eq!(body["quotedTextSendScopes"], json!(["read", "send"]));
         assert_eq!(body["quotedTextSendLiveValidated"], false);
+        assert_eq!(body["quotedMediaSend"], true);
+        assert_eq!(body["quotedMediaSendScopes"], json!(["read", "send"]));
         assert_eq!(body["textMentions"], true);
         assert_eq!(body["inlineTextMentions"], true);
         assert_eq!(body["mediaSendMaxBytes"]["file"], 536_870_912);

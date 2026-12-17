@@ -71,6 +71,7 @@ payloads! {
     "MomentMediaQuery" => crate::moments::MomentMediaQuery,
     "MomentPage" => wechat_core::MomentPage,
     "MessageArticle" => wechat_core::MessageArticle,
+    "ArticleUnavailableReason" => wechat_core::ArticleUnavailableReason,
     "Moment" => wechat_core::Moment,
     "MomentNoticesQuery" => crate::moments::MomentNoticesQuery,
     "MomentNoticePage" => wechat_core::MomentNoticePage,
@@ -80,6 +81,11 @@ payloads! {
     "MomentPostRequest" => wechat_core::MomentPostRequest,
     "MomentPostJob" => wechat_store::MomentPostJob,
     "MomentDeletion" => wechat_core::MomentDeletion,
+    "OwnProfileQuery" => crate::own_profile::OwnProfileQuery,
+    "OwnCoverUploadQuery" => crate::own_profile::OwnCoverUploadQuery,
+    "OwnQrCodeQuery" => crate::own_profile::OwnQrCodeQuery,
+    "OwnProfileView" => wechat_core::OwnProfileView,
+    "OwnProfilePatchInput" => wechat_core::OwnProfilePatchInput,
     "CustomSticker" => wechat_core::CustomSticker,
     "CustomStickerList" => wechat_core::CustomStickerList,
     "StickerPreparationRequest" => wechat_core::StickerPreparationRequest,
@@ -448,6 +454,10 @@ fn request_body(components: &Components, route: &Route) -> Option<Value> {
                 }},
             }}}),
         ),
+        Body::Bytes(mime) => (
+            true,
+            json!({*mime: {"schema": {"type": "string", "format": "binary"}}}),
+        ),
         other => panic!(
             "{} cannot be a request body: {}",
             route.path,
@@ -607,6 +617,10 @@ const TAGS: &[(&str, &str)] = &[
         "moments",
         "Moments: the feed, albums, posts, their photos and videos, notices, likes and comments.",
     ),
+    (
+        "profile",
+        "Logged-in account personal profile: profile fields, own avatar, Moments cover and personal QR code.",
+    ),
     ("system", "Daemon health, status and shutdown."),
     ("threads", "Chats, read state and chat settings."),
     (
@@ -626,6 +640,11 @@ fn openapi() -> Value {
             components.add(direction, name, &payload_schema(name, direction));
         }
     }
+    components.add(
+        Direction::Server,
+        "ArticleUnavailableReason",
+        &payload_schema("ArticleUnavailableReason", Direction::Server),
+    );
     let mut schemas = components.schemas("#/components/schemas/");
     for schema in schemas.values_mut() {
         collapse_single_alternatives(schema);
@@ -639,7 +658,11 @@ fn openapi() -> Value {
             "properties": {"error": {
                 "type": "object",
                 "required": ["code"],
-                "properties": {"code": {"type": "string", "description": "A stable, machine-readable error code."}},
+                "properties": {
+                    "code": {"type": "string", "description": "A stable, machine-readable error code."},
+                    "reason": {"type": "string", "description": "Optional machine-readable factual reason narrowing `code`, such as an `ArticleUnavailableReason` for `article_unavailable`."},
+                    "upstreamStatus": {"type": "integer", "minimum": 100, "maximum": 599, "description": "Optional upstream HTTP status code when the failure was a non-success HTTP response (set for `article_unavailable` with `reason: \"http_status\"`)."},
+                },
             }},
         }),
     );

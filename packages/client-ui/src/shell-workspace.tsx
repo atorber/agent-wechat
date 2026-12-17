@@ -6,6 +6,7 @@ import type { CallController } from "./calls/call-controller.ts";
 import { ChatBanners } from "./chat-banners.tsx";
 import { ChatComposer } from "./chat-composer.tsx";
 import { ChatHeader } from "./chat-header.tsx";
+import { canQuoteMediaCapability, canQuoteTextCapability } from "./composer-reply.ts";
 import type { Connection } from "./connection.ts";
 import type { ContactCardDraft } from "./contact-card-helpers.ts";
 import type { StickerDraft } from "./stickers.tsx";
@@ -19,6 +20,7 @@ import { FavoritesWorkspace } from "./favorites/favorites-workspace.tsx";
 import type { FavoritesState } from "./favorites/use-favorites.ts";
 import { ForwardContext } from "./forward-context.ts";
 import { t } from "./i18n.ts";
+import { MeWorkspace } from "./me/me-workspace.tsx";
 import type { MentionToken } from "./mentions.ts";
 import type { useMessageSelection } from "./message-selection.ts";
 import { MomentsWorkspace } from "./moments/moments-workspace.tsx";
@@ -196,6 +198,10 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
     openMessageSenderCard,
   } = props;
 
+  if (view.name === "me" && state.account) {
+    return <MeWorkspace connection={connection} state={state} account={account} here={here} />;
+  }
+
   if (view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail") {
     return (
       <MomentsWorkspace
@@ -283,7 +289,7 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
       <ConversationNavigation key={`${state.account}:${state.selected}`} session={session} closeSearch={() => setInChat("")}>
         <ReplyContext.Provider
           value={{
-            enabled: active && state.capabilities.quotedTextSend === true,
+            enabled: active && (canQuoteTextCapability(state.capabilities) || canQuoteMediaCapability(state.capabilities)),
             reply(message) {
               if (message.accountId !== state.account || message.threadId !== state.selected || !canReply(message)) return;
               pendingQuote.current = undefined;

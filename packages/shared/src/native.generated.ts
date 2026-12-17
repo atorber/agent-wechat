@@ -46,7 +46,7 @@ id: string,
  */
 sourceId: string,
 /**
- * Verified original GIF output, available through the normal media endpoint.
+ * Verified original PNG or GIF output, available through the normal media endpoint.
  */
 original: MediaAsset,
 /**
@@ -66,11 +66,11 @@ width: number,
  */
 height: number,
 /**
- * Sum of retained GIF delays in milliseconds.
+ * Sum of retained frame delays in milliseconds, zero for a static PNG.
  */
 durationMs: number,
 /**
- * Applied transformations, empty when original GIF bytes were retained.
+ * Applied transformations, empty when original PNG or GIF bytes were retained.
  */
 transformations: Array<string>,
 /**
@@ -289,7 +289,11 @@ threadId: string,
 /**
  * Stable source selection, revalidated before submission.
  */
-source: StickerSendSource, };
+source: StickerSendSource,
+/**
+ * Reply to an earlier saved message in the same chat.
+ */
+quote?: QuoteSendReference, };
 export type GroupNoteSendRequest = { "kind": "group_note",
 /**
  * ID of the group.
@@ -683,6 +687,112 @@ text?: string,
  * Ordered text and media blocks for the note (at most 30 media attachments).
  */
 blocks?: Array<FavoriteNoteBlock>, };
+export type OwnProfileGender = "unspecified" | "male" | "female";
+export type OwnProfileRegion = {
+/**
+ * Country code or label (empty when unset).
+ */
+country: string,
+/**
+ * Province or state (empty when unset).
+ */
+province: string,
+/**
+ * City (empty when unset).
+ */
+city: string, };
+export type OwnProfileCover = {
+/**
+ * True when the account has a custom Moments cover image available to read.
+ */
+available: boolean,
+/**
+ * WeChat `SnsObject` ID of the cover as a decimal string, when present.
+ */
+objectId: string | null,
+/**
+ * Vertical cover crop offset scaled by 10,000 (0 = centered).
+ */
+offset: number,
+/**
+ * Stable revision hash that changes whenever the cover image changes.
+ */
+revision: string | null, };
+export type OwnProfileView = {
+/**
+ * Local daemon account ID.
+ */
+accountId: string,
+/**
+ * WeChat internal username (`wxid_...`).
+ */
+username: string,
+/**
+ * Custom WeChat ID, null when unset. Changing WeChat ID requires the mobile app.
+ */
+alias: string | null,
+/**
+ * Display nickname.
+ */
+nickname: string,
+/**
+ * Account gender (`unspecified`, `male`, or `female`).
+ */
+gender: OwnProfileGender,
+/**
+ * Account region (`country`, `province`, `city`).
+ */
+region: OwnProfileRegion,
+/**
+ * Personal signature / "What's Up" text (empty when unset).
+ */
+signature: string,
+/**
+ * Pat / "Tickle" suffix text (empty when unset).
+ */
+patSuffix: string,
+/**
+ * Server pat-suffix version counter.
+ */
+patSuffixVersion: number,
+/**
+ * True when an avatar image is available at `/v1/accounts/{a}/profile/avatar`.
+ */
+avatarAvailable: boolean,
+/**
+ * Stable revision hash that changes when the avatar changes, for cache busting.
+ */
+avatarRevision: string | null,
+/**
+ * Moments cover availability and revision metadata.
+ */
+cover: OwnProfileCover,
+/**
+ * RFC 3339 timestamp of the last live `getprofile` sync, when known.
+ */
+syncedAt: string | null, };
+export type OwnProfilePatchInput = {
+/**
+ * New display nickname (non-empty, up to 64 UTF-8 bytes).
+ */
+nickname?: string,
+/**
+ * New gender (`male` or `female`). Clearing back to `unspecified` once set is refused.
+ */
+gender?: OwnProfileGender,
+/**
+ * New region values (empty strings clear the region).
+ */
+region?: OwnProfileRegion,
+/**
+ * New personal signature / "What's Up" (up to 60 half-width units; empty clears).
+ */
+signature?: string,
+/**
+ * New pat / "Tickle" suffix (up to 16 UTF-8 bytes; empty clears).
+ */
+patSuffix?: string, };
+export type OwnQrCodeStyle = "classic" | "colorful";
 export type FavoriteNoteChangeOutcome = "applied" | "conflict_copy" | "refused" | "unconfirmed";
 export type FavoriteNoteChange = {
 /**
@@ -1685,7 +1795,8 @@ type: number,
  */
 state?: string,
 /**
- * ID of the quoted message's sender, when the reply says who it was.
+ * ID of the quoted message's sender: from the reply when it says who it was, or from the saved
+ * original for a photo, voice note, video or sticker reply.
  */
 senderId?: string,
 /**
@@ -2246,7 +2357,8 @@ type: number,
  */
 appMessageType?: number,
 /**
- * The message this one replies to, when it is a quote reply. Null otherwise.
+ * The message this one replies to: for a quote reply, and for a photo, voice note, video or
+ * sticker sent as a reply when the original is found in the same chat. Null otherwise.
  */
 quote?: NativeQuoteReference,
 /**
@@ -3520,14 +3632,15 @@ export type NativeUploadRelease = {
 released: boolean, };
 export type QuoteSendReference = {
 /**
- * ID of the saved message to quote, copied from `id` on the message.
+ * ID of the saved message to quote, copied from `id` on the message. Optional when
+ * `serverId` is given.
  */
-messageId: string,
+messageId?: string,
 /**
- * The quoted message's `serverId`, copied as a string. The request is refused if it does not
- * match the saved message.
+ * Exact server ID of the quoted message, copied as a string from `serverId`. Optional when
+ * `messageId` is given; when both are given, the request is refused if they do not match.
  */
-serverId: string, };
+serverId?: string, };
 export type TextMentionPosition = {
 /**
  * UTF-16 offset in the text where the mention starts, at the `@` character.
@@ -4491,7 +4604,11 @@ videoQuality?: VideoSendQuality,
  * `original` includes a full-resolution original; `standard`, the default, offers only
  * compressed standard and thumbnail copies. Only valid for image sends.
  */
-imageQuality?: ImageSendQuality, };
+imageQuality?: ImageSendQuality,
+/**
+ * Reply to an earlier saved message in the same chat. Valid for image, video and voice sends.
+ */
+quote?: QuoteSendReference, };
 export type MediaBatchSendKind = "media_batch";
 export type MediaBatchSendRequest = {
 /**
@@ -4507,6 +4624,11 @@ threadId: string,
  * sending does. Needs at least 3 items. False when omitted.
  */
 asSet?: boolean,
+/**
+ * Reply to an earlier saved message in the same chat. Only the first item carries the reply
+ * reference, as in the official client.
+ */
+quote?: QuoteSendReference,
 /**
  * The images and videos to send, 2 to 99, in the order they are sent.
  */
@@ -5745,6 +5867,57 @@ createdAt: string,
  * When the operation last changed, as an RFC 3339 time.
  */
 updatedAt: string, };
+export type ArticleUnavailableReason = "authorization_invalid" | "destination_not_allowed" | "timeout" | "response_too_large" | "fetch_failed" | "redirect_not_allowed" | "too_many_redirects" | "http_status" | "body_missing" | "body_empty";
+export type ArticleMediaKind = "image" | "video" | "audio";
+export type ArticleMediaSourceKind = "direct" | "player" | "reference";
+export type ArticleMedia = {
+/**
+ * Whether this item is an image, video, or audio entry.
+ */
+kind: ArticleMediaKind,
+/**
+ * Whether `url` is a direct media resource, an embedded player, or absent (`reference`).
+ */
+sourceKind: ArticleMediaSourceKind,
+/**
+ * Normalized `http://` or `https://` media or player URL declared on the element.
+ * Omitted when the page gives only a media ID.
+ */
+url?: string,
+/**
+ * Declared image or media format (for example `gif`, `png`, `jpeg`, `webp`, `mp4`, `mp3`),
+ * when the element or its URL declares one.
+ */
+format?: string,
+/**
+ * Normalized `http://` or `https://` poster or cover image URL declared on the element.
+ */
+posterUrl?: string,
+/**
+ * Alternative text declared on an image (`alt`), if non-empty.
+ */
+alt?: string,
+/**
+ * Title or name declared on the media element, if non-empty.
+ */
+title?: string,
+/**
+ * Declared pixel width, when the element specifies a positive integer pixel width.
+ */
+width?: number,
+/**
+ * Declared pixel height, when the element specifies a positive integer pixel height.
+ */
+height?: number,
+/**
+ * Declared playback duration in whole seconds, when the element specifies one.
+ */
+durationSeconds?: number,
+/**
+ * Media identifier declared on the element (such as `voice_encode_fileid`, `vid`, `mid`,
+ * or `data-mpvid`), if any.
+ */
+mediaId?: string, };
 export type MessageArticle = {
 /**
  * The article's address as the message carries it.
@@ -5771,9 +5944,14 @@ publishedAt?: string,
 /**
  * The article body as Markdown: headings, paragraphs, emphasis, links, lists, quotes,
  * code blocks, simple tables and images by address. Scripts, styles and embedded
- * players are left out.
+ * players are left out; may be empty for a media-only article (see `media`).
  */
-markdown: string, };
+markdown: string,
+/**
+ * Visible media items declared in `#js_content` in document order: images, videos,
+ * embedded players and ID-only media references. Omitted when the article has none.
+ */
+media?: Array<ArticleMedia>, };
 export type EventKind = "message.committed" | "message.updated" | "message.recalled" | "thread.updated" | "thread.read-state" | "group.updated" | "contact.updated" | "friend_request.updated" | "contacts.labels.updated" | "account.updated" | "account.connection" | "account.settings_updated" | "operation.updated" | "send.updated" | "job.updated" | "media.ready" | "favorites.sync" | "sticker-collections.changed" | "metadata.changed" | "moment_notice.committed" | "moment_notice.removed" | "moment_notice.read" | "account.push" | "projection.blocked" | "group.refresh_blocked";
 export type MessageDirection = "incoming" | "outgoing";
 export type MessageChange = "file_upload_completed" | "file_upload_removed" | "payment_status_changed" | "voice_note_finished" | "chat_history_expanded";

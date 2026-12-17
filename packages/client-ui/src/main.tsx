@@ -7,6 +7,7 @@ import "./contact-details.css";
 import "./contact-labels.css";
 import { ChatsRail, ChatsSidebar } from "./chat-sidebar.tsx";
 import { conversationCategory, conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
+import { useConversationVisible } from "./conversation-visibility.ts";
 import { minimizedThreads } from "./minimized-groups.ts";
 import { useMinimizedSidebar } from "./use-minimized-sidebar.ts";
 import { useTypingIndicator } from "./use-typing-indicator.ts";
@@ -25,9 +26,10 @@ import { bootstrap, type Connection } from "./connection.ts";
 import { readableError, type Account } from "./session.ts";
 import { ErrorNotice, Icon, Welcome } from "./ui.tsx";
 import { useContactCardDrafts, useStickerDrafts } from "./composer-drafts.ts";
+import { canQuoteMediaCapability, canQuoteTextCapability } from "./composer-reply.ts";
+import { useComposerSend } from "./composer-send.ts";
 import { ShareContactCardDialog } from "./contact-cards.tsx";
 import type { ShareCardAttempt, ShareCardTarget } from "./contact-card-helpers.ts";
-import { sendAttachmentBatch } from "./attachment-drafts.ts";
 import { conversationName, orderThreads } from "./thread-preview.ts";
 import { AccountChooser, type ChooserSettingsTarget } from "./account-chooser.tsx";
 import { SettingsDialog, type SettingsSection } from "./settings-dialog.tsx";
@@ -50,8 +52,10 @@ import "./style.css";
 import "./primitives/spinner.css";
 import "./onboarding.css";
 import "./client.css";
+import "./chat-font-size.css";
 import "./thread-folding.css";
 import "./calls/calls.css";
+import "./chat-font-size.ts";
 import { CallStage } from "./calls/call-stage.tsx";
 import { CallWorkspaceChrome } from "./calls/call-workspace.tsx";
 import { clampSplitChatWidth, readSavedSplitWidth } from "./calls/call-layout.ts";
@@ -97,7 +101,8 @@ function homeRoute(connection: Connection, accounts: Account[]): Exclude<Route, 
   const returning = accounts.find((account) => account.id === last && account.authenticated === true);
   if (!returning) return { name: "accounts", server };
   const section = connection.cache.view(returning.id).section;
-  const name = section === "contacts" ? "contacts" : section === "favorites" ? "favorites" : section === "moments" ? "moments" : "chats";
+  const name =
+    section === "me" ? "me" : section === "contacts" ? "contacts" : section === "favorites" ? "favorites" : section === "moments" ? "moments" : "chats";
   return { name, server, account: returning.id };
 }
 function App() {
@@ -605,16 +610,24 @@ function Chats({
   const lastView = useRef<ViewRoute>({ name: "chats", ...here });
   if (isViewRoute(route)) lastView.current = route;
   const view = isViewRoute(route) ? route : lastView.current;
-  const section: "chats" | "contacts" | "favorites" | "moments" =
-    view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
-      ? "moments"
-      : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
-        ? "contacts"
-        : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
-          ? "favorites"
-          : "chats";
+  const section: "chats" | "contacts" | "favorites" | "moments" | "me" =
+    view.name === "me"
+      ? "me"
+      : view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
+        ? "moments"
+        : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
+          ? "contacts"
+          : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
+            ? "favorites"
+            : "chats";
   const callSplitActive =
-    callStageOpen && callSplitChat && view.name !== "friend-requests" && view.name !== "contact-labels" && section !== "favorites" && section !== "moments";
+    callStageOpen &&
+    callSplitChat &&
+    view.name !== "friend-requests" &&
+    view.name !== "contact-labels" &&
+    section !== "favorites" &&
+    section !== "moments" &&
+    section !== "me";
   const contactLabels = useContactLabels(connection, state.account, section === "contacts");
   const minimized = useMinimizedSidebar({ view, section: section === "contacts" ? "contacts" : "chats", account: state.account, connection, here, listRoute });
   const selectedFavoriteId = view.name === "favorite" ? parseFavoriteRouteId(view.favorite) : null;
@@ -632,7 +645,15 @@ function Chats({
     view.name === "contact-labels" ||
     view.name === "favorite" ||
     view.name === "favorite-new" ||
-    section === "moments";
+    section === "moments" ||
+    section === "me";
+  const conversationVisible = useConversationVisible({
+    inChatsSection: section === "chats",
+    mobileConversationOpen: mobile,
+    callStageOpen,
+    callSplitActive,
+  });
+  const canPeekChat = conversationVisible && Boolean(state.selected) && state.messages.length > 0;
   const details = view.name === "info";
   const settings = route.name === "settings";
   useEffect(() => {
@@ -661,27 +682,18 @@ function Chats({
   }, [routeThread, synced, state.account, state.selected, state.loading, state.opening]);
   useEffect(() => {
     if (!desktop || !connection.desktopId) return;
-    const narrow = window.matchMedia("(max-width: 720px)");
-    const report = () => {
-      const focusedThread =
-        section === "chats" && (!narrow.matches || mobile) && !settings && !newChat && !accountMenu && (!callStageOpen || callSplitActive)
-          ? state.selected
-          : null;
-      void desktopInvoke("notifications_context", {
-        focus: {
-          connectionId: connection.desktopId,
-          accountId: state.account,
-          threadId: focusedThread,
-        },
-      });
-    };
-    report();
-    narrow.addEventListener("change", report);
+    const focusedThread = conversationVisible && !settings && !newChat && !accountMenu ? state.selected : null;
+    void desktopInvoke("notifications_context", {
+      focus: {
+        connectionId: connection.desktopId,
+        accountId: state.account,
+        threadId: focusedThread,
+      },
+    });
     return () => {
-      narrow.removeEventListener("change", report);
       void desktopInvoke("notifications_context", { focus: null });
     };
-  }, [connection, state.account, state.selected, section, mobile, settings, newChat, accountMenu, callStageOpen, callSplitActive]);
+  }, [connection, state.account, state.selected, conversationVisible, settings, newChat, accountMenu]);
   useEffect(() => {
     if (state.account) connection.cache.saveView(state.account, { section, categories });
   }, [connection, state.account, section, categories]);
@@ -719,6 +731,8 @@ function Chats({
   const selectedName = state.selected ? name(state.selected) : "";
   const draftKey = `${state.account}:${state.selected}`,
     draft = drafts[draftKey] ?? "";
+  const draftKeyNow = useRef(draftKey);
+  draftKeyNow.current = draftKey;
   useSyncExternalStore(connection.attachmentDrafts.subscribe, connection.attachmentDrafts.snapshot);
   const attachments = connection.attachmentDrafts.get(state.account ?? "", state.selected ?? "");
   const { stickerDrafts, stickerDraftsNow, putSticker, sendStagedSticker } = useStickerDrafts(session);
@@ -813,7 +827,9 @@ function Chats({
   }, [state.account, state.selected, connection]);
   const savedReply = replyDrafts[draftKey];
   const reply = savedReply && (state.messages.find((message) => message.id === savedReply.id) ?? savedReply);
-  const replyInvalid = !!reply && (!canReply(reply) || reply.serverId !== savedReply?.serverId || state.capabilities.quotedTextSend !== true);
+  const canQuoteText = canQuoteTextCapability(state.capabilities);
+  const canQuoteMedia = canQuoteMediaCapability(state.capabilities);
+  const replyInvalid = !!reply && (!canReply(reply) || reply.serverId !== savedReply?.serverId || (!canQuoteText && !canQuoteMedia));
   useEffect(() => {
     if (draftReady !== draftKey || !state.account || !state.selected) return;
     if (mentionProblems[draftKey]) return;
@@ -865,103 +881,42 @@ function Chats({
     suppressed: supportSuppressed,
     hardInterrupt: supportHardInterrupt,
   });
-  function send() {
-    const text = draftsNow.current[draftKey] ?? draft;
-    if (
-      (!text.trim() && !attachments.files.length && !stickerDraft && !contactCardDraft) ||
-      !!stickerDraft?.busy ||
-      !!contactCardDraft?.busy ||
-      (!text.trim() && !!reply) ||
-      !!attachments.submission ||
-      !state.account ||
-      !state.selected ||
-      !active ||
-      replyInvalid ||
-      pendingQuote.current ||
-      mentionProblems[draftKey] ||
-      allMentionBlocked
-    )
-      return;
-    const stickerAccount = state.account,
-      stickerConversation = state.selected,
-      stagedSticker = stickerDraft,
-      stagedCard = contactCardDraft;
-    const batch = attachments.files.length ? connection.attachmentDrafts.claim(state.account, state.selected) : null;
-    if (attachments.files.length && !batch) return;
-    const outbox = batch ? connection.mediaOutbox(batch.account) : null;
-    setAttachmentSendError(null);
-    typingIndicator.onMessageSent({ sentText: !!text.trim() });
-    if (text.trim()) {
-      connection.cache.writeState(state.account, state.selected, null, "drafts");
-      changeDraft("");
-      clearReply();
-    }
-    const beforeTextSendKeys = text.trim() ? new Set(session.snapshot().sends.map((item) => item.key)) : null;
-    const beforeMediaKeys = outbox ? new Set(outbox.snapshot().map((item) => item.key)) : null;
-    void (text.trim() ? session.send(text, reply, draftMentions) : Promise.resolve(true))
-      .then(async (queued) => {
-        const current = batch ? connection.attachmentDrafts.finish(batch, queued) : true;
-        if (queued) {
-          if (stagedSticker) await sendStagedSticker(stickerAccount, draftKey, stickerConversation, stagedSticker);
-          if (stagedCard) await sendStagedContactCard(stickerAccount, draftKey, stickerConversation, stagedCard);
-          if (current && batch && outbox) {
-            void session.readOnInteraction(batch.account, batch.thread);
-            await sendAttachmentBatch(outbox, batch);
-          }
-          const textAccepted =
-            beforeTextSendKeys !== null &&
-            !session
-              .snapshot()
-              .sends.some(
-                (item) =>
-                  !beforeTextSendKeys.has(item.key) &&
-                  (item.uncertain ||
-                    !!item.error ||
-                    item.intent?.state === "failed" ||
-                    item.intent?.state === "needs_review" ||
-                    item.intent?.state === "cancelled"),
-              );
-          const mediaAccepted =
-            current &&
-            batch !== null &&
-            outbox !== null &&
-            beforeMediaKeys !== null &&
-            !outbox
-              .snapshot()
-              .some(
-                (item) =>
-                  !beforeMediaKeys.has(item.key) &&
-                  (item.uncertain ||
-                    !!item.error ||
-                    item.stage === "failed" ||
-                    item.stage === "cancelled" ||
-                    item.job?.state === "failed" ||
-                    item.job?.state === "partial" ||
-                    item.job?.state === "needs_review" ||
-                    item.job?.state === "cancelled"),
-              );
-          const stickerAccepted = !!stagedSticker && !stickerDraftsNow.current[draftKey]?.error;
-          const cardAccepted = !!stagedCard && !contactCardDraftsNow.current[draftKey]?.error;
-          if (textAccepted || mediaAccepted || stickerAccepted || cardAccepted) {
-            supportPrompt.onMessageSent();
-          }
-          return;
-        }
-        if (!current) return;
-        // Keep new input, including its recipient identities, if typing resumed.
-        if (!draftsNow.current[draftKey]) {
-          // Restore to the original conversation even if navigation changed.
-          draftsNow.current = { ...draftsNow.current, [draftKey]: text };
-          setDrafts((values) => ({ ...values, [draftKey]: text }));
-          setMentionDrafts((values) => ({ ...values, [draftKey]: draftMentions }));
-          if (reply) setReplyDrafts((replies) => (replies[draftKey] ? replies : { ...replies, [draftKey]: reply }));
-        }
-      })
-      .catch((error) => {
-        if (batch) connection.attachmentDrafts.finish(batch, false);
-        setAttachmentSendError({ target: draftKey, message: readableError(error) });
-      });
-  }
+  const send = useComposerSend({
+    connection,
+    session,
+    state,
+    active,
+    draftKey,
+    draftKeyNow,
+    draft,
+    draftsNow,
+    draftMentions,
+    attachments,
+    stickerDraft,
+    stickerDraftsNow,
+    contactCardDraft,
+    contactCardDraftsNow,
+    reply,
+    replyInvalid,
+    canQuoteText,
+    canQuoteMedia,
+    pendingQuote,
+    setQuoteRestoring,
+    setReplyDrafts,
+    setDrafts,
+    setMentionDrafts,
+    changeDraft,
+    clearReply,
+    focusMessage,
+    name,
+    mentionProblems,
+    allMentionBlocked,
+    setAttachmentSendError,
+    onTypingMessageSent: (sentText) => typingIndicator.onMessageSent({ sentText }),
+    onSupportMessageSent: () => supportPrompt.onMessageSent(),
+    sendStagedSticker,
+    sendStagedContactCard,
+  });
   function acknowledgeComposer() {
     if (state.account && state.selected) void session.readOnInteraction(state.account, state.selected);
   }
@@ -1030,7 +985,8 @@ function Chats({
         view.name === "friend-requests" ||
         view.name === "contact-labels" ||
         section === "favorites" ||
-        section === "moments"
+        section === "moments" ||
+        section === "me"
       ) {
         select(callTargetThreadId);
       }
@@ -1071,7 +1027,7 @@ function Chats({
           localHubStatus={localHubStatus}
           setFocusTroubleshoot={setFocusTroubleshoot}
         />
-      ) : section !== "moments" ? (
+      ) : section !== "moments" && section !== "me" ? (
         <ChatsSidebar
           connection={connection}
           state={state}
@@ -1350,6 +1306,7 @@ function Chats({
           focusTroubleshoot={focusTroubleshoot}
           initialSection={settingsInitialSection}
           supportIssueUrl={supportIssueUrl}
+          canPeekChat={canPeekChat}
         />
       )}
       {supportPrompt.visible && supportPrompt.step && (

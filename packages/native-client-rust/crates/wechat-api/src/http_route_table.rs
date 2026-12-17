@@ -19,6 +19,7 @@ pub(crate) fn all_routes() -> impl Iterator<Item = &'static Route> {
         .iter()
         .chain(groups::ROUTES)
         .chain(crate::contact_labels::ROUTES)
+        .chain(crate::own_profile::ROUTES)
 }
 pub(crate) const ROUTES: &[Route] = &[
     Route {method:"POST",path:"/v1/accounts/{a}/search/contacts",id:"searchContacts",tag:"contacts",scope:Scope::One("read"),idempotency:Idempotency::No,request:Body::Type("NativeContactSearchRequest"),query:Body::None,response:Body::Type("NativeContactSearch"),status:200,sdk:&[("response","NativeContactSearch")],summary:"Discover a person on WeChat and return an opaque send reference."},
@@ -803,7 +804,7 @@ pub(crate) const ROUTES: &[Route] = &[
         path: "/v1/accounts/{a}/sends",
         id: "createSend",
         tag: "messages",
-        scope: Scope::Depends { roles: &["send"], note: "send, plus read when a text send quotes a message or a Group Note is sent." },
+        scope: Scope::Depends { roles: &["send"], note: "send, plus read when a send quotes a message or a Group Note is sent." },
         idempotency: Idempotency::Required,
         request: Body::Untyped,
         query: Body::None,
