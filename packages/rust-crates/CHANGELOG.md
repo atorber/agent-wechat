@@ -1,5 +1,31 @@
 # @agent-wechat/rust-crates
 
+## 4.10.1
+
+### Patch Changes
+
+- [#1320](https://github.com/thisnick/agent-wechat/pull/1320) [`ead5cd1`](https://github.com/thisnick/agent-wechat/commit/ead5cd16d7f45f67d7961af51c33c2e77e7b86e8) Thanks [@thisnick](https://github.com/thisnick)! - Fix three personal-profile and settings polish issues:
+
+  - Render personal QR codes locally from WeChat's `Style = 994` URL for both `classic` (monochrome black-on-white) and `colorful` (high-contrast diagonal foreground gradient, adapting to the cached avatar's dominant colors with a WeChat green-to-cyan fallback), instead of requesting legacy server-styled `Style = 0` for Classic and drawing plain B&W for Colorful.
+  - Cache the account's Moments cover photo on both the daemon (`own-cover-cache` sealed runtime entry keyed by source URL, invalidated on cover upload/change/clear, with `If-None-Match` -> `304 Not Modified` on `GET /v1/accounts/{account}/profile/cover`) and the client UI (`OwnCoverCache` in memory and `BrowserCache` IndexedDB across views and reloads).
+  - Reserve the "Restore to default" button height on `.font-size-head` / `.font-size-meta` so the Chat Font Size settings card no longer changes height when switching between Default and non-default levels.
+
+## 4.10.0
+
+### Minor Changes
+
+- [#1313](https://github.com/thisnick/agent-wechat/pull/1313) [`f59bae7`](https://github.com/thisnick/agent-wechat/commit/f59bae7c2f0066e9488704ee75eb4fb956f39c23) Thanks [@thisnick](https://github.com/thisnick)! - Project incoming NewSync own-profile commands (`1` `ModUserInfo`, `35` `ModUserImg`, and `44` `UserInfoExt`) directly into `contact.db`, `head_image.db`, and `own-profile-ext`, and refresh open profile views and avatars live over SSE when profile, avatar, or Moments cover changes arrive from another device.
+
+- [#1309](https://github.com/thisnick/agent-wechat/pull/1309) [`cecfe4b`](https://github.com/thisnick/agent-wechat/commit/cecfe4b6da18466ddea66cc65394fa7d574af468) Thanks [@thisnick](https://github.com/thisnick)! - Add full personal profile management across `wechat-protocol`, `wechat-media`, `wechat-profile`, `wechat-core`, the HTTP API (`/v1/accounts/{account}/profile*`), the TypeScript SDK, the `wx me` CLI, and the client UI (unified **Me** hub and upgraded **My Moments** self album): view and edit nickname, gender, region, What's Up signature, Tickle suffix, own profile photo, Moments cover, and personal QR code (read and reset).
+
+- [#1315](https://github.com/thisnick/agent-wechat/pull/1315) [`2a5f2ce`](https://github.com/thisnick/agent-wechat/commit/2a5f2ce925de6fb05c31ded9e250dd086e73926f) Thanks [@muzi-xiaoren](https://github.com/muzi-xiaoren)! - Preserve PNG avatars within the 10 MiB upload limit (stripping source metadata and falling back to JPEG if PNG output exceeds 10 MiB) and raise the prepared avatar edge limit to 2560 pixels across `wechat-media` and the desktop crop dialog without enlarging smaller crops. Lower CGI 157 avatar upload chunks to 192 KiB with mid-stream transport fallback to 60 KiB / 8 KiB (excluding server rejections), automatically retry once as a 1440 px JPEG if WeChat rejects a PNG or >1440 px upload with `ret = -2`, project validated server-returned PNG or JPEG avatars (within 2 MiB, with bounded JPEG fallback) into `head_image.db`, preserve explicit binary `Content-Type` headers in `@agent-wechat/shared`, and keep Moments covers on the existing JPEG path. Thanks @muzi-xiaoren!
+
+### Patch Changes
+
+- [#1314](https://github.com/thisnick/agent-wechat/pull/1314) [`a01bc13`](https://github.com/thisnick/agent-wechat/commit/a01bc131316c3d24552659255e7563895ca16bae) Thanks [@muzi-xiaoren](https://github.com/muzi-xiaoren)! - Use sequential 256 KiB avatar upload chunks (with automatic chunk-0 fallback to 60 KiB or 8 KiB on rejection) to reduce round trips on high-latency connections.
+
+- [#1317](https://github.com/thisnick/agent-wechat/pull/1317) [`669acfc`](https://github.com/thisnick/agent-wechat/commit/669acfc67b1189cf935d81ab01f7e376d8f05de0) Thanks [@thisnick](https://github.com/thisnick)! - Switch between the pinned region-1 Hybrid ECDH business certificates (`10014` and `10001`) and retry once when WeChat returns service code `-305` during login QR, poll, saved-device push, manual authentication, or session renewal, and preserve `10001` across login steps.
+
 ## 4.9.0
 
 ### Minor Changes
