@@ -14,6 +14,7 @@ mod notification_sound;
 mod notifications;
 mod transport;
 mod updates;
+mod webhooks;
 #[cfg(any(windows, test))]
 mod windows_notifications;
 
@@ -214,6 +215,7 @@ pub struct DesktopState {
     /// read without the `inner` lock when the app ends.
     hub_pid: AtomicU32,
     notifications: notifications::Notifications,
+    webhooks: webhooks::Webhooks,
     calls: calls::CallManager,
     updates: updates::Updates,
     media_stream: media_stream::MediaStreamState,
@@ -282,6 +284,9 @@ struct Settings {
     notifications_enabled: bool,
     notification_sound_enabled: bool,
     notification_status: String,
+    webhook_enabled: bool,
+    webhook_url: Option<String>,
+    webhook_status: String,
     keep_local_hub_running: bool,
     local_hub_error: Option<String>,
     leftover_hub: bool,
@@ -314,6 +319,7 @@ impl Desktop {
             quit: AtomicU8::new(0),
             hub_pid: AtomicU32::new(0),
             notifications,
+            webhooks: webhooks::Webhooks::default(),
             calls: calls::CallManager::default(),
             updates: updates::Updates::default(),
             media_stream: media_stream::MediaStreamState::new(),
@@ -1103,6 +1109,9 @@ async fn desktop_settings(state: State<'_, Desktop>) -> Result<Settings, String>
         notifications_enabled: config.notifications_enabled,
         notification_sound_enabled: config.notification_sound_enabled,
         notification_status: notifications::status(&state).await,
+        webhook_enabled: config.webhook_enabled,
+        webhook_url: config.webhook_url,
+        webhook_status: webhooks::status(&state).await,
         keep_local_hub_running: config.keep_local_hub_running,
         local_hub_error: local_status.local_error_message(),
         leftover_hub: local_status.leftover,
@@ -1537,6 +1546,7 @@ fn main() {
             media_stream::start(desktop.clone())?;
             app.manage(desktop);
             notifications::start(app.handle().clone())?;
+            webhooks::start(app.handle().clone());
             updates::start(app.handle().clone());
             let show = tauri::menu::MenuItem::with_id(
                 app,
@@ -1619,6 +1629,7 @@ fn main() {
             notifications::notifications_enabled,
             notifications::notifications_account_settings,
             notifications::notifications_sound_enabled,
+            webhooks::webhook_settings,
             calls::call_connect,
             calls::call_disconnect,
             calls::call_devices,
