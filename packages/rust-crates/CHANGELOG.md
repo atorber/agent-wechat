@@ -1,5 +1,7 @@
 # @agent-wechat/rust-crates
 
+## 4.11.0
+
 ## 4.10.1
 
 ### Patch Changes
