@@ -46,6 +46,7 @@ import { FavoritesSidebar } from "./favorites/favorites-sidebar.tsx";
 import { parseFavoriteRouteId } from "./favorites/favorites-helpers.ts";
 import { useFavorites } from "./favorites/use-favorites.ts";
 import { MomentComposerProvider } from "./moments/moment-composer-context.tsx";
+import { useMomentFeedStatus } from "./moments/use-moment-feed-status.ts";
 import { useMomentNotices } from "./moments/use-moment-notices.ts";
 import { ShellWorkspace } from "./shell-workspace.tsx";
 import "./style.css";
@@ -638,6 +639,16 @@ function Chats({
     selectedId: selectedFavoriteId,
   });
   const momentNotices = useMomentNotices(connection, state.account);
+  const momentFeedStatus = useMomentFeedStatus(connection, state.account);
+  const [momentsFeedReloadToken, setMomentsFeedReloadToken] = useState(0);
+  const openMoments = () => {
+    if (view.name === "moments") {
+      setMomentsFeedReloadToken((count) => count + 1);
+    }
+    if (route.name !== "moments") {
+      router.push({ name: "moments", ...here });
+    }
+  };
   const routeThread = "thread" in view ? view.thread : null;
   const mobile =
     routeThread !== null ||
@@ -1008,9 +1019,11 @@ function Chats({
         section={section}
         listRoute={listRoute}
         onOpenChats={minimized.openChats}
+        onOpenMoments={openMoments}
         requests={requests}
         momentUnreadCount={momentNotices.unreadCount}
         momentUnreadHasMore={momentNotices.unreadHasMore}
+        momentFeedHasUnread={momentFeedStatus.hasUnread}
         accountMenu={accountMenu}
         setAccountMenu={setAccountMenu}
       />
@@ -1117,6 +1130,8 @@ function Chats({
           setRequestSelection={setRequestSelection}
           favorites={favorites}
           momentNotices={momentNotices}
+          momentFeedStatus={momentFeedStatus}
+          momentsFeedReloadToken={momentsFeedReloadToken}
           contactLabels={contactLabels}
           callController={callController}
           callSplitActive={callSplitActive}
