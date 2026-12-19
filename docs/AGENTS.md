@@ -12,6 +12,7 @@ The sidebar is defined in `docs/sidebar.mjs`, and every page belongs to exactly 
 | Use it (`use/`) | "How do I do X?" | Pages by **scenario** (reading chats, sending, media, contacts, groups, calls, settings, maintenance, troubleshooting). Show the app, CLI and API ways side by side with `<Tabs syncKey="client">` | A page per interface or per small feature; internal states, error plumbing, protocol detail |
 | OpenClaw agents (`openclaw/`) | "How do I set up and shape my agent?" | Which chats the agent answers, what it can do, voice notes and media, stickers, calls, memory | Installing OpenClaw or the plugin (Get started); tool parameter lists (Reference) |
 | Build on the API (`api/`) | "How do I write my own client?" | An overview (tokens, resources, events, idempotency), then a few scenarios: receive events, send reliably, calls over WebSocket, using the Rust crates | Every route and field (Reference) |
+| Apps (`apps/`) | "How do Workplace apps work and how do I build one?" | Standalone `apps-service` architecture, scoping, desktop bundling, and step-by-step guide to adding a new app | WeChat daemon protocol or profile internals (How it works) |
 | How it works (`how-it-works/`) | "Why does it work this way?" | Architecture, data flow, storage layout, design reasons | Steps to follow; flag or route lists |
 | Reference (`reference/`) | "What exactly does this flag, route or key do?" | One page per interface: CLI, HTTP API, configuration, OpenClaw tools, Rust crates. Sorted by interface only, never by scenario | Tutorials and scenarios |
 | Contribute (`contribute/`) | "How do I build or translate it?" | Building from source, translating, the translation bot | User-facing behavior |
@@ -48,6 +49,8 @@ Find the page that owns the topic and add to it.
 | Tokens and scopes | `api/tokens` |
 | Stickers, call control and call media over the API | `api/stickers`, `api/calls`, `api/call-media` |
 | Using the Rust crates for a task | `api/rust` |
+| Standalone app architecture (`apps-service`, `APP_REGISTRY`, Workplace) | `apps/architecture` |
+| Adding a new backend module, side panel, message action, or Workplace view | `apps/develop` |
 | Hand-written configuration (daemon, CLI, installer, common OpenClaw settings) | `reference/configuration` |
 | Every command, route, socket message, OpenClaw tool and setting, crate | Generated `reference/` pages: change the code's help text or doc comment, or add a note in `docs/reference-notes/` |
 
