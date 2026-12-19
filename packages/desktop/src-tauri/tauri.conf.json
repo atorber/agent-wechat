@@ -39,7 +39,6 @@
     ],
     "externalBin": [
       "binaries/wx",
-      "binaries/apps-service",
       "binaries/ffmpeg",
       "binaries/ffprobe"
     ],
