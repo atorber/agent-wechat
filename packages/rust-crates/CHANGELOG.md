@@ -1,5 +1,11 @@
 # @agent-wechat/rust-crates
 
+## 4.12.1
+
+### Patch Changes
+
+- [#1346](https://github.com/thisnick/agent-wechat/pull/1346) [`60e53a7`](https://github.com/thisnick/agent-wechat/commit/60e53a72e6a868f603e0adac128f7e0a515df94a) Thanks [@thisnick](https://github.com/thisnick)! - Enforce negotiated receive video dimension bounds in native calls (downscaling oversized passthrough frames or dropping them when re-encoding is unavailable), negotiate up to 1080p for direct compressed (`h265`/`h264`) receive tracks when the client requests both dimensions, and use orientation-independent edge limits for transcoded receive video.
+
 ## 4.12.0
 
 ### Minor Changes
