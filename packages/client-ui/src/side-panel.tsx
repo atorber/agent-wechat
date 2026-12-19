@@ -3,7 +3,7 @@ import { t } from "./i18n.ts";
 import { CloseButton, IconButton } from "./primitives/icon-button.tsx";
 import type { AppsClient } from "./apps/client.ts";
 import { APP_REGISTRY, getApp } from "./apps/registry.ts";
-import type { AppId, AppScope } from "./apps/types.ts";
+import type { AppChatBridge, AppId, AppScope } from "./apps/types.ts";
 import "./side-panel.css";
 
 export type SidePanelProps = {
@@ -15,6 +15,8 @@ export type SidePanelProps = {
   client: AppsClient;
   /** Active conversation display name used for context copy. */
   conversationTitle: string;
+  /** Optional controlled bridge to the active conversation's messages and draft composer. */
+  chatBridge?: AppChatBridge;
   /** Whether the panel is widened to its expanded layout. */
   expanded: boolean;
   /** Toggle between default and expanded panel widths. */
@@ -27,7 +29,7 @@ export type SidePanelProps = {
  * Docked 4th-column right-side panel placed alongside `.workspace` in `.shell`.
  * Hosts any registered app from `APP_REGISTRY` with a shared tab header and resize/close controls.
  */
-export function SidePanel({ appId, scope, client, conversationTitle, expanded, onToggleExpand, onClose }: SidePanelProps) {
+export function SidePanel({ appId, scope, client, conversationTitle, chatBridge, expanded, onToggleExpand, onClose }: SidePanelProps) {
   const app = getApp(appId) ?? APP_REGISTRY[0];
   const AppIcon = app.icon;
   const appTitle = app.label();
@@ -55,7 +57,7 @@ export function SidePanel({ appId, scope, client, conversationTitle, expanded, o
       </header>
       <div className="side-panel-body">
         {Panel ? (
-          <Panel scope={scope} conversationTitle={contextLabel} client={client} />
+          <Panel scope={scope} conversationTitle={contextLabel} client={client} chatBridge={chatBridge} />
         ) : (
           <div className="side-panel-placeholder">
             <span className="side-panel-placeholder-icon" aria-hidden="true">

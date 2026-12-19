@@ -36,7 +36,9 @@ import type { Account, HubSession, SessionState } from "./session.ts";
 import { SimulatorTools } from "./simulator-tools.tsx";
 import { AppsContext } from "./apps/apps-context.ts";
 import { appsClient } from "./apps/client.ts";
-import type { AppId, AppScope } from "./apps/types.ts";
+import type { AppChatBridge, AppId, AppScope } from "./apps/types.ts";
+import { messageSummary } from "./thread-preview.ts";
+import { isWeComGroupId } from "./wecom.ts";
 import { SidePanel } from "./side-panel.tsx";
 import { WorkplaceWorkspace } from "./workplace/workplace-workspace.tsx";
 
@@ -228,18 +230,6 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
     );
   }
 
-  if ((view.name === "workplace" || view.name === "workplace-app") && state.account) {
-    return (
-      <WorkplaceWorkspace
-        here={here}
-        view={view}
-        client={appsClient}
-        resolveThreadName={name}
-        onOpenChat={(threadId) => select(threadId, "push", false)}
-      />
-    );
-  }
-
   if (view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail") {
     return (
       <MomentsWorkspace
@@ -286,6 +276,34 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
   }
 
   const appScope: AppScope | null = state.account && state.selected ? { serverId: here.server, accountId: state.account, threadId: state.selected } : null;
+  const chatBridge: AppChatBridge | undefined =
+    state.account && state.selected
+      ? {
+          isGroup: state.selected.endsWith("@chatroom") || isWeComGroupId(state.selected),
+          getRecentMessages(limit) {
+            const count = Math.max(1, Math.min(80, limit));
+            const selfLabel = t("messageActions.you");
+            return state.messages
+              .filter((message) => message.threadId === state.selected && !message.recall)
+              .slice(-count)
+              .map((message) => {
+                const isSelf = message.direction === "outgoing" || (Boolean(account?.ownUsername) && message.senderId === account?.ownUsername);
+                const senderName = isSelf ? selfLabel : message.senderId ? name(message.senderId) : selectedName;
+                const text = message.body?.trim() || messageSummary(message, isSelf ? selfLabel : null).text;
+                return {
+                  senderName,
+                  isSelf,
+                  text,
+                  ...(message.createdAt ? { timestamp: message.createdAt } : {}),
+                };
+              });
+          },
+          insertDraft(text) {
+            changeDraft(text);
+            focusMessage();
+          },
+        }
+      : undefined;
 
   return (
     <>
@@ -482,6 +500,7 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
           scope={appScope}
           client={appsClient}
           conversationTitle={selectedName}
+          chatBridge={chatBridge}
           expanded={sidePanelExpanded}
           onToggleExpand={onToggleSidePanelExpand}
           onClose={onCloseSidePanel}

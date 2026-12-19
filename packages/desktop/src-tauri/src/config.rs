@@ -22,7 +22,9 @@ pub struct NotificationAccount {
     pub account_id: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Unknown fields are ignored: settings written by another build (for example main's
+// `webhookEnabled` from 4.12.0) must load here instead of failing at startup.
+#[serde(rename_all = "camelCase")]
 pub struct Config {
     pub schema_version: u32,
     pub installation_id: String,
@@ -189,7 +191,12 @@ impl Config {
                 bail!("Unsupported display language");
             }
         }
-        if let Some(ep) = self.apps_service_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ep) = self
+            .apps_service_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             endpoint(ep)?;
         }
         Ok(())
@@ -346,5 +353,18 @@ mod tests {
         config.notifications_enabled = true;
         assert!(config.notifications_for("hub-a", "account-a"));
         assert!(config.notification_disabled_accounts.is_empty());
+    }
+    #[test]
+    fn settings_from_a_newer_build_still_load() {
+        let directory = wechat_platform::private_tempdir("desktop-settings-").unwrap();
+        let path = directory.path().join("desktop.json");
+        Config::default().save(&path).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["webhookEnabled"] = serde_json::json!(false);
+        value["webhookUrl"] = serde_json::json!("https://hooks.example/wechat");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.local_port, 6174);
     }
 }

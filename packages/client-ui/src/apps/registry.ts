@@ -1,5 +1,6 @@
-import { FileText, Link2, NotebookPen, Sparkles } from "lucide-react";
+import { FileText, Link2, NotebookPen } from "lucide-react";
 import { t } from "../i18n.ts";
+import { assistantApp } from "./assistant/index.ts";
 import { todoApp } from "./todo/index.ts";
 import type { AppDefinition, AppId } from "./types.ts";
 
@@ -8,12 +9,7 @@ import type { AppDefinition, AppId } from "./types.ts";
  * Add future apps here after creating `src/apps/<id>/index.ts`.
  */
 export const APP_REGISTRY: readonly AppDefinition[] = [
-  {
-    id: "assistant",
-    icon: Sparkles,
-    label: () => t("sidePanel.apps.assistant.label"),
-    description: (name) => t("sidePanel.apps.assistant.description", { name }),
-  },
+  assistantApp,
   todoApp,
   {
     id: "links",

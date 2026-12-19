@@ -1,12 +1,16 @@
 use anyhow::{Context, Result};
-use apps_service::{build_router, core::db::DbPool};
+use apps_service::{build_router_with_data_dir, core::db::DbPool};
 use clap::Parser;
 use serde_json::json;
 use std::{io::Write, path::PathBuf};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
-#[command(name = "apps-service", version, about = "Standalone backend service for client-ui apps")]
+#[command(
+    name = "apps-service",
+    version,
+    about = "Standalone backend service for client-ui apps"
+)]
 struct Args {
     /// Interface address to bind.
     #[arg(long, env = "APPS_SERVICE_HOST", default_value = "127.0.0.1")]
@@ -24,7 +28,9 @@ struct Args {
     #[arg(long, env = "APPS_SERVICE_TOKEN")]
     token: Option<String>,
 
-    /// Optional Access-Control-Allow-Origin value for browser deployments.
+    /// Optional Access-Control-Allow-Origin value for browser deployments; a
+    /// comma-separated list allows several origins (for example
+    /// http://127.0.0.1:5173,http://127.0.0.1:5174).
     #[arg(long, env = "APPS_SERVICE_CORS_ORIGIN")]
     cors_origin: Option<String>,
 }
@@ -56,7 +62,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let db_path = args.data_dir.join("apps.db");
     let db = DbPool::open(&db_path)?;
-    let router = build_router(db, args.token, args.cors_origin)?;
+    let router =
+        build_router_with_data_dir(db, args.data_dir.clone(), args.token, args.cors_origin)?;
 
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .await

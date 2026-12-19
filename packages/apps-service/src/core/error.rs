@@ -10,6 +10,8 @@ pub enum ApiError {
     BadRequest(String),
     Unauthorized,
     NotFound(String),
+    Conflict(String),
+    Unavailable(String),
     Internal(String),
 }
 
@@ -33,6 +35,14 @@ impl ApiError {
         Self::NotFound(message.into())
     }
 
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::Unavailable(message.into())
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
@@ -48,6 +58,8 @@ impl IntoResponse for ApiError {
                 "Missing or invalid bearer token".to_string(),
             ),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            Self::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", msg),
             Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", msg),
         };
         (

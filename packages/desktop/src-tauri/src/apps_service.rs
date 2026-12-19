@@ -145,8 +145,8 @@ async fn spawn_local(binaries: &Path, data_dir: &Path) -> Result<OwnedAppsServic
         .context("Failed reading apps-service startup output")?
         .context("apps-service exited before becoming ready")?;
 
-    let ready: Value = serde_json::from_str(&ready_line)
-        .context("Invalid apps-service startup response")?;
+    let ready: Value =
+        serde_json::from_str(&ready_line).context("Invalid apps-service startup response")?;
     if ready["state"] != "ready" {
         bail!("apps-service failed to report ready state");
     }
@@ -158,9 +158,7 @@ async fn spawn_local(binaries: &Path, data_dir: &Path) -> Result<OwnedAppsServic
     config::endpoint(&endpoint)?;
 
     // Keep draining stdout so the child never blocks if it writes later.
-    tokio::spawn(async move {
-        while let Ok(Some(_)) = lines.next_line().await {}
-    });
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
     Ok(OwnedAppsService {
         child,
@@ -273,7 +271,11 @@ impl AppsServiceManager {
             .context("Cannot reach apps-service; check its address and status")?;
         let status = response.status().as_u16();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.context("Invalid apps-service response")? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("Invalid apps-service response")?
+        {
             if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 bail!("apps-service response exceeded size limit");
             }
@@ -304,7 +306,11 @@ fn config_view(cfg: &config::Config) -> AppsServiceConfigView {
         .as_deref()
         .is_some_and(|t| !t.trim().is_empty());
     AppsServiceConfigView {
-        mode: if endpoint.is_some() { "remote" } else { "local" },
+        mode: if endpoint.is_some() {
+            "remote"
+        } else {
+            "local"
+        },
         endpoint,
         has_token,
     }
@@ -359,7 +365,8 @@ pub async fn apps_service_set_remote(
         } else {
             None
         };
-        next.save(&state.config_file).map_err(|err| err.to_string())?;
+        next.save(&state.config_file)
+            .map_err(|err| err.to_string())?;
         inner.config = next;
         (config_view(&inner.config), normalized_ep.is_some())
     };

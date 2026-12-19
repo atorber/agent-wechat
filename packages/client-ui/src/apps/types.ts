@@ -12,11 +12,27 @@ export type AppScope = {
   threadId: string;
 };
 
+/** Lightweight chat message snapshot attached on demand when prompting an app. */
+export type ChatContextMessage = {
+  senderName: string;
+  isSelf: boolean;
+  text: string;
+  timestamp?: string;
+};
+
+/** Optional bridge giving a right-side panel app controlled access to the open chat. */
+export type AppChatBridge = {
+  isGroup: boolean;
+  getRecentMessages: (limit: number) => ChatContextMessage[];
+  insertDraft: (text: string) => void;
+};
+
 /** Props passed by `SidePanel` to any app that provides a panel component. */
 export type AppPanelProps = {
   scope: AppScope;
   conversationTitle: string;
   client: AppsClient;
+  chatBridge?: AppChatBridge;
 };
 
 /** Context passed to an app's message-menu action when invoked from a chat message. */

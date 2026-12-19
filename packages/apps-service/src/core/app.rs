@@ -1,6 +1,7 @@
 use crate::core::db::DbPool;
 use axum::Router;
 use serde::Serialize;
+use std::path::PathBuf;
 
 /// A single versioned SQL migration owned by an app module.
 pub struct Migration {
@@ -21,6 +22,7 @@ pub struct AppManifest {
 #[derive(Clone)]
 pub struct AppContext {
     pub db: DbPool,
+    pub data_dir: PathBuf,
 }
 
 /// Uniform interface implemented by every backend app hosted in `apps-service`.

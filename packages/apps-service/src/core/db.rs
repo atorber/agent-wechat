@@ -94,9 +94,9 @@ impl DbPool {
                 continue;
             }
 
-            let tx = conn.transaction().with_context(|| {
-                format!("start migration {} v{}", app_id, migration.version)
-            })?;
+            let tx = conn
+                .transaction()
+                .with_context(|| format!("start migration {} v{}", app_id, migration.version))?;
             tx.execute_batch(migration.sql)
                 .with_context(|| format!("apply migration {} v{}", app_id, migration.version))?;
             tx.execute(
@@ -104,9 +104,8 @@ impl DbPool {
                 params![app_id, migration.version, now_millis()],
             )
             .with_context(|| format!("record migration {} v{}", app_id, migration.version))?;
-            tx.commit().with_context(|| {
-                format!("commit migration {} v{}", app_id, migration.version)
-            })?;
+            tx.commit()
+                .with_context(|| format!("commit migration {} v{}", app_id, migration.version))?;
         }
         Ok(())
     }

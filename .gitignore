@@ -24,6 +24,7 @@ docs/src/content/docs/reference/rust-crates.mdx
 
 # Local data
 .data
+/data/
 
 # Claude settings (local only; keep shared repo skills tracked)
 .claude

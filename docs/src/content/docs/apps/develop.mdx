@@ -131,8 +131,10 @@ To make the app openable from the left-rail **Workplace** (`/{server}/{account}/
 For browser development, start `apps-service` with CORS enabled for your frontend origin:
 
 ```bash
-cargo run --manifest-path packages/apps-service/Cargo.toml -- --cors-origin http://localhost:5173
+cargo run --manifest-path packages/apps-service/Cargo.toml -- --cors-origin http://127.0.0.1:5173,http://127.0.0.1:5174
 ```
+
+The origin must match the address in the browser's address bar exactly: `pnpm client:dev` serves `http://127.0.0.1:5173`, and `pnpm --filter @agent-wechat/client-ui connect` serves the port given by `CLIENT_UI_PORT`. Pass several origins separated by commas when both frontends run at once. A request from an origin that is not listed gets no `Access-Control-Allow-Origin` header, so the browser blocks it.
 
 Set `VITE_APPS_SERVICE_URL` (and optionally `VITE_APPS_SERVICE_TOKEN`) if the service runs on a different address than `http://127.0.0.1:6180`.
 
