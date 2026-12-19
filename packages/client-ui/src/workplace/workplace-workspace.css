@@ -214,6 +214,12 @@
   place-items: center;
   flex-shrink: 0;
   color: #ffffff;
+  background: var(--accent);
+}
+
+.workplace-tone-assistant .workplace-quick-icon,
+.workplace-tone-assistant .workplace-preview-icon {
+  background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
 }
 
 .workplace-tone-todo .workplace-quick-icon,
@@ -364,6 +370,7 @@
   display: grid;
   place-items: center;
   color: #ffffff;
+  background: var(--accent);
   flex-shrink: 0;
 }
 

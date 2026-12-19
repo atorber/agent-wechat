@@ -3,7 +3,7 @@ import type { LucideIcon } from "lucide-react";
 import type { NativeMessage } from "@agent-wechat/shared";
 import type { AppsClient } from "./client.ts";
 
-export type AppId = "todo" | "links" | "files" | "notes";
+export type AppId = "assistant" | "todo" | "links" | "files" | "notes";
 
 /** Conversation scope shared across all apps so data stays isolated per hub, account, and thread. */
 export type AppScope = {

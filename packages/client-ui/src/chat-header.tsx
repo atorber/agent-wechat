@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Check, LayoutGrid } from "lucide-react";
+import { Check, LayoutGrid, Sparkles } from "lucide-react";
 import { currentLanguage, t } from "./i18n.ts";
 import type { Connection } from "./connection.ts";
 import type { Account, SessionState } from "./session.ts";
@@ -143,6 +143,16 @@ export function ChatHeader({
         </>
       )}
       <div className="header-actions">
+        {state.selected && (
+          <IconButton
+            className={sidePanelApp === "assistant" ? "active" : undefined}
+            label={t("sidePanel.apps.assistant.label")}
+            aria-pressed={sidePanelApp === "assistant"}
+            onClick={() => onSelectSidePanelApp("assistant")}
+          >
+            <Sparkles size={18} strokeWidth={1.7} />
+          </IconButton>
+        )}
         {callController && !callSplitActive && (
           <CallHeaderActions
             controller={callController}

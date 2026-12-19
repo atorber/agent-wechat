@@ -2422,6 +2422,10 @@
   },
   "sidePanel": {
     "apps": {
+      "assistant": {
+        "description": "Ask questions or summarize messages in {{name}} here.",
+        "label": "AI Assistant"
+      },
       "files": {
         "description": "Shared files and documents from {{name}} will appear here.",
         "label": "Files"
