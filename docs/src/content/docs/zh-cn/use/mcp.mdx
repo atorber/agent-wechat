@@ -1,6 +1,6 @@
 ---
 title: MCP 服务
-description: 通过独立的 stdio 服务把任意 MCP 客户端（Claude Code、Codex、Cursor、DeepSeek Harness）接入 agent-wechat 守护进程。
+description: 通过独立的 stdio 服务把任意 MCP 客户端（Claude Code、Codex、Cursor）接入 agent-wechat 守护进程。
 sourceHash: "d1f9d03d1bea"
 ---
 
@@ -8,7 +8,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 `@agent-wechat/mcp-server` npm 包把守护进程的 HTTP API 封装成基于 stdio 的
 [模型上下文协议（MCP）](https://modelcontextprotocol.io)工具。任何 MCP 客户端都能使用——
-Claude Code、Codex、Cursor、DeepSeek Harness 以及其他智能体框架。该包完全独立：
+Claude Code、Codex、Cursor 以及其他智能体框架。该包完全独立：
 运行时不依赖本仓库的其他代码，只与守护进程的 [HTTP API](/api/overview/) 和
 [`wx` CLI](/use/read/) 的配置约定耦合。
 
@@ -89,26 +89,6 @@ command = "npx"
 args = ["-y", "@agent-wechat/mcp-server"]
 env = { "AGENT_WECHAT_TOKEN_FILE" = "/srv/agent-wechat/api-token" }
 ```
-
-### DeepSeek Harness
-
-通过 `dsh-mcp-manager` 插件：
-
-```yaml
-- insert:
-    - id: agent-wechat
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: agent-wechat
-        transport: stdio
-        command: npx
-        args: ["-y", "@agent-wechat/mcp-server"]
-        env:
-          AGENT_WECHAT_TOKEN_FILE: /srv/agent-wechat/api-token
-```
-
-工具会以 `mcp__agent-wechat__wechat_status` 和
-`mcp__agent-wechat__wechat_push` 的形式呈现给模型。
 
 ## 推送投递
 

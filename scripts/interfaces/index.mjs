@@ -90,15 +90,7 @@ export const steps = [
       ["node", ["packages/openclaw-extension/scripts/interface-listing.mjs", ...(check ? ["--check"] : [])]],
     ],
   },
-  {
-    name: "dsh",
-    label: "DSH plugin",
-    sources: ["packages/deepseek-harness-extension/", "interfaces/dsh/", "pnpm-lock.yaml"],
-    commands: (check) => [
-      ["pnpm", ["turbo", "run", "build", "--filter=@agent-wechat/deepseek-harness-extension", "--output-logs=errors-only"]],
-      ["node", ["packages/deepseek-harness-extension/scripts/interface-listing.mjs", ...(check ? ["--check"] : [])]],
-    ],
-  },
+
   {
     name: "mcp",
     label: "MCP server",

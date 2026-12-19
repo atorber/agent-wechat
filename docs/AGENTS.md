@@ -11,7 +11,6 @@ The sidebar is defined in `docs/sidebar.mjs`, and every page belongs to exactly 
 | Get started (`start/`) | "I know nothing about this. How do I get it running?" | One path per way of running it, in order: desktop app, CLI on one machine, OpenClaw, daemon on a server, reaching it from other machines | Every option and flag; troubleshooting; anything after the first message works |
 | Use it (`use/`) | "How do I do X?" | Pages by **scenario** (reading chats, sending, media, contacts, groups, calls, settings, maintenance, troubleshooting). Show the app, CLI and API ways side by side with `<Tabs syncKey="client">` | A page per interface or per small feature; internal states, error plumbing, protocol detail |
 | OpenClaw agents (`openclaw/`) | "How do I set up and shape my agent?" | Which chats the agent answers, what it can do, voice notes and media, stickers, calls, memory | Installing OpenClaw or the plugin (Get started); tool parameter lists (Reference) |
-| DeepSeek Harness agents (`deepseek-harness/`) | "How do I set up and shape my DeepSeek Harness agent?" | DeepSeek Harness bundle setup, daemon modes, access, tools, read receipts, stickers, calls and memory | Installing DSH itself; general WeChat tasks (Use it); OpenClaw-specific behavior |
 | Build on the API (`api/`) | "How do I write my own client?" | An overview (tokens, resources, events, idempotency), then a few scenarios: receive events, send reliably, calls over WebSocket, using the Rust crates | Every route and field (Reference) |
 | How it works (`how-it-works/`) | "Why does it work this way?" | Architecture, data flow, storage layout, design reasons | Steps to follow; flag or route lists |
 | Reference (`reference/`) | "What exactly does this flag, route or key do?" | One page per interface: CLI, HTTP API, configuration, OpenClaw tools, Rust crates. Sorted by interface only, never by scenario | Tutorials and scenarios |
@@ -45,7 +44,6 @@ Find the page that owns the topic and add to it.
 | Which chats the OpenClaw agent answers, read receipts | `openclaw/access`, `openclaw/read-receipts` |
 | Attachments, transcription and voice notes for the OpenClaw agent | `openclaw/media` |
 | OpenClaw agent stickers, calls, call memory | `openclaw/stickers`, `openclaw/calling`, `openclaw/call-memory` |
-| DeepSeek Harness setup, modes, access, tools, read receipts, stickers, calls and memory | `deepseek-harness/` |
 | First request, resources, events, idempotency for API clients | `api/overview` |
 | Tokens and scopes | `api/tokens` |
 | Stickers, call control and call media over the API | `api/stickers`, `api/calls`, `api/call-media` |

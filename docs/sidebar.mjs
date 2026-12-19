@@ -50,20 +50,6 @@ export const sidebar = [
     ],
   },
   {
-    label: "DeepSeek Harness agents",
-    translations: { "zh-CN": "DeepSeek Harness 智能体" },
-    items: [
-      "deepseek-harness/setup",
-      "deepseek-harness/modes",
-      "deepseek-harness/tools",
-      "deepseek-harness/access",
-      "deepseek-harness/read-receipts",
-      "deepseek-harness/stickers",
-      "deepseek-harness/calling",
-      "deepseek-harness/call-memory",
-    ],
-  },
-  {
     label: "Build on the API",
     translations: { "zh-CN": "基于 API 开发" },
     items: ["api/overview", "api/tokens", "api/stickers", "api/calls", "api/call-media", "api/rust"],
