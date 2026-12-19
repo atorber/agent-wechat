@@ -49,6 +49,7 @@ import { MomentComposerProvider } from "./moments/moment-composer-context.tsx";
 import { useMomentFeedStatus } from "./moments/use-moment-feed-status.ts";
 import { useMomentNotices } from "./moments/use-moment-notices.ts";
 import { ShellWorkspace } from "./shell-workspace.tsx";
+import type { AppId } from "./apps/types.ts";
 import "./style.css";
 import "./primitives/spinner.css";
 import "./onboarding.css";
@@ -103,7 +104,17 @@ function homeRoute(connection: Connection, accounts: Account[]): Exclude<Route, 
   if (!returning) return { name: "accounts", server };
   const section = connection.cache.view(returning.id).section;
   const name =
-    section === "me" ? "me" : section === "contacts" ? "contacts" : section === "favorites" ? "favorites" : section === "moments" ? "moments" : "chats";
+    section === "me"
+      ? "me"
+      : section === "contacts"
+        ? "contacts"
+        : section === "favorites"
+          ? "favorites"
+          : section === "moments"
+            ? "moments"
+            : section === "workplace"
+              ? "workplace"
+              : "chats";
   return { name, server, account: returning.id };
 }
 function App() {
@@ -611,16 +622,18 @@ function Chats({
   const lastView = useRef<ViewRoute>({ name: "chats", ...here });
   if (isViewRoute(route)) lastView.current = route;
   const view = isViewRoute(route) ? route : lastView.current;
-  const section: "chats" | "contacts" | "favorites" | "moments" | "me" =
+  const section: "chats" | "contacts" | "favorites" | "moments" | "workplace" | "me" =
     view.name === "me"
       ? "me"
-      : view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
-        ? "moments"
-        : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
-          ? "contacts"
-          : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
-            ? "favorites"
-            : "chats";
+      : view.name === "workplace" || view.name === "workplace-app"
+        ? "workplace"
+        : view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
+          ? "moments"
+          : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
+            ? "contacts"
+            : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
+              ? "favorites"
+              : "chats";
   const callSplitActive =
     callStageOpen &&
     callSplitChat &&
@@ -628,6 +641,7 @@ function Chats({
     view.name !== "contact-labels" &&
     section !== "favorites" &&
     section !== "moments" &&
+    section !== "workplace" &&
     section !== "me";
   const contactLabels = useContactLabels(connection, state.account, section === "contacts");
   const minimized = useMinimizedSidebar({ view, section: section === "contacts" ? "contacts" : "chats", account: state.account, connection, here, listRoute });
@@ -657,6 +671,7 @@ function Chats({
     view.name === "favorite" ||
     view.name === "favorite-new" ||
     section === "moments" ||
+    section === "workplace" ||
     section === "me";
   const conversationVisible = useConversationVisible({
     inChatsSection: section === "chats",
@@ -729,6 +744,8 @@ function Chats({
   const [simBody, setSimBody] = useState("Hello from the simulated phone."),
     [simStatus, setSimStatus] = useState("");
   const [find, setFind] = useState(false),
+    [sidePanelApp, setSidePanelApp] = useState<AppId | null>(null),
+    [sidePanelExpanded, setSidePanelExpanded] = useState(false),
     [inChat, setInChat] = useState("");
   useEffect(() => {
     setInChat("");
@@ -997,6 +1014,7 @@ function Chats({
         view.name === "contact-labels" ||
         section === "favorites" ||
         section === "moments" ||
+        section === "workplace" ||
         section === "me"
       ) {
         select(callTargetThreadId);
@@ -1040,7 +1058,7 @@ function Chats({
           localHubStatus={localHubStatus}
           setFocusTroubleshoot={setFocusTroubleshoot}
         />
-      ) : section !== "moments" && section !== "me" ? (
+      ) : section !== "moments" && section !== "workplace" && section !== "me" ? (
         <ChatsSidebar
           connection={connection}
           state={state}
@@ -1182,6 +1200,11 @@ function Chats({
           setMentionProblems={setMentionProblems}
           openContactCard={openContactCard}
           openMessageSenderCard={openMessageSenderCard}
+          sidePanelApp={sidePanelApp}
+          sidePanelExpanded={sidePanelExpanded}
+          onSelectSidePanelApp={(appId) => setSidePanelApp(appId)}
+          onToggleSidePanelExpand={() => setSidePanelExpanded((expanded) => !expanded)}
+          onCloseSidePanel={() => setSidePanelApp(null)}
         />
       </MomentComposerProvider>
       {callController && state.account && (

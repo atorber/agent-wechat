@@ -23,6 +23,8 @@ const samples = {
   "moment-notices": { server: "hub-1", account: "account-1" },
   "moment-detail": { server: "hub-1", account: "account-1", postId: "900001" },
   me: { server: "hub-1", account: "account-1" },
+  workplace: { server: "hub-1", account: "account-1" },
+  "workplace-app": { server: "hub-1", account: "account-1", app: "todo" },
   "new-chat": { server: "hub-1", account: "account-1" },
   settings: { server: "hub-1", account: "account-1" },
 };

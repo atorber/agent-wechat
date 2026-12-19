@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod apps_service;
 mod call_notifications;
 mod calls;
 mod config;
@@ -219,6 +220,7 @@ pub struct DesktopState {
     calls: calls::CallManager,
     updates: updates::Updates,
     media_stream: media_stream::MediaStreamState,
+    apps_service: apps_service::AppsServiceManager,
 }
 
 impl Deref for Desktop {
@@ -301,6 +303,8 @@ impl Desktop {
         binaries: PathBuf,
     ) -> Self {
         let notifications = notifications::Notifications::from_config(&config);
+        let apps_data = data.parent().unwrap_or(&data).join("apps");
+        let apps_service = apps_service::AppsServiceManager::new(apps_data, binaries.clone());
         Self(Arc::new(DesktopState {
             app,
             inner: Mutex::new(Inner {
@@ -323,6 +327,7 @@ impl Desktop {
             calls: calls::CallManager::default(),
             updates: updates::Updates::default(),
             media_stream: media_stream::MediaStreamState::new(),
+            apps_service,
         }))
     }
     fn clear_hub_pid(&self, expected: u32) {
@@ -999,6 +1004,7 @@ impl Desktop {
     }
     async fn stop(&self) -> Result<()> {
         self.stop_hub().await?;
+        self.apps_service.stop_local().await;
         media_stream::MediaStreamState::replace_active(&mut self.inner.lock().await.active, None);
         self.media_stream.shutdown();
         self.notifications.cancel.cancel();
@@ -1667,7 +1673,10 @@ fn main() {
             transport::http_body_chunk,
             transport::http_request,
             transport::http_ack,
-            transport::http_cancel
+            transport::http_cancel,
+            apps_service::apps_service_request,
+            apps_service::apps_service_config,
+            apps_service::apps_service_set_remote
         ])
         .build(tauri::generate_context!())
         .expect("Cannot initialize AgentWechat")
@@ -1685,6 +1694,7 @@ fn main() {
             tauri::RunEvent::Exit => {
                 let desktop = app.state::<Desktop>();
                 desktop.calls.cancel_now();
+                desktop.apps_service.stop_now();
                 desktop.stop_hub_now();
             }
             _ => {}

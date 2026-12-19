@@ -2424,5 +2424,70 @@
     "wechatIdBadge": "ID: {{id}}",
     "wechatIdMobileOnly": "Changeable in mobile WeChat only.",
     "zoom": "Zoom"
+  },
+  "sidePanel": {
+    "apps": {
+      "files": {
+        "description": "Shared files and documents from {{name}} will appear here.",
+        "label": "Files"
+      },
+      "links": {
+        "description": "Shared links and articles from {{name}} will appear here.",
+        "label": "Links"
+      },
+      "notes": {
+        "description": "Notes and pinned items for {{name}} will appear here.",
+        "label": "Notes"
+      },
+      "todos": {
+        "description": "Track todo items for {{name}} here.",
+        "label": "Todo"
+      }
+    },
+    "appsMenu": "Apps",
+    "close": "Close side panel",
+    "expandWidth": "Expand side panel",
+    "restoreWidth": "Restore side panel width",
+    "title": "Side panel"
+  },
+  "todos": {
+    "addAction": "Add to Todo",
+    "addButton": "Add todo",
+    "addPlaceholder": "Add a todo…",
+    "added": "Added to Todo",
+    "alreadyAdded": "Already in Todo",
+    "clearCompleted": "Clear completed",
+    "completedCount": "Completed ({{count}})",
+    "completedSection": "Completed todos",
+    "deleteItem": "Delete todo",
+    "emptyHint": "Add a todo above or choose Add to Todo from a message in {{name}}.",
+    "emptyTitle": "No todos yet",
+    "fromSender": "From {{name}}",
+    "loadFailed": "Couldn’t load todos",
+    "loading": "Loading todos…",
+    "markComplete": "Mark complete",
+    "markIncomplete": "Mark incomplete",
+    "pendingCount": "Todo ({{count}})",
+    "pendingSection": "Pending todos",
+    "retry": "Retry",
+    "saveFailed": "Couldn’t save todo"
+  },
+  "workplace": {
+    "allConversations": "all chats",
+    "back": "Back to Workplace",
+    "bannerSubtitle": "Manage todos and future apps across your chats in one place.",
+    "bannerTitle": "Your Workplace",
+    "comingSoon": "Coming soon",
+    "featuredTitle": "Featured Apps",
+    "filterAll": "All ({{count}})",
+    "quickApps": "Quick apps",
+    "refresh": "Refresh",
+    "tabAll": "All Apps",
+    "tabRecommended": "Recommended",
+    "title": "Workplace",
+    "todoEmptyHint": "Add a todo above or choose Add to Todo from any chat message.",
+    "todoFiltersLabel": "Filter todos",
+    "todoPlaceholder": "Add a Workplace todo…",
+    "todoSubtitle": "Todos from all groups, friends, and Workplace"
   }
 }
