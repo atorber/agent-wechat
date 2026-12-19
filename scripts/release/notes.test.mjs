@@ -17,6 +17,7 @@ async function fixture(
   for (const [directory, name, notes] of [
     ["cli", "@agent-wechat/cli", cliNotes],
     ["openclaw-extension", "@agent-wechat/agent-wechat", pluginNotes],
+
     ["desktop", "@agent-wechat/desktop", desktopNotes],
     ["rust-crates", "@agent-wechat/rust-crates", crateNotes],
   ]) {
