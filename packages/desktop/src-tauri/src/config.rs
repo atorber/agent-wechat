@@ -49,6 +49,13 @@ pub struct Config {
     /// while "This device" is selected. Either way it stops when the app quits.
     #[serde(default)]
     pub keep_local_hub_running: bool,
+    /// Optional remote `apps-service` base URL for multi-device sync.
+    /// When `None`, the desktop app starts its bundled local `apps-service`.
+    #[serde(default)]
+    pub apps_service_endpoint: Option<String>,
+    /// Optional bearer token sent to the configured remote `apps-service`.
+    #[serde(default)]
+    pub apps_service_token: Option<String>,
 }
 fn enabled() -> bool {
     true
@@ -76,6 +83,8 @@ impl Default for Config {
             update_prereleases: None,
             language: None,
             keep_local_hub_running: false,
+            apps_service_endpoint: None,
+            apps_service_token: None,
         }
     }
 }
@@ -179,6 +188,9 @@ impl Config {
             if crate::i18n::supported(language).is_none() {
                 bail!("Unsupported display language");
             }
+        }
+        if let Some(ep) = self.apps_service_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            endpoint(ep)?;
         }
         Ok(())
     }
