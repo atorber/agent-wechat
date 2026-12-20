@@ -92,38 +92,12 @@ const RX_VIDEO_QUEUE_FRAMES: usize = 32;
 
 type ConferenceTrackUpdate = Arc<Mutex<Option<Vec<(u16, u32)>>>>;
 
-struct RxFrameSender {
-    tx: Option<SyncSender<ReassembledVideoFrame>>,
-    pending_drops: BTreeSet<u32>,
-}
-
-impl RxFrameSender {
-    fn send_or_mark_drop(&mut self, track_id: u32, mut frame: ReassembledVideoFrame) -> bool {
-        let Some(tx) = self.tx.as_ref() else {
-            return false;
-        };
-        if self.pending_drops.contains(&track_id) {
-            frame.prior_frames_dropped = true;
-        }
-        match tx.try_send(frame) {
-            Ok(()) => {
-                self.pending_drops.remove(&track_id);
-                false
-            }
-            Err(mpsc::TrySendError::Full(_)) => {
-                self.pending_drops.insert(track_id);
-                true
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
-        }
-    }
-}
-
 /// Shared inbound video state bridging WeChat RSM reassembly to either direct
 /// pass-through or per-track FFmpeg transcoding on a dedicated worker thread
 /// so video decoding never blocks the 20 ms UDP audio loop.
 pub(super) struct VideoRxBridge {
     direct_peer_member: Option<u16>,
+    receive_format: Option<CallVideoFormat>,
     keyframe_requests: Mutex<Receiver<u32>>,
     self_keyframe_tx: SyncSender<u32>,
     peer_keyframe_tx: Option<SyncSender<()>>,
@@ -183,6 +157,7 @@ impl VideoRxBridge {
         };
         Self {
             direct_peer_member,
+            receive_format: format,
             keyframe_requests: Mutex::new(keyframe_rx),
             self_keyframe_tx,
             peer_keyframe_tx,
@@ -1004,16 +979,13 @@ impl DirectMediaHost for Host<'_> {
             .map_err(|_| anyhow::anyhow!("Call owner unavailable"))
     }
     fn receive_pcm(&self, samples: &[i16]) -> Result<()> {
-        let (sink, runtime) = self.owner.context("Call owner unavailable")?;
-        runtime
-            .block_on(sink.audio(samples))
-            .map_err(|_| anyhow::anyhow!("Call audio receiver unavailable"))
+        let (sink, rt) = self.owner.context("Call owner unavailable")?;
+        admission::deliver_pcm(self.worker, sink, rt.block_on(sink.audio(samples)))
     }
     fn receive_pcm_at(&self, sample_offset: u64, samples: &[i16]) -> Result<()> {
-        let (sink, runtime) = self.owner.context("Call owner unavailable")?;
-        runtime
-            .block_on(sink.audio_at(sample_offset, samples))
-            .map_err(|_| anyhow::anyhow!("Call audio receiver unavailable"))
+        let (sink, rt) = self.owner.context("Call owner unavailable")?;
+        let res = rt.block_on(sink.audio_at(sample_offset, samples));
+        admission::deliver_pcm(self.worker, sink, res)
     }
     fn record(&self, metric: MediaMetric, count: u64) {
         let metrics = &self.worker.metrics;
@@ -1074,6 +1046,9 @@ impl DirectMediaHost for Host<'_> {
     }
     fn prefer_live98_tx(&self) -> bool {
         self.video.is_some_and(|v| v.prefer_live98)
+    }
+    fn max_receive_video_size_format(&self) -> u32 {
+        p2s_size_format_for_receive(self.video.and_then(|v| v.receive_format))
     }
 }
 
