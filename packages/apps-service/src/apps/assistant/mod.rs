@@ -6,7 +6,7 @@ pub mod store;
 
 use crate::{
     apps::assistant::{
-        config::AssistantRuntimeOptions, routes::AssistantState, runtime::DshSupervisor,
+        config::AssistantRuntimeOptions, routes::AssistantState, runtime::SharedSupervisor,
     },
     core::app::{AppContext, AppManifest, AppModule, Migration},
 };
@@ -56,14 +56,23 @@ CREATE TABLE IF NOT EXISTS assistant_settings (
 "#,
 }];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AssistantApp {
-    options: AssistantRuntimeOptions,
+    supervisor: SharedSupervisor,
 }
 
 impl AssistantApp {
+    /// An assistant that owns its DSH runtime, configured with `options`.
     pub fn with_options(options: AssistantRuntimeOptions) -> Self {
-        Self { options }
+        Self {
+            supervisor: SharedSupervisor::new(options),
+        }
+    }
+
+    /// An assistant that shares one DSH runtime with the other apps built on
+    /// `supervisor`.
+    pub fn with_shared_supervisor(supervisor: SharedSupervisor) -> Self {
+        Self { supervisor }
     }
 }
 
@@ -85,7 +94,7 @@ impl AppModule for AssistantApp {
     }
 
     fn router(&self, ctx: AppContext) -> Router {
-        let supervisor = DshSupervisor::new(ctx.db.clone(), self.options.clone());
+        let supervisor = self.supervisor.get_or_init(ctx.db.clone());
         let state = AssistantState { ctx, supervisor };
         Router::new()
             .route("/status", get(routes::get_status))

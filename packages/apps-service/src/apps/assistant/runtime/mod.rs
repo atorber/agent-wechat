@@ -2,9 +2,8 @@ use crate::{
     apps::assistant::{
         config::{AssistantRuntimeOptions, ResolvedRuntimeConfig},
         protocol::{
-            project_dsh_event, ApprovalOutcome, ApprovalRequestParams, ApprovalRequestResult,
-            AskUserQuestionAnswer, AssistantEventKind, InitializeCapabilities, InitializeParams,
-            SdkTextBlock, SdkUserQuestionCancelled, SdkUserQuestionRequest, SdkUserQuestionResult,
+            project_dsh_event, ApprovalOutcome, AssistantEventKind, InitializeCapabilities,
+            InitializeParams, SdkTextBlock, SdkUserQuestionCancelled, SdkUserQuestionResult,
             SessionEventNotification, SessionQueryParams, SessionResumeParams, SessionStatus,
             SessionStatusNotification,
         },
@@ -28,9 +27,14 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, Command},
-    sync::{oneshot, watch, Mutex},
+    sync::{mpsc, oneshot, watch, Mutex},
 };
-use uuid::Uuid;
+
+mod server_requests;
+mod shared;
+
+use server_requests::handle_server_request;
+pub use shared::SharedSupervisor;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -136,6 +140,9 @@ struct SharedState {
     db: DbPool,
     watchers: Mutex<HashMap<String, watch::Sender<u64>>>,
     dsh_to_local: Mutex<HashMap<String, String>>,
+    /// Raw `session.event` payloads forwarded to one-off turns that no
+    /// assistant session tracks (see `shared`).
+    event_taps: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
     pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     pending_questions: Mutex<HashMap<String, PendingQuestion>>,
     runtime: Mutex<Option<Arc<RunningDsh>>>,
@@ -165,6 +172,21 @@ impl SharedState {
 
     async fn resolve_local_session_id(&self, dsh_session_id: &str) -> Option<String> {
         self.dsh_to_local.lock().await.get(dsh_session_id).cloned()
+    }
+
+    /// Forward one raw `session.event` payload to the tap of a one-off turn, if
+    /// any is listening for this DSH session.
+    async fn forward_event(&self, dsh_session_id: &str, event: &Value) {
+        let taps = self.event_taps.lock().await;
+        if let Some(tx) = taps.get(dsh_session_id) {
+            let _ = tx.send(event.clone());
+        }
+    }
+
+    /// Drop every tap. The turns they belong to can no longer make progress
+    /// once the runtime they listen to is gone.
+    async fn close_event_taps(&self) {
+        self.event_taps.lock().await.clear();
     }
 
     async fn clear_pending_requests(&self) {
@@ -216,6 +238,7 @@ impl DshSupervisor {
             db,
             watchers: Mutex::new(HashMap::new()),
             dsh_to_local: Mutex::new(HashMap::new()),
+            event_taps: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
             runtime: Mutex::new(None),
@@ -246,7 +269,11 @@ impl DshSupervisor {
                     .await
                     .map(|ids| !ids.is_empty())
                     .unwrap_or(false);
-                if busy {
+                // A one-off turn (a daily report) has no row in the session
+                // store, so its tap is what tells the reaper it is still
+                // waiting for the runtime.
+                let tapped = !shared.event_taps.lock().await.is_empty();
+                if busy || tapped {
                     continue;
                 }
                 let mut guard = shared.runtime.lock().await;
@@ -287,20 +314,9 @@ impl DshSupervisor {
         prompt_text: String,
         needs_resume: bool,
     ) -> Result<(), ApiError> {
-        let dsh_bin = cfg.dsh_bin.clone().ok_or_else(|| {
-            ApiError::unavailable(
-                "DSH CLI is not installed or could not be found. Install @deepseek-ai/dsh or set dshPath.",
-            )
-        })?;
         self.register_session(&dsh_session_id, &local_session_id)
             .await;
-
-        let rt = self
-            .ensure_runtime(dsh_bin, cfg)
-            .await
-            .map_err(ApiError::unavailable)?;
-        *rt.last_used.lock().await = Instant::now();
-
+        let rt = self.open_turn(cfg).await?;
         if needs_resume {
             let already_loaded = rt
                 .active_dsh_sessions
@@ -317,6 +333,32 @@ impl DshSupervisor {
                 }
             }
         }
+        self.send_query(&rt, dsh_session_id, prompt_text).await
+    }
+
+    /// Make sure a DSH runtime with the configured binary, provider and model
+    /// is running, and mark it as used. Every turn starts here.
+    async fn open_turn(&self, cfg: &ResolvedRuntimeConfig) -> Result<Arc<RunningDsh>, ApiError> {
+        let dsh_bin = cfg.dsh_bin.clone().ok_or_else(|| {
+            ApiError::unavailable(
+                "DSH CLI is not installed or could not be found. Install @deepseek-ai/dsh or set dshPath.",
+            )
+        })?;
+        let rt = self
+            .ensure_runtime(dsh_bin, cfg)
+            .await
+            .map_err(ApiError::unavailable)?;
+        *rt.last_used.lock().await = Instant::now();
+        Ok(rt)
+    }
+
+    /// Send one prompt to a DSH session and wait for the query to be accepted.
+    async fn send_query(
+        &self,
+        rt: &Arc<RunningDsh>,
+        dsh_session_id: String,
+        prompt_text: String,
+    ) -> Result<(), ApiError> {
         rt.active_dsh_sessions
             .lock()
             .await
@@ -339,6 +381,7 @@ impl DshSupervisor {
         if let Some(rt) = running {
             rt.terminate().await;
         }
+        self.shared.close_event_taps().await;
         self.shared.clear_pending_requests().await;
         let running_ids = store::list_running_session_ids(&self.shared.db).await?;
         for id in running_ids {
@@ -449,7 +492,8 @@ impl DshSupervisor {
                 .await
                 .map(|ids| !ids.is_empty())
                 .unwrap_or(false);
-            if rt.key != desired && busy && rt.is_alive().await {
+            let tapped = !self.shared.event_taps.lock().await.is_empty();
+            if rt.key != desired && (busy || tapped) && rt.is_alive().await {
                 return Err(
                     "Another assistant turn is currently running; stop it before switching models."
                         .to_string(),
@@ -457,6 +501,7 @@ impl DshSupervisor {
             }
             self.shared.runtime.lock().await.take();
             rt.terminate().await;
+            self.shared.close_event_taps().await;
         }
 
         let started = spawn_and_initialize(desired, cfg, self.shared.clone()).await?;
@@ -573,6 +618,7 @@ async fn spawn_and_initialize(
             };
             dispatch_frame(&rt_strong, &shared_for_reader, frame).await;
         }
+        shared_for_reader.close_event_taps().await;
         if let Some(rt_strong) = rt_weak.upgrade() {
             let mut pending = rt_strong.pending_rpc.lock().await;
             for (_, tx) in pending.drain() {
@@ -673,6 +719,7 @@ async fn handle_notification(shared: &SharedState, method: &str, params: Value) 
             let Ok(note) = serde_json::from_value::<SessionEventNotification>(params) else {
                 return;
             };
+            shared.forward_event(&note.session_id, &note.event).await;
             let Some(local_id) = shared.resolve_local_session_id(&note.session_id).await else {
                 return;
             };
@@ -717,139 +764,5 @@ async fn handle_notification(shared: &SharedState, method: &str, params: Value) 
             }
         }
         _ => {}
-    }
-}
-
-async fn handle_server_request(
-    rt: Arc<RunningDsh>,
-    shared: Arc<SharedState>,
-    id: Value,
-    method: String,
-    params: Value,
-) {
-    match method.as_str() {
-        "approval/request" => {
-            let Ok(req) = serde_json::from_value::<ApprovalRequestParams>(params) else {
-                let _ = rt
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": "invalid approval/request params" }
-                    }))
-                    .await;
-                return;
-            };
-            let Some(local_id) = shared.resolve_local_session_id(&req.session_id).await else {
-                let _ = rt
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": ApprovalRequestResult { outcome: ApprovalOutcome::Rejected }
-                    }))
-                    .await;
-                return;
-            };
-            let request_id = Uuid::new_v4().to_string();
-            let (tx, rx) = oneshot::channel();
-            shared.pending_approvals.lock().await.insert(
-                request_id.clone(),
-                PendingApproval {
-                    session_id: local_id.clone(),
-                    tx,
-                },
-            );
-            shared
-                .record_and_notify(
-                    &local_id,
-                    AssistantEventKind::ApprovalRequest,
-                    json!({
-                        "requestId": request_id,
-                        "toolName": req.tool_name,
-                        "callId": req.call_id,
-                        "reason": req.reason,
-                    }),
-                )
-                .await;
-            tokio::spawn(async move {
-                let outcome = rx.await.unwrap_or(ApprovalOutcome::Cancelled);
-                let _ = rt
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": ApprovalRequestResult { outcome },
-                    }))
-                    .await;
-            });
-        }
-        "user-question/ask" => {
-            let Ok(req) = serde_json::from_value::<SdkUserQuestionRequest>(params) else {
-                let _ = rt
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": "invalid user-question/ask params" }
-                    }))
-                    .await;
-                return;
-            };
-            let Some(local_id) = shared.resolve_local_session_id(&req.session_id).await else {
-                let _ = rt
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "cancelled": true }
-                    }))
-                    .await;
-                return;
-            };
-            let request_id = req.request_id.clone();
-            let (tx, rx) = oneshot::channel();
-            shared.pending_questions.lock().await.insert(
-                request_id.clone(),
-                PendingQuestion {
-                    session_id: local_id.clone(),
-                    tx,
-                },
-            );
-            shared
-                .record_and_notify(
-                    &local_id,
-                    AssistantEventKind::QuestionRequest,
-                    json!({
-                        "requestId": request_id,
-                        "questions": req.questions,
-                    }),
-                )
-                .await;
-            tokio::spawn(async move {
-                let result = rx
-                    .await
-                    .unwrap_or(SdkUserQuestionResult::Cancelled { cancelled: true });
-                let result_val = match result {
-                    SdkUserQuestionResult::Answered(AskUserQuestionAnswer { answers }) => {
-                        json!({ "answers": answers })
-                    }
-                    SdkUserQuestionResult::Cancelled { cancelled } => {
-                        json!({ "cancelled": cancelled })
-                    }
-                };
-                let _ = rt
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": result_val,
-                    }))
-                    .await;
-            });
-        }
-        _ => {
-            let _ = rt
-                .send_json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": format!("method not found: {method}") }
-                }))
-                .await;
-        }
     }
 }

@@ -20,6 +20,11 @@ use zeroize::Zeroizing;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Writing a daily report is one model turn that the service allows three
+/// minutes for. The proxy has to wait longer than that, or it would drop a
+/// report the service is still generating and the user would see an error
+/// for a report that completes a moment later.
+const REPORT_GENERATION_TIMEOUT: Duration = Duration::from_secs(200);
 
 struct OwnedAppsService {
     child: Child,
@@ -93,6 +98,18 @@ fn validate_method(method: &str) -> Result<reqwest::Method> {
             reqwest::Method::from_bytes(upper.as_bytes()).context("Invalid HTTP method")
         }
         _ => bail!("Unsupported HTTP method for apps-service"),
+    }
+}
+
+/// How long to wait for one request. Generating a daily report runs the model
+/// inside the request, so that route gets its own, longer budget; every other
+/// route keeps the short one.
+fn request_timeout(path: &str) -> Duration {
+    let path_only = path.split('?').next().unwrap_or(path);
+    if path_only.starts_with("/v1/apps/report/reports/") && path_only.ends_with("/generate") {
+        REPORT_GENERATION_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
     }
 }
 
@@ -255,7 +272,10 @@ impl AppsServiceManager {
         let (endpoint, token) = self.ensure_target(remote).await?;
         let url = format!("{endpoint}{}", request.path);
 
-        let mut builder = self.http.request(method, &url);
+        let mut builder = self
+            .http
+            .request(method, &url)
+            .timeout(request_timeout(&request.path));
         if let Some(token) = token.as_deref().filter(|t| !t.trim().is_empty()) {
             builder = builder.bearer_auth(token);
         }
@@ -390,5 +410,32 @@ mod tests {
         assert!(validate_method("GET").is_ok());
         assert!(validate_method("PATCH").is_ok());
         assert!(validate_method("TRACE").is_err());
+    }
+
+    #[test]
+    fn report_generation_gets_a_longer_timeout() {
+        assert_eq!(
+            request_timeout("/v1/apps/report/reports/2026-12-20/generate"),
+            REPORT_GENERATION_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout("/v1/apps/report/reports/2026-12-20/generate?x=1"),
+            REPORT_GENERATION_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout("/v1/apps/report/reports/2026-12-20"),
+            REQUEST_TIMEOUT
+        );
+        assert_eq!(request_timeout("/v1/apps/report/reports"), REQUEST_TIMEOUT);
+        assert_eq!(request_timeout("/v1/apps/report/status"), REQUEST_TIMEOUT);
+        assert_eq!(
+            request_timeout("/v1/apps/assistant/sessions/s1/messages"),
+            REQUEST_TIMEOUT
+        );
+        // Only the report app's route gets the longer budget.
+        assert_eq!(
+            request_timeout("/v1/apps/todo/reports/x/generate"),
+            REQUEST_TIMEOUT
+        );
     }
 }
