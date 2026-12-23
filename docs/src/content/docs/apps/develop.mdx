@@ -1,0 +1,161 @@
+---
+title: Develop an app
+description: Add a new backend module, right-side panel, message action, and optional Workplace view using Todo as a template.
+---
+
+This guide shows how to add a new app (for example, `notes`) using the existing **Todo** app (`todo`) as the reference implementation. See [App architecture](/apps/architecture/) for how the pieces connect.
+
+## 1. Add a backend module in `packages/apps-service/`
+
+1. Create `packages/apps-service/src/apps/<id>/mod.rs` and implement the `AppModule` trait from `src/core/app.rs`:
+
+   ```rust
+   use crate::core::{
+       app::{AppContext, AppManifest, AppModule, Migration},
+       error::ApiError,
+       scope::AppScope,
+   };
+   use axum::{routing::get, Json, Router};
+
+   const MIGRATIONS: &[Migration] = &[Migration {
+       version: 1,
+       sql: r#"
+   CREATE TABLE IF NOT EXISTS notes_items (
+     id         TEXT PRIMARY KEY,
+     server_id  TEXT NOT NULL DEFAULT '',
+     account_id TEXT NOT NULL,
+     thread_id  TEXT NOT NULL,
+     content    TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE INDEX IF NOT EXISTS idx_notes_items_scope_created
+     ON notes_items (server_id, account_id, thread_id, created_at DESC);
+   "#,
+   }];
+
+   pub struct NotesApp;
+
+   impl AppModule for NotesApp {
+       fn id(&self) -> &'static str {
+           "notes"
+       }
+
+       fn manifest(&self) -> AppManifest {
+           AppManifest {
+               id: "notes",
+               name: "Notes",
+               version: "0.1.0",
+           }
+       }
+
+       fn migrations(&self) -> &'static [Migration] {
+           MIGRATIONS
+       }
+
+       fn router(&self, ctx: AppContext) -> Router {
+           Router::new()
+               .route("/items", get(list_items))
+               .with_state(ctx)
+       }
+   }
+   ```
+
+   Prefix every table and index with `<id>_`, run blocking SQLite work through `ctx.db.run(...)`, and validate `AppScope` on every request so hubs, accounts, and chats stay isolated.
+
+2. Register the module in `packages/apps-service/src/apps/mod.rs`:
+
+   ```rust
+   pub mod notes;
+   pub mod todo;
+
+   pub fn registered_apps() -> Vec<Box<dyn AppModule>> {
+       vec![Box::new(todo::TodoApp), Box::new(notes::NotesApp)]
+   }
+   ```
+
+   `build_router` automatically applies the module's migrations, includes its manifest in `GET /v1/apps`, and mounts its router under `/v1/apps/<id>`.
+
+3. Add tests in `packages/apps-service/src/apps/<id>/tests.rs` using `DbPool::open_in_memory()` and `build_router(...)`, following `src/apps/todo/tests.rs` for CRUD, deduplication, scope isolation, and bearer auth checks.
+
+## 2. Add a frontend module in `packages/client-ui/src/apps/`
+
+1. Create `packages/client-ui/src/apps/<id>/` modeled after `src/apps/todo/`:
+   - **`<id>-store.ts`:** An in-memory store (`useSyncExternalStore`) keyed by `${serverId}:${accountId}:${threadId}` that calls `/v1/apps/<id>/...` through `AppsClient`. Do not persist app data in `localStorage`.
+   - **`<id>-panel.tsx` and `<id>-panel.css`:** The right-side panel component receiving `AppPanelProps` (`{ scope, conversationTitle, client }`). Use shared theme tokens (`--surface`, `--canvas`, `--line`, `--ink`, `--muted`, `--accent`), support `.dark` mode, and render loading (`Spinner`), empty, and error/retry states.
+   - **`index.ts`:** Export an `AppDefinition` object:
+
+   ```ts
+   import { NotebookPen } from "lucide-react";
+   import { t } from "../../i18n.ts";
+   import type { AppDefinition } from "../types.ts";
+   import { NotesPanel } from "./notes-panel.tsx";
+
+   export const notesApp: AppDefinition = {
+     id: "notes",
+     icon: NotebookPen,
+     label: () => t("sidePanel.apps.notes.label"),
+     description: (name) => t("sidePanel.apps.notes.description", { name }),
+     Panel: NotesPanel,
+     messageAction: {
+       id: "save-to-notes",
+       label: () => t("notes.addAction"),
+       canApply: (message) => !message.recall,
+       async execute({ scope, message, client, openApp }) {
+         // Save through client.request("POST", "/v1/apps/notes/items", ...).
+         openApp();
+         return t("notes.added");
+       },
+     },
+   };
+   ```
+
+   Always use literal string keys inside `t("...")` calls so TypeScript and `pnpm i18n check` can verify every key.
+
+2. If introducing a new ID, add it to the `AppId` union in `packages/client-ui/src/apps/types.ts`.
+3. Register the exported `AppDefinition` in `packages/client-ui/src/apps/registry.ts` (`APP_REGISTRY`).
+4. Add the English UI strings to `packages/client-ui/locales/en.json`.
+
+Once registered, `ChatHeader`, `SidePanel`, and `MessageActions` pick up the app automatically—no host changes are required.
+
+## 3. Add a Workplace view (optional)
+
+To make the app openable from the left-rail **Workplace** (`/{server}/{account}/workplace/<id>`):
+
+1. Support querying without `threadId` in your backend `GET /items` handler so Workplace can list items across all chats for an account (see `list_items` in `packages/apps-service/src/apps/todo/mod.rs`).
+2. Create `packages/client-ui/src/workplace/workplace-<id>-view.tsx` modeled on `workplace-todo-view.tsx`.
+3. Add the app ID to `WORKPLACE_ENABLED_APPS` in `packages/client-ui/src/workplace/workplace-workspace.tsx` and render your view when `view.name === "workplace-app" && view.app === "<id>"`.
+
+## 4. Run locally and bundle for desktop
+
+For browser development, start `apps-service` with CORS enabled for your frontend origin:
+
+```bash
+cargo run --manifest-path packages/apps-service/Cargo.toml -- --cors-origin http://127.0.0.1:5173,http://127.0.0.1:5174
+```
+
+The origin must match the address in the browser's address bar exactly: `pnpm client:dev` serves `http://127.0.0.1:5173`, and `pnpm --filter @agent-wechat/client-ui connect` serves the port given by `CLIENT_UI_PORT`. Pass several origins separated by commas when both frontends run at once. A request from an origin that is not listed gets no `Access-Control-Allow-Origin` header, so the browser blocks it.
+
+Set `VITE_APPS_SERVICE_URL` (and optionally `VITE_APPS_SERVICE_TOKEN`) if the service runs on a different address than `http://127.0.0.1:6180`.
+
+For the Tauri desktop app, build the release binary and copy it into `packages/desktop/src-tauri/binaries/` (or run `packages/desktop/scripts/prepare-sidecars.mjs`):
+
+```bash
+cargo build --release --manifest-path packages/apps-service/Cargo.toml
+```
+
+## 5. Verify before opening a PR
+
+```bash
+cargo test --manifest-path packages/apps-service/Cargo.toml
+cargo clippy --manifest-path packages/apps-service/Cargo.toml --all-targets -- -D warnings
+cargo check --manifest-path packages/desktop/src-tauri/Cargo.toml
+pnpm --filter @agent-wechat/client-ui build
+pnpm i18n check
+pnpm lint
+pnpm code-size
+```
+
+:::note[Good to know]
+Use native `<input type="checkbox">` elements (not `<button role="checkbox">`) for checkable items so Biome's accessibility lint stays clean. If you add or change UI routes, run `pnpm interfaces` and commit the updated `interfaces/ui/routes.txt`.
+:::

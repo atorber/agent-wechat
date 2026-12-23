@@ -22,7 +22,9 @@ pub struct NotificationAccount {
     pub account_id: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Unknown fields are ignored: settings written by another build (for example main's
+// `webhookEnabled` from 4.12.0) must load here instead of failing at startup.
+#[serde(rename_all = "camelCase")]
 pub struct Config {
     pub schema_version: u32,
     pub installation_id: String,
@@ -49,6 +51,13 @@ pub struct Config {
     /// while "This device" is selected. Either way it stops when the app quits.
     #[serde(default)]
     pub keep_local_hub_running: bool,
+    /// Optional remote `apps-service` base URL for multi-device sync.
+    /// When `None`, the desktop app starts its bundled local `apps-service`.
+    #[serde(default)]
+    pub apps_service_endpoint: Option<String>,
+    /// Optional bearer token sent to the configured remote `apps-service`.
+    #[serde(default)]
+    pub apps_service_token: Option<String>,
 }
 fn enabled() -> bool {
     true
@@ -76,6 +85,8 @@ impl Default for Config {
             update_prereleases: None,
             language: None,
             keep_local_hub_running: false,
+            apps_service_endpoint: None,
+            apps_service_token: None,
         }
     }
 }
@@ -179,6 +190,14 @@ impl Config {
             if crate::i18n::supported(language).is_none() {
                 bail!("Unsupported display language");
             }
+        }
+        if let Some(ep) = self
+            .apps_service_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            endpoint(ep)?;
         }
         Ok(())
     }
@@ -334,5 +353,18 @@ mod tests {
         config.notifications_enabled = true;
         assert!(config.notifications_for("hub-a", "account-a"));
         assert!(config.notification_disabled_accounts.is_empty());
+    }
+    #[test]
+    fn settings_from_a_newer_build_still_load() {
+        let directory = wechat_platform::private_tempdir("desktop-settings-").unwrap();
+        let path = directory.path().join("desktop.json");
+        Config::default().save(&path).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["webhookEnabled"] = serde_json::json!(false);
+        value["webhookUrl"] = serde_json::json!("https://hooks.example/wechat");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.local_port, 6174);
     }
 }
