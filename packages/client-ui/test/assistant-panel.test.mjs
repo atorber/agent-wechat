@@ -31,6 +31,7 @@ registerHooks({
 const { assistantStore } = await import("../src/apps/assistant/assistant-store.ts");
 const { AssistantTimeline } = await import("../src/apps/assistant/assistant-timeline.tsx");
 const { assistantApp } = await import("../src/apps/assistant/index.ts");
+const { turnErrorDetail, turnErrorText } = await import("../src/apps/assistant/turn-error.ts");
 
 function createFakeClient(handlers) {
   const calls = [];
@@ -234,4 +235,52 @@ test("AssistantTimeline renders unavailable state, quick chips, and approval car
   assert.match(approvalHtml, /Insert into chat/);
   assert.match(approvalHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(approvalHtml, /<script>/);
+});
+
+test("turn errors show a sentence chosen by code, with raw text as secondary detail", () => {
+  const byCode = { turn_failed: turnErrorText({ code: "turn_failed" }), unsupported_event: turnErrorText({ code: "unsupported_event" }) };
+  // The words come from en.json, so the English sentence is read from the catalog
+  // rather than repeated here; the two codes must read differently.
+  const en = JSON.parse(readFileSync(new URL("../locales/en.json", import.meta.url), "utf8"));
+  assert.equal(byCode.turn_failed, en.assistant.turnFailed);
+  assert.equal(byCode.unsupported_event, en.assistant.unsupportedEvent);
+  assert.notEqual(byCode.turn_failed, byCode.unsupported_event);
+  // No code (a row written before the service sent one) and an unknown code both read as a failed turn.
+  assert.equal(turnErrorText({ message: "provider quota reached" }), en.assistant.turnFailed);
+  assert.equal(turnErrorText({ code: "something_new" }), en.assistant.turnFailed);
+
+  // New rows carry `detail`; old rows carry `message`; blank text counts as none.
+  assert.equal(turnErrorDetail({ code: "turn_failed", detail: "  provider quota reached " }), "provider quota reached");
+  assert.equal(turnErrorDetail({ message: "DSH sent an event this version does not understand" }), "DSH sent an event this version does not understand");
+  assert.equal(turnErrorDetail({ code: "unsupported_event" }), null);
+  assert.equal(turnErrorDetail({ code: "turn_failed", detail: "   ", message: "fallback" }), "fallback");
+
+  // The timeline keeps the alert role and icon, shows the sentence, and puts the raw text in a secondary <small>.
+  const scope = { serverId: "srv-1", accountId: "acc-1", threadId: "chat-1" };
+  const html = renderToStaticMarkup(
+    createElement(AssistantTimeline, {
+      scope,
+      client: createFakeClient(() => ({})),
+      conversationTitle: "Project Room",
+      events: [
+        { sessionId: "sess-1", seq: 1, kind: "turn_error", payload: { code: "turn_failed", detail: "provider quota reached" }, createdAt: 1 },
+        { sessionId: "sess-1", seq: 2, kind: "turn_error", payload: { message: "old row english" }, createdAt: 2 },
+        { sessionId: "sess-1", seq: 3, kind: "turn_error", payload: { code: "unsupported_event" }, createdAt: 3 },
+      ],
+      running: false,
+      loading: false,
+      runtime: null,
+      resolvingRequestIds: [],
+      onQuickPrompt: () => {},
+      onRetryStatus: () => {},
+    }),
+  );
+  assert.match(html, /class="assistant-error-card" role="alert"/);
+  assert.equal((html.match(/role="alert"/g) || []).length, 3);
+  assert.match(html, /<small>provider quota reached<\/small>/);
+  assert.match(html, /<small>old row english<\/small>/);
+  // The unsupported-event row has no raw text, so no detail element after it.
+  const third = html.slice(html.lastIndexOf("assistant-error-card"));
+  assert.doesNotMatch(third, /<small>/);
+  assert.match(third, new RegExp(en.assistant.unsupportedEvent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });

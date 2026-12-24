@@ -61,6 +61,8 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
     })),
   );
   const currentModelValue = state.runtime ? `${state.runtime.provider}::${state.runtime.model}` : "";
+  // A thread failure explains itself; without one, show why the runtime status could not be read.
+  const errorState = thread.error ? { error: thread.error, errorDetail: thread.errorDetail } : state.runtimeError;
 
   return (
     <div className="assistant-panel">
@@ -112,9 +114,10 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
         </div>
       )}
 
-      {thread.error && (
+      {errorState && (
         <div className="todo-inline-error" role="alert">
-          <span>{thread.error}</span>
+          <span>{errorState.error}</span>
+          {errorState.errorDetail && <small>{errorState.errorDetail}</small>}
         </div>
       )}
 

@@ -12,6 +12,7 @@ This repository provides a standalone native WeChat daemon, Rust CLI and OpenCla
 | `packages/openclaw-extension/` | OpenClaw native hosting, event custody, model handoff and media |
 | `packages/client-ui/` | React client UI, its design system, scenes, journeys and locales. Runs inside the desktop app, or in a browser against the simulator or a daemon. See `packages/client-ui/AGENTS.md`, `packages/client-ui/DESIGN.md` and `packages/client-ui/README.md` |
 | `packages/desktop/` | Tauri desktop app: bundles the client UI, `wx`, FFmpeg and FFprobe, and runs calls and notifications natively. See `packages/desktop/README.md` |
+| `packages/apps-service/` | Standalone HTTP service for Workplace apps (todo, AI assistant, daily report). Its own Cargo workspace; the desktop app bundles it as a sidecar. See `packages/apps-service/README.md` |
 | `packages/rust-crates/` | Changesets package that versions the published Rust crates; not published to npm. See `packages/rust-crates/README.md` |
 | `deploy/native/` | Native-only image, Compose and optional user-service examples |
 | `scripts/` | Repository tooling: CI helpers, release scripts, cross-package smoke tests, translation and interface tooling. See `scripts/AGENTS.md` |
@@ -191,6 +192,9 @@ cargo +1.93.1 fmt --all --manifest-path packages/native-client-rust/Cargo.toml
 cargo +1.93.1 fmt --all --check --manifest-path packages/native-client-rust/Cargo.toml
 cargo +1.93.1 clippy --workspace --all-targets --locked --manifest-path packages/native-client-rust/Cargo.toml -- -D warnings
 cargo +1.93.1 test --workspace --locked --manifest-path packages/native-client-rust/Cargo.toml
+cargo +1.93.1 fmt --all --check --manifest-path packages/apps-service/Cargo.toml
+cargo +1.93.1 clippy --all-targets --locked --manifest-path packages/apps-service/Cargo.toml -- -D warnings
+cargo +1.93.1 test --locked --manifest-path packages/apps-service/Cargo.toml
 bash scripts/generate-types.sh --check
 pnpm interfaces --check
 pnpm code-size

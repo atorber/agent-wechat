@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use apps_service::{build_router_with_data_dir, core::db::DbPool};
+use apps_service::{build_service_with_data_dir, core::db::DbPool};
 use clap::Parser;
 use serde_json::json;
-use std::{io::Write, path::PathBuf};
-use tokio::net::TcpListener;
+use std::{future::IntoFuture, io::Write, path::PathBuf, time::Duration};
+use tokio::{net::TcpListener, sync::oneshot};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,7 +35,16 @@ struct Args {
     cors_origin: Option<String>,
 }
 
-async fn shutdown_signal() {
+/// How long in-flight requests get to finish after a shutdown signal, before
+/// the server future is dropped and the shutdown registry runs anyway. A daily
+/// report generation can hold a request for minutes; whoever asked this
+/// service to stop (the desktop app at quit) must not wait that long.
+const REQUEST_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolves when the process is asked to stop, and reports that it happened
+/// through `fired` so the caller can tell "signal received" from "server ended
+/// on its own".
+async fn shutdown_signal(fired: oneshot::Sender<()>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -55,6 +64,7 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    let _ = fired.send(());
 }
 
 #[tokio::main]
@@ -62,8 +72,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let db_path = args.data_dir.join("apps.db");
     let db = DbPool::open(&db_path)?;
-    let router =
-        build_router_with_data_dir(db, args.data_dir.clone(), args.token, args.cors_origin)?;
+    let (router, shutdown) =
+        build_service_with_data_dir(db, args.data_dir.clone(), args.token, args.cors_origin)?;
 
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .await
@@ -76,9 +86,30 @@ async fn main() -> Result<()> {
     println!("{ready}");
     let _ = std::io::stdout().flush();
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serve apps-service")?;
+    let (fired_tx, fired_rx) = oneshot::channel();
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            // Either the signal arrives, or the server stops on its own and
+            // this future is dropped before it ever resolves.
+            let _ = fired_rx.await;
+        })
+        .into_future();
+    tokio::pin!(server);
+    let serve_error = tokio::select! {
+        result = &mut server => result.context("serve apps-service").err(),
+        _ = shutdown_signal(fired_tx) => {
+            // Stop accepting new connections and let in-flight requests
+            // finish, but only for a bounded time.
+            tokio::select! {
+                result = &mut server => result.context("serve apps-service").err(),
+                _ = tokio::time::sleep(REQUEST_GRACE_TIMEOUT) => None,
+            }
+        }
+    };
+    // `shutdown.run()` is quick (bounded per child), so it needs no timeout.
+    shutdown.run().await;
+    if let Some(error) = serve_error {
+        return Err(error);
+    }
     Ok(())
 }

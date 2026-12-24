@@ -1,4 +1,5 @@
 import type { AppsClient } from "../client.ts";
+import { appsErrorState, type AppsErrorState } from "../errors.ts";
 import type { AppScope, ChatContextMessage } from "../types.ts";
 import type {
   ApprovalOutcome,
@@ -18,6 +19,7 @@ const EMPTY_RESOLVING: string[] = [];
 const IDLE_THREAD_STATE: AssistantThreadState = {
   status: "idle",
   error: null,
+  errorDetail: null,
   sessions: EMPTY_SESSIONS,
   activeSessionId: null,
   events: EMPTY_EVENTS,
@@ -32,7 +34,7 @@ const IDLE_THREAD_STATE: AssistantThreadState = {
 export type AssistantStoreSnapshot = {
   runtime: AssistantRuntimeStatus | null;
   runtimeStatus: "idle" | "loading" | "ready" | "error";
-  runtimeError: string | null;
+  runtimeError: AppsErrorState | null;
   threads: Record<string, AssistantThreadState>;
 };
 
@@ -60,10 +62,6 @@ function scopeQuery(scope: AppScope): string {
     accountId: scope.accountId,
     threadId: scope.threadId,
   }).toString();
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function updateThread(key: string, patch: Partial<AssistantThreadState>): void {
@@ -128,11 +126,12 @@ async function runPollLoop(client: AppsClient, scope: AppScope, sessionId: strin
         events: merged,
         latestSeq: nextSeq,
         error: null,
+        errorDetail: null,
       });
       if (res.session.status !== "running") break;
     } catch (err) {
       if (token.cancelled) break;
-      updateThread(key, { error: errorMessage(err) });
+      updateThread(key, appsErrorState(err));
       break;
     }
   }
@@ -179,7 +178,7 @@ export const assistantStore = {
       snapshot = { ...snapshot, runtime, runtimeStatus: "ready", runtimeError: null };
       emit();
     } catch (err) {
-      snapshot = { ...snapshot, runtimeStatus: "error", runtimeError: errorMessage(err) };
+      snapshot = { ...snapshot, runtimeStatus: "error", runtimeError: appsErrorState(err) };
       emit();
     }
   },
@@ -210,6 +209,7 @@ export const assistantStore = {
       updateThread(key, {
         status: "ready",
         error: null,
+        errorDetail: null,
         sessions: res.sessions,
         activeSessionId,
         events: activeSessionId && activeSessionId === latest.activeSessionId ? latest.events : EMPTY_EVENTS,
@@ -219,7 +219,7 @@ export const assistantStore = {
         await this.loadSessionEvents(client, scope, activeSessionId);
       }
     } catch (err) {
-      updateThread(key, { status: "error", error: errorMessage(err) });
+      updateThread(key, { status: "error", ...appsErrorState(err) });
     }
   },
 
@@ -244,6 +244,7 @@ export const assistantStore = {
       events: res.events,
       latestSeq: Math.max(res.latestSeq, res.events.at(-1)?.seq ?? 0),
       error: null,
+      errorDetail: null,
     });
     if (res.session.status === "running") {
       ensurePolling(client, scope, sessionId);
@@ -264,6 +265,7 @@ export const assistantStore = {
     updateThread(key, {
       status: "ready",
       error: null,
+      errorDetail: null,
       sessions: [res.session, ...latest.sessions],
       activeSessionId: res.session.id,
       events: EMPTY_EVENTS,
@@ -280,11 +282,12 @@ export const assistantStore = {
       events: EMPTY_EVENTS,
       latestSeq: 0,
       error: null,
+      errorDetail: null,
     });
     try {
       await this.loadSessionEvents(client, scope, sessionId);
     } catch (err) {
-      updateThread(key, { error: errorMessage(err) });
+      updateThread(key, appsErrorState(err));
     }
   },
 
@@ -302,12 +305,13 @@ export const assistantStore = {
         events: nextId === latest.activeSessionId ? latest.events : EMPTY_EVENTS,
         latestSeq: nextId === latest.activeSessionId ? latest.latestSeq : 0,
         error: null,
+        errorDetail: null,
       });
       if (nextId && nextId !== latest.activeSessionId) {
         await this.loadSessionEvents(client, scope, nextId);
       }
     } catch (err) {
-      updateThread(key, { error: errorMessage(err) });
+      updateThread(key, appsErrorState(err));
     }
   },
 
@@ -360,11 +364,12 @@ export const assistantStore = {
         events,
         latestSeq: Math.max(latest.latestSeq, res.event.seq),
         error: null,
+        errorDetail: null,
       });
       ensurePolling(client, scope, sessionId);
       return true;
     } catch (err) {
-      updateThread(key, { sending: false, error: errorMessage(err) });
+      updateThread(key, { sending: false, ...appsErrorState(err) });
       return false;
     }
   },
@@ -389,7 +394,7 @@ export const assistantStore = {
       });
       await this.loadSessionEvents(client, scope, sessionId);
     } catch (err) {
-      updateThread(key, { stopping: false, error: errorMessage(err) });
+      updateThread(key, { stopping: false, ...appsErrorState(err) });
     }
   },
 
@@ -401,6 +406,7 @@ export const assistantStore = {
     updateThread(key, {
       resolvingRequestIds: [...current.resolvingRequestIds, requestId],
       error: null,
+      errorDetail: null,
     });
     try {
       await client.request<void>("POST", `/v1/apps/assistant/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(requestId)}`, {
@@ -411,7 +417,7 @@ export const assistantStore = {
       });
       ensurePolling(client, scope, sessionId);
     } catch (err) {
-      updateThread(key, { error: errorMessage(err) });
+      updateThread(key, appsErrorState(err));
     } finally {
       const latest = snapshot.threads[key] ?? IDLE_THREAD_STATE;
       updateThread(key, {
@@ -433,6 +439,7 @@ export const assistantStore = {
     updateThread(key, {
       resolvingRequestIds: [...current.resolvingRequestIds, requestId],
       error: null,
+      errorDetail: null,
     });
     try {
       await client.request<void>("POST", `/v1/apps/assistant/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(requestId)}`, {
@@ -443,7 +450,7 @@ export const assistantStore = {
       });
       ensurePolling(client, scope, sessionId);
     } catch (err) {
-      updateThread(key, { error: errorMessage(err) });
+      updateThread(key, appsErrorState(err));
     } finally {
       const latest = snapshot.threads[key] ?? IDLE_THREAD_STATE;
       updateThread(key, {

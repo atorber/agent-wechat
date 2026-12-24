@@ -1,12 +1,15 @@
 use crate::{config, hub, Desktop};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tauri::State;
@@ -20,11 +23,20 @@ use zeroize::Zeroizing;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the sidecar gets to finish in-flight requests and run its own
+/// shutdown (which terminates DSH) after a SIGTERM, before it is killed.
+/// Must exceed the sidecar's own in-flight request grace
+/// (`REQUEST_GRACE_TIMEOUT` in apps-service).
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Writing a daily report is one model turn that the service allows three
 /// minutes for. The proxy has to wait longer than that, or it would drop a
 /// report the service is still generating and the user would see an error
 /// for a report that completes a moment later.
 const REPORT_GENERATION_TIMEOUT: Duration = Duration::from_secs(200);
+/// How much of the sidecar's stderr a failed start-up reports.
+const MAX_STDERR_TAIL_BYTES: usize = 2048;
+/// How long a failed start-up waits for the stderr reader to finish.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct OwnedAppsService {
     child: Child,
@@ -113,8 +125,17 @@ fn request_timeout(path: &str) -> Duration {
     }
 }
 
-fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+/// The tail of the sidecar's stderr, kept so a failed start-up can say why.
+type StderrTail = Arc<Mutex<Vec<u8>>>;
+
+/// Read the sidecar's stderr for as long as it runs, keeping only the tail.
+/// Without a reader the child would block once the pipe fills up.
+fn spawn_stderr_drain(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> (tokio::task::JoinHandle<()>, StderrTail) {
+    let tail: StderrTail = Arc::new(Mutex::new(Vec::new()));
+    let kept = tail.clone();
+    let handle = tokio::spawn(async move {
         let Some(mut reader) = stderr else {
             return;
         };
@@ -123,8 +144,66 @@ fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) -> tokio::tas
             if n == 0 {
                 break;
             }
+            let mut bytes = kept.lock().await;
+            bytes.extend_from_slice(&buf[..n]);
+            if bytes.len() > MAX_STDERR_TAIL_BYTES {
+                let overflow = bytes.len() - MAX_STDERR_TAIL_BYTES;
+                bytes.drain(..overflow);
+            }
         }
-    })
+    });
+    (handle, tail)
+}
+
+/// The sidecar's arguments and environment. The bearer token goes in the
+/// environment, not on the command line: arguments are visible to every
+/// process on the machine through the process list.
+fn configure_sidecar(command: &mut Command, data_dir: &Path, token: &str) {
+    command
+        .args(["--host", "127.0.0.1", "--port", "0"])
+        .arg("--data-dir")
+        .arg(data_dir)
+        .env("APPS_SERVICE_TOKEN", token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // Lead its own process group, so one signal reaches the sidecar and any
+    // process it started in that group. DSH is not in that group: it leads its
+    // own, and is stopped by the sidecar's SIGTERM handler running its
+    // shutdown registry (`supervisor.shutdown`).
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// A sidecar that is starting up: its process and what it wrote to stderr.
+struct Startup {
+    child: Child,
+    stderr_drain: tokio::task::JoinHandle<()>,
+    stderr_tail: StderrTail,
+}
+
+impl Startup {
+    /// Stop a sidecar that never became ready and describe why, ending with
+    /// the tail of what it wrote to stderr.
+    async fn fail(self, reason: impl std::fmt::Display) -> anyhow::Error {
+        let mut child = self.child;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, self.stderr_drain).await;
+        let bytes = self.stderr_tail.lock().await;
+        let stderr = String::from_utf8_lossy(&bytes).trim().to_string();
+        if stderr.is_empty() {
+            anyhow!("{reason}")
+        } else {
+            anyhow!("{reason}: {stderr}")
+        }
+    }
 }
 
 async fn spawn_local(binaries: &Path, data_dir: &Path) -> Result<OwnedAppsService> {
@@ -135,54 +214,98 @@ async fn spawn_local(binaries: &Path, data_dir: &Path) -> Result<OwnedAppsServic
     let token = Zeroizing::new(generate_token());
 
     let mut command = Command::new(&exe);
-    command
-        .args(["--host", "127.0.0.1", "--port", "0"])
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--token")
-        .arg(token.as_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    configure_sidecar(&mut command, data_dir, token.as_str());
 
     let mut child = command.spawn().context("Failed to start apps-service")?;
-    let stderr_drain = spawn_stderr_drain(child.stderr.take());
+    let (stderr_drain, stderr_tail) = spawn_stderr_drain(child.stderr.take());
     let stdout = child.stdout.take().context("apps-service missing stdout")?;
     let mut lines = BufReader::new(stdout).lines();
+    let startup = Startup {
+        child,
+        stderr_drain,
+        stderr_tail,
+    };
 
-    let ready_line = tokio::time::timeout(STARTUP_TIMEOUT, lines.next_line())
-        .await
-        .context("Timed out waiting for apps-service startup")?
-        .context("Failed reading apps-service startup output")?
-        .context("apps-service exited before becoming ready")?;
-
-    let ready: Value =
-        serde_json::from_str(&ready_line).context("Invalid apps-service startup response")?;
+    let ready_line = match tokio::time::timeout(STARTUP_TIMEOUT, lines.next_line()).await {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => {
+            return Err(startup
+                .fail("apps-service exited before becoming ready")
+                .await);
+        }
+        Ok(Err(err)) => {
+            return Err(startup
+                .fail(format!("Failed reading apps-service startup output: {err}"))
+                .await);
+        }
+        Err(_) => {
+            return Err(startup
+                .fail("Timed out waiting for apps-service startup")
+                .await);
+        }
+    };
+    let ready: Value = match serde_json::from_str(&ready_line) {
+        Ok(ready) => ready,
+        Err(err) => {
+            return Err(startup
+                .fail(format!("Invalid apps-service startup response: {err}"))
+                .await);
+        }
+    };
     if ready["state"] != "ready" {
-        bail!("apps-service failed to report ready state");
+        return Err(startup
+            .fail("apps-service failed to report ready state")
+            .await);
     }
-    let endpoint = ready["endpoint"]
-        .as_str()
-        .context("apps-service ready response missing endpoint")?
-        .trim_end_matches('/')
-        .to_string();
-    config::endpoint(&endpoint)?;
+    let Some(endpoint) = ready["endpoint"].as_str() else {
+        return Err(startup
+            .fail("apps-service ready response missing endpoint")
+            .await);
+    };
+    let endpoint = endpoint.trim_end_matches('/').to_string();
+    if let Err(err) = config::endpoint(&endpoint) {
+        return Err(startup
+            .fail(format!("Invalid apps-service endpoint: {err}"))
+            .await);
+    }
 
     // Keep draining stdout so the child never blocks if it writes later.
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
     Ok(OwnedAppsService {
-        child,
+        child: startup.child,
         endpoint,
         token,
-        _stderr_drain: stderr_drain,
+        _stderr_drain: startup.stderr_drain,
     })
+}
+
+/// Signal the sidecar's process group, falling back to the process itself.
+///
+/// The sidecar leads its own group, so one signal reaches it and every process
+/// it started in that group. While it is still starting up the group may not
+/// exist yet, or a process that already left the group no longer has a leader;
+/// then the signal goes to the process alone.
+#[cfg(unix)]
+fn signal_process_tree(pid: u32, signal: i32) {
+    // SAFETY: plain libc `kill` calls on a pid this module owns.
+    unsafe {
+        let pid = pid as libc::pid_t;
+        if libc::kill(-pid, signal) != 0 {
+            libc::kill(pid, signal);
+        }
+    }
+}
+
+/// Forcefully end the sidecar and every process it started. Used on Windows,
+/// where there is no process group to signal.
+#[cfg(windows)]
+fn taskkill_tree(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 impl AppsServiceManager {
@@ -235,11 +358,43 @@ impl AppsServiceManager {
 
     pub async fn stop_local(&self) {
         let mut guard = self.owned.lock().await;
-        self.pid.store(0, Ordering::Release);
         if let Some(mut owned) = guard.take() {
-            let _ = owned.child.kill().await;
-            let _ = owned.child.wait().await;
+            // Ask the sidecar to stop: its SIGTERM handler runs the shutdown
+            // registry, which terminates the DSH child it owns. Give it a
+            // bounded wait, then take the whole group down as a last resort.
+            #[cfg(unix)]
+            {
+                let pid = owned.child.id();
+                if let Some(pid) = pid {
+                    signal_process_tree(pid, libc::SIGTERM);
+                }
+                if tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, owned.child.wait())
+                    .await
+                    .is_err()
+                {
+                    if let Some(pid) = pid {
+                        signal_process_tree(pid, libc::SIGKILL);
+                    }
+                    let _ = owned.child.wait().await;
+                }
+            }
+            #[cfg(windows)]
+            {
+                // `/T` takes DSH with it because DSH is a child process of
+                // the sidecar.
+                let pid = owned.child.id().unwrap_or(0);
+                if pid != 0 {
+                    taskkill_tree(pid);
+                }
+                let _ = owned.child.wait().await;
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = owned.child.kill().await;
+                let _ = owned.child.wait().await;
+            }
         }
+        self.pid.store(0, Ordering::Release);
     }
 
     /// Best-effort synchronous stop safe to invoke from `RunEvent::Exit`.
@@ -248,18 +403,14 @@ impl AppsServiceManager {
         if pid == 0 {
             return;
         }
+        // The sidecar leads its own process group, so one signal reaches it
+        // and every process it started in that group. DSH leads a group of its
+        // own, so it is stopped by the sidecar's SIGTERM handler running its
+        // shutdown registry, not by this signal.
         #[cfg(unix)]
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
+        signal_process_tree(pid, libc::SIGTERM);
         #[cfg(windows)]
-        {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        taskkill_tree(pid);
     }
 
     pub async fn forward(
@@ -399,6 +550,40 @@ pub async fn apps_service_set_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearer_token_is_passed_in_the_environment_not_on_the_command_line() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut command = Command::new("apps-service");
+        configure_sidecar(&mut command, Path::new("/tmp/apps-data"), token);
+
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !args.iter().any(|arg| arg.contains(token)),
+            "the token must not be visible in the process list: {args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg == "--token"), "{args:?}");
+
+        let env: Vec<(String, Option<String>)> = command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "APPS_SERVICE_TOKEN" && value.as_deref() == Some(token)),
+            "{env:?}"
+        );
+    }
 
     #[test]
     fn validates_paths_and_methods() {

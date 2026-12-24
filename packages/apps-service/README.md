@@ -6,7 +6,8 @@ the browser the client UI calls it over HTTP.
 
 - Rust toolchain: `1.93.1` (see `rust-toolchain.toml`)
 - Default address: `http://127.0.0.1:6180`
-- Data: `<data-dir>/apps.db` (SQLite, migrations run at start-up)
+- Data: `<data-dir>/apps.db` (SQLite, migrations run at start-up), plus app-owned runtime
+  files under `<data-dir>/assistant` (see [Trust boundary](#trust-boundary))
 
 Install the workspace dependencies once with `pnpm install` at the repository root.
 
@@ -93,15 +94,35 @@ starts lazily on the first message and is stopped again after 20 idle minutes.
 | Default provider / model | `APPS_DSH_PROVIDER` / `APPS_DSH_MODEL`, otherwise derived from the profile; `PATCH /v1/apps/assistant/settings` saves `dshPath`, `provider`, `model` |
 | Working directory | `<data-dir>/assistant/workspace` |
 
-The service generates the patch file itself and never reads or logs DSH credentials; `dsh`
-loads its own. `GET /v1/apps/assistant/status` reports `availability` (`ready`,
-`dsh_missing`, `error`), the resolved `dshPath`, `provider`, `model` and `runtimeActive`.
+The service copies the allow-listed `dsh-llm-*` blocks of the profile patch into the
+generated patch file and hands `dsh` only the file's path; it never logs the file's
+contents. `GET /v1/apps/assistant/status` reports `availability` (`ready`, `dsh_missing`,
+`error`), the resolved `dshPath`, `provider`, `model` and `runtimeActive`.
 
 Routes are mounted under `/v1/apps/assistant`: `GET /status`, `PATCH /settings`,
 `GET|POST /sessions`, `DELETE /sessions/{id}`, `POST /sessions/{id}/messages`,
 `GET /sessions/{id}/events`, `POST /sessions/{id}/stop`,
 `POST /sessions/{id}/approvals/{requestId}`, `POST /sessions/{id}/questions/{requestId}`.
 Todo is mounted under `/v1/apps/todo`.
+
+## Trust boundary
+
+`<data-dir>/assistant/dsh-llm.patch.yml` holds a credential. It is a copy of the
+`dsh-llm-*` plugin blocks of `<dsh-home>/profiles/{web,desktop,sdk}/cordis.patch.yml`,
+which includes `@deepseek-ai/dsh-llm-deepseek-api-key`, so the file carries the provider
+key configured in DSH. The service writes it owner-only (mode `0600`) inside
+`<data-dir>/assistant`, which it creates owner-only (mode `0700`); a directory that
+already exists keeps the mode it has. The file is passed to the `dsh` child on its
+command line as `--patch <path>`, so the path is visible in the process list, not the key.
+Those modes are applied on Unix only; on Windows the service sets neither and the
+file's access follows the directory's ACL.
+
+`<data-dir>` itself is not restricted by this service. The desktop app creates it with a
+plain `create_dir_all`, so its mode follows the process umask; only `<data-dir>/assistant`
+and the patch file inside it are owner-only.
+
+Everything else the service stores (`apps.db`, todo items, assistant sessions and their
+events) is readable by whoever can read `<data-dir>`.
 
 ## Verify changes
 

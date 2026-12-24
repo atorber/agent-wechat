@@ -116,12 +116,30 @@ def _include_cargo_configs(include, directories: list[Path]) -> None:
                 include(path, path.read_text(encoding="utf-8"))
 
 
+# Cargo workspaces outside packages/native-client-rust, each with its own lockfile.
+STANDALONE_WORKSPACES = {
+    "desktop": "packages/desktop/src-tauri",
+    "apps-service": "packages/apps-service",
+}
+
+
 def cache_digest(root: Path, scope: str) -> str:
     resolved_root = root.resolve()
     inputs = {"schema": 1, "scope": scope}
 
     def include(path: Path, value):
         inputs[path.resolve().relative_to(resolved_root).as_posix()] = value
+
+    def standalone(dependency_root: Path) -> None:
+        """Add the manifests, locked dependencies and Cargo config of one standalone Cargo workspace."""
+        manifests = _collect_manifest_closure(resolved_root, dependency_root / "Cargo.toml")
+        for path in manifests:
+            include(path, _normalize_manifest(path))
+        lock = tomllib.loads((dependency_root / "Cargo.lock").read_text(encoding="utf-8"))
+        lock["package"] = [package for package in lock["package"]
+                           if "source" in package or "checksum" in package]
+        include(dependency_root / "Cargo.lock", lock)
+        _include_cargo_configs(include, [resolved_root, dependency_root, *(path.parent for path in manifests)])
 
     if scope == "rust":
         workspace = resolved_root / "packages/native-client-rust"
@@ -133,16 +151,8 @@ def cache_digest(root: Path, scope: str) -> str:
                            if "source" in package or "checksum" in package]
         include(workspace / "Cargo.lock", lock)
         _include_cargo_configs(include, [resolved_root, workspace, *(path.parent for path in manifests[1:])])
-    elif scope == "desktop":
-        desktop = resolved_root / "packages/desktop/src-tauri"
-        manifests = _collect_manifest_closure(resolved_root, desktop / "Cargo.toml")
-        for path in manifests:
-            include(path, _normalize_manifest(path))
-        lock = tomllib.loads((desktop / "Cargo.lock").read_text(encoding="utf-8"))
-        lock["package"] = [package for package in lock["package"]
-                           if "source" in package or "checksum" in package]
-        include(desktop / "Cargo.lock", lock)
-        _include_cargo_configs(include, [resolved_root, desktop, *(path.parent for path in manifests)])
+    elif scope in STANDALONE_WORKSPACES:
+        standalone(resolved_root / STANDALONE_WORKSPACES[scope])
     elif scope == "pnpm":
         for path in [resolved_root / "package.json", *sorted((resolved_root / "packages").glob("*/package.json"))]:
             package = json.loads(path.read_text(encoding="utf-8"))
@@ -159,7 +169,7 @@ def cache_digest(root: Path, scope: str) -> str:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scope", choices=["rust", "desktop", "pnpm", "all"])
+    parser.add_argument("scope", choices=["rust", "desktop", "apps-service", "pnpm", "all"])
     parser.add_argument("--github-output", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]

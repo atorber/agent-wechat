@@ -1,7 +1,7 @@
 //! The HTTP routes of the daily report app.
 
 use super::{
-    digest::{optional_string, read_digest},
+    digest::{read_digest, ChatDigest},
     generate::generate_report as run_generation,
     prompt::{build_prompt, PreviousReport},
     store::{
@@ -12,7 +12,8 @@ use super::{
 };
 use crate::{
     apps::assistant::{
-        config::resolve_runtime_config, protocol::AssistantAvailability, store as assistant_store,
+        config::resolve_runtime_config_async, protocol::AssistantAvailability,
+        store as assistant_store,
     },
     core::error::ApiError,
 };
@@ -43,6 +44,29 @@ pub(super) struct ReportsQuery {
     kind: Option<String>,
     #[serde(default)]
     limit: Option<String>,
+}
+
+/// The body of `POST /reports/{day}/generate`: the scope the report is for and
+/// the digest the panel collected.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateRequest {
+    #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    thread_name: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    day: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    chats: Option<Vec<ChatDigest>>,
 }
 
 /// The page size: a leading integer clamped to 1..=200, or 60 when the value
@@ -95,13 +119,14 @@ impl Drop for RunningGuard {
 /// `GET /status`: whether the DSH runtime a report needs is available.
 pub(super) async fn status(State(state): State<ReportState>) -> Result<Json<Value>, ApiError> {
     let settings = assistant_store::load_settings(&state.ctx.db).await?;
-    let cfg = resolve_runtime_config(
-        &state.ctx.data_dir,
-        &state.supervisor.options,
-        settings.dsh_path.as_deref(),
-        settings.provider.as_deref(),
-        settings.model.as_deref(),
+    let cfg = resolve_runtime_config_async(
+        state.ctx.data_dir.clone(),
+        state.supervisor.options.clone(),
+        settings.dsh_path.clone(),
+        settings.provider.clone(),
+        settings.model.clone(),
     )
+    .await
     .map_err(|err| ApiError::internal(err.to_string()))?;
     let availability = if cfg.dsh_bin.is_some() {
         AssistantAvailability::Ready
@@ -123,8 +148,7 @@ pub(super) async fn list_reports(
         None,
         None,
     )?;
-    let kind_value = query.kind.as_ref().map(|kind| Value::String(kind.clone()));
-    let kind = parse_report_kind(kind_value.as_ref())?;
+    let kind = parse_report_kind(query.kind.as_deref())?;
     let limit = clamp_limit(query.limit.as_deref());
     let thread_filter = query.thread_id.as_ref().map(|_| scope.thread_id.clone());
     let reports = state
@@ -147,13 +171,12 @@ pub(super) async fn get_report(
     if !valid_day(&day) {
         return Err(ApiError::bad_request("day must be a valid YYYY-MM-DD date"));
     }
-    let kind_value = query.kind.as_ref().map(|kind| Value::String(kind.clone()));
     let scope = report_scope(
         query.server_id.as_deref(),
         query.account_id.as_deref(),
         query.thread_id.as_deref(),
         None,
-        kind_value.as_ref(),
+        query.kind.as_deref(),
     )?;
     let report = state
         .ctx
@@ -173,19 +196,19 @@ pub(super) async fn generate_report(
     if !valid_day(&day) {
         return Err(ApiError::bad_request("day must be a valid YYYY-MM-DD date"));
     }
-    let body: Value = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::bad_request("request body must be a JSON object"))?;
-    if !body.is_object() {
-        return Err(ApiError::bad_request("request body must be a JSON object"));
-    }
+    let request: GenerateRequest = serde_json::from_slice(&body).map_err(|_| {
+        ApiError::bad_request("request body must be a JSON object with the scope and chats")
+    })?;
     let scope = report_scope(
-        body.get("serverId").and_then(Value::as_str),
-        body.get("accountId").and_then(Value::as_str),
-        body.get("threadId").and_then(Value::as_str),
-        body.get("threadName").and_then(Value::as_str),
-        body.get("kind"),
+        request.server_id.as_deref(),
+        request.account_id.as_deref(),
+        request.thread_id.as_deref(),
+        request.thread_name.as_deref(),
+        request.kind.as_deref(),
     )?;
-    let day_in_body = optional_string(body.get("day"), "day")?
+    let day_in_body = request
+        .day
+        .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if let Some(day_in_body) = day_in_body {
@@ -193,8 +216,10 @@ pub(super) async fn generate_report(
             return Err(ApiError::bad_request("day in the path and body must agree"));
         }
     }
-    let messages = read_digest(&body)?;
-    let time_zone = optional_string(body.get("timezone"), "timezone")?
+    let messages = read_digest(request.chats.as_deref())?;
+    let time_zone = request
+        .timezone
+        .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
 

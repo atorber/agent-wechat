@@ -3,6 +3,7 @@ import { Newspaper, RefreshCw, Sparkles } from "lucide-react";
 import { t } from "../../i18n.ts";
 import { Spinner } from "../../primitives/spinner.tsx";
 import { router } from "../../router.ts";
+import { appsErrorState, type AppsErrorState } from "../errors.ts";
 import type { AppPanelProps } from "../types.ts";
 import { ReportContent } from "./report-content.tsx";
 import { reportGenerationKey, reportStore } from "./report-store.ts";
@@ -29,7 +30,7 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
   const { serverId, accountId, threadId } = scope;
   const [selectedDay, setSelectedDay] = useState(today);
   const [collecting, setCollecting] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<AppsErrorState | null>(null);
   const [stats, setStats] = useState<{ chats: number; messages: number } | null>(null);
 
   useEffect(() => {
@@ -43,12 +44,12 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
   const generating = account.generating.includes(reportGenerationKey(threadId, today));
   const busy = collecting || generating;
   const historyDays = threadReports.filter((report) => report.day !== today).map((report) => report.day);
-  const error = actionError ?? account.error;
+  const errorState = actionError ?? (account.error ? { error: account.error, errorDetail: account.errorDetail } : null);
   const openWorkplace = () => router.push({ name: "workplace-app", server: serverId, account: accountId, app: "report" });
 
   const generateReport = async () => {
     if (!chatBridge?.collectReportDigest) {
-      setActionError(t("report.noBridge"));
+      setActionError({ error: t("report.noBridge"), errorDetail: null });
       return;
     }
     if (busy) return;
@@ -61,17 +62,21 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
       const end = new Date(year, month - 1, date + 1).getTime();
       const digest = await chatBridge.collectReportDigest(start, end, { threadId });
       if (digest.messages.length === 0) {
-        setActionError(t("report.noMessages"));
+        setActionError({ error: t("report.noMessages"), errorDetail: null });
         return;
       }
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      await reportStore.generate(client, scope, today, digest, timeZone, conversationTitle);
+      const result = await reportStore.generate(client, scope, today, digest, timeZone, conversationTitle);
+      if (result.status === "busy") {
+        setActionError({ error: t("report.alreadyGenerating"), errorDetail: null });
+        return;
+      }
       setStats({
         chats: new Set(digest.messages.map((message) => message.chatName)).size,
         messages: digest.messages.length,
       });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : t("report.generateFailed"));
+      setActionError(appsErrorState(err));
     } finally {
       setCollecting(false);
     }
@@ -148,9 +153,12 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
         </div>
       )}
 
-      {error && (
+      {errorState && (
         <div className="report-error" role="alert">
-          <span>{error}</span>
+          <span>
+            {errorState.error}
+            {errorState.errorDetail && <small>{errorState.errorDetail}</small>}
+          </span>
           {account.status === "error" && account.reports.length === 0 && (
             <button type="button" className="report-link-btn" onClick={() => void reportStore.load(client, scope, true)}>
               {t("report.retry")}

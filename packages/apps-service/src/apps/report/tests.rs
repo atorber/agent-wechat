@@ -2,7 +2,11 @@
 
 use crate::{
     apps::{
-        assistant::{config::AssistantRuntimeOptions, runtime::SharedSupervisor, AssistantApp},
+        assistant::{
+            config::{AssistantRuntimeOptions, RuntimeEnv, USER_RESPONSE_TIMEOUT},
+            runtime::SharedSupervisor,
+            AssistantApp,
+        },
         report::ReportApp,
         test_support::send,
     },
@@ -108,13 +112,20 @@ fn write_patch(dsh_home: &Path) {
 }
 
 /// A router with the assistant and the report app sharing one supervisor, and
-/// the `dshHome` + mock binary options that the mock runtime needs.
-fn report_app(dir: &TempDir, mock_bin: Option<PathBuf>, dsh_home: Option<PathBuf>) -> axum::Router {
+/// the `dshHome` + mock binary options that the mock runtime needs. The
+/// shutdown registry is returned so a test can stop the mock runtime.
+fn report_app(
+    dir: &TempDir,
+    mock_bin: Option<PathBuf>,
+    dsh_home: Option<PathBuf>,
+) -> (axum::Router, crate::core::app::ShutdownRegistry) {
     let options = AssistantRuntimeOptions {
         dsh_bin: mock_bin,
         dsh_home,
         default_provider: None,
         default_model: None,
+        env: RuntimeEnv::default(),
+        user_response_timeout: USER_RESPONSE_TIMEOUT,
     };
     let supervisor = SharedSupervisor::new(options);
     let db = DbPool::open_in_memory().unwrap();
@@ -154,7 +165,7 @@ fn report_prompts(log_path: &Path) -> Vec<String> {
 #[tokio::test]
 async fn report_routes_need_an_account_and_a_real_day() {
     let dir = TempDir::new().unwrap();
-    let app = report_app(&dir, Some(dir.path().join("nonexistent-dsh")), None);
+    let (app, _shutdown) = report_app(&dir, Some(dir.path().join("nonexistent-dsh")), None);
 
     let (status, body) = send(&app, Method::GET, "/v1/apps/report/status", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -214,7 +225,7 @@ async fn generates_lists_and_updates_reports_per_scope() {
     let mock_bin = write_mock_dsh(&dir, &log_path);
     let dsh_home = dir.path().join("dsh-home");
     write_patch(&dsh_home);
-    let app = report_app(&dir, Some(mock_bin), Some(dsh_home));
+    let (app, _shutdown) = report_app(&dir, Some(mock_bin), Some(dsh_home));
 
     let (status, body) = send(&app, Method::GET, "/v1/apps/report/status", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -548,7 +559,7 @@ async fn a_one_off_turn_refuses_approvals_and_questions_and_keeps_the_assistant_
     let mock_bin = write_mock_dsh(&dir, &log_path);
     let dsh_home = dir.path().join("dsh-home");
     write_patch(&dsh_home);
-    let app = report_app(&dir, Some(mock_bin), Some(dsh_home));
+    let (app, _shutdown) = report_app(&dir, Some(mock_bin), Some(dsh_home));
 
     let chats = json!([{
         "name": "张三",
@@ -598,7 +609,7 @@ async fn a_second_generation_of_the_same_report_is_refused_while_one_runs() {
     let mock_bin = write_mock_dsh(&dir, &log_path);
     let dsh_home = dir.path().join("dsh-home");
     write_patch(&dsh_home);
-    let app = report_app(&dir, Some(mock_bin), Some(dsh_home));
+    let (app, _shutdown) = report_app(&dir, Some(mock_bin), Some(dsh_home));
 
     // SLOW makes the mock hold its reply for two seconds.
     let chats = json!([{
@@ -617,14 +628,15 @@ async fn a_second_generation_of_the_same_report_is_refused_while_one_runs() {
         .await
     });
 
-    // Wait until the prompt reached the runtime.
+    // Wait until the prompt reached the runtime. The mock is a separate process,
+    // so allow for a slow spawn when the whole test binary runs in parallel.
     let mut started = false;
-    for _ in 0..100 {
+    for _ in 0..300 {
         if !report_prompts(&log_path).is_empty() {
             started = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(started, "the first generation never reached the runtime");
 

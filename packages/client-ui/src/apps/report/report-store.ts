@@ -1,4 +1,5 @@
 import type { AppsClient } from "../client.ts";
+import { appsErrorState } from "../errors.ts";
 import type { AppScope } from "../types.ts";
 import { reportChats, type ReportDigest } from "./report-source.ts";
 
@@ -22,14 +23,22 @@ export type ReportDocument = {
 export type ReportAccountState = {
   status: "idle" | "loading" | "ready" | "error";
   error: string | null;
+  errorDetail: string | null;
   reports: ReportDocument[];
   generating: string[];
 };
+
+/**
+ * What asking for a report left behind: the report the service wrote, or
+ * `busy` when one for the same chat and day was already being written.
+ */
+export type ReportGenerateResult = { status: "written"; report: ReportDocument } | { status: "busy" };
 
 const EMPTY_REPORTS: ReportDocument[] = [];
 const IDLE_STATE: ReportAccountState = {
   status: "idle",
   error: null,
+  errorDetail: null,
   reports: EMPTY_REPORTS,
   generating: [],
 };
@@ -40,10 +49,6 @@ function accountKey(scope: AppScope): string {
 
 function scopeQuery(scope: AppScope): string {
   return new URLSearchParams({ serverId: scope.serverId, accountId: scope.accountId }).toString();
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** Identifies one generation in flight: a chat (or "" for all chats) on one day. */
@@ -118,6 +123,7 @@ export const reportStore = {
     setAccountState(key, {
       status: "loading",
       error: null,
+      errorDetail: null,
       reports: current?.reports ?? EMPTY_REPORTS,
       generating: current?.generating ?? [],
     });
@@ -128,6 +134,7 @@ export const reportStore = {
         setAccountState(key, {
           status: "ready",
           error: null,
+          errorDetail: null,
           reports: res.reports,
           generating: state[key]?.generating ?? [],
         });
@@ -135,7 +142,7 @@ export const reportStore = {
       .catch((err) => {
         setAccountState(key, {
           status: "error",
-          error: errorMessage(err),
+          ...appsErrorState(err),
           reports: state[key]?.reports ?? EMPTY_REPORTS,
           generating: state[key]?.generating ?? [],
         });
@@ -149,11 +156,18 @@ export const reportStore = {
   },
 
   /** Ask the Host to write (or rewrite) one day's report from the digest the panel collected. */
-  async generate(client: AppsClient, scope: AppScope, day: string, digest: ReportDigest, timezone?: string, threadName?: string): Promise<ReportDocument> {
+  async generate(
+    client: AppsClient,
+    scope: AppScope,
+    day: string,
+    digest: ReportDigest,
+    timezone?: string,
+    threadName?: string,
+  ): Promise<ReportGenerateResult> {
     const key = accountKey(scope);
     const current = state[key] ?? IDLE_STATE;
     const generationKey = reportGenerationKey(scope.threadId, day);
-    if (current.generating.includes(generationKey)) throw new Error("a daily report is already being generated");
+    if (current.generating.includes(generationKey)) return { status: "busy" };
     const kind: ReportKind = scope.threadId ? (digest.messages.some((message) => message.chatKind === "group") ? "group" : "direct") : "all";
     setAccountState(key, { ...current, generating: [...current.generating, generationKey] });
     try {
@@ -172,12 +186,13 @@ export const reportStore = {
         ...latest,
         status: "ready",
         error: null,
+        errorDetail: null,
         reports: [res.report, ...latest.reports.filter((item) => item.day !== res.report.day || (item.threadId ?? "") !== res.report.threadId)].sort(
           byDayThenUpdate,
         ),
         generating: latest.generating.filter((item) => item !== generationKey),
       });
-      return res.report;
+      return { status: "written", report: res.report };
     } catch (error) {
       const latest = state[key] ?? IDLE_STATE;
       setAccountState(key, {

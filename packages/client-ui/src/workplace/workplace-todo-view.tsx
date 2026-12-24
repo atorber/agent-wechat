@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Check, ListTodo, MessageCircleMore, Plus, RefreshCw, Trash2 } from "lucide-react";
 import type { AppsClient } from "../apps/client.ts";
+import { appsErrorState, type AppsErrorState } from "../apps/errors.ts";
+import { WORKPLACE_TODO_THREAD_ID } from "../apps/report/report-content.tsx";
 import type { TodoItem } from "../apps/todo/todo-store.ts";
 import { emojiText } from "../emoji-text.ts";
 import { t } from "../i18n.ts";
 import { IconButton } from "../primitives/icon-button.tsx";
 import { Spinner } from "../primitives/spinner.tsx";
-
-const WORKPLACE_THREAD_ID = "__workplace__";
 
 type TodoFilter = "all" | "pending" | "completed";
 
@@ -24,8 +24,8 @@ export type WorkplaceTodoViewProps = {
 export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadName, onBack, onOpenChat }: WorkplaceTodoViewProps) {
   const [items, setItems] = useState<TodoItem[]>([]);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [error, setError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [error, setError] = useState<AppsErrorState | null>(null);
+  const [actionError, setActionError] = useState<AppsErrorState | null>(null);
   const [filter, setFilter] = useState<TodoFilter>("all");
   const [draft, setDraft] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -39,7 +39,7 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
       setItems(res.items);
       setStatus("ready");
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("todos.loadFailed"));
+      setError(appsErrorState(err));
       setStatus("error");
     }
   }, [client, serverId, accountId]);
@@ -61,7 +61,7 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
       .request<{ item: TodoItem }>("POST", "/v1/apps/todo/items", {
         serverId,
         accountId,
-        threadId: WORKPLACE_THREAD_ID,
+        threadId: WORKPLACE_TODO_THREAD_ID,
         text: trimmed,
       })
       .then((res) => {
@@ -70,7 +70,7 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
         setStatus("ready");
       })
       .catch((err) => {
-        setActionError(err instanceof Error ? err.message : t("todos.saveFailed"));
+        setActionError(appsErrorState(err));
       })
       .finally(() => setSubmitting(false));
   };
@@ -92,7 +92,7 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
       })
       .catch((err) => {
         setItems(prevItems);
-        setActionError(err instanceof Error ? err.message : t("todos.saveFailed"));
+        setActionError(appsErrorState(err));
       });
   };
 
@@ -107,7 +107,7 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
     });
     void client.request<void>("DELETE", `/v1/apps/todo/items/${encodeURIComponent(item.id)}?${params.toString()}`).catch((err) => {
       setItems(prevItems);
-      setActionError(err instanceof Error ? err.message : t("todos.saveFailed"));
+      setActionError(appsErrorState(err));
     });
   };
 
@@ -189,7 +189,8 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
 
       {actionError && (
         <div className="todo-inline-error" role="alert">
-          <span>{actionError}</span>
+          <span>{actionError.error}</span>
+          {actionError.errorDetail && <small>{actionError.errorDetail}</small>}
         </div>
       )}
 
@@ -204,7 +205,10 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
             <ListTodo size={22} strokeWidth={1.6} />
           </span>
           <h3>{t("todos.loadFailed")}</h3>
-          <p>{error || t("workplace.todoEmptyHint")}</p>
+          <p>
+            {error?.error || t("workplace.todoEmptyHint")}
+            {error?.errorDetail && <small>{error.errorDetail}</small>}
+          </p>
           <button type="button" className="workplace-retry-btn" onClick={() => void load()}>
             <RefreshCw size={13} strokeWidth={1.8} aria-hidden="true" />
             <span>{t("todos.retry")}</span>
@@ -221,7 +225,7 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
       ) : (
         <ul className="workplace-todo-list">
           {visibleItems.map((item) => {
-            const isStandalone = item.threadId === WORKPLACE_THREAD_ID;
+            const isStandalone = item.threadId === WORKPLACE_TODO_THREAD_ID;
             const threadLabel = isStandalone ? t("workplace.title") : resolveThreadName(item.threadId);
             return (
               <li key={item.id} className={`workplace-todo-row${item.completed ? " completed" : ""}`}>

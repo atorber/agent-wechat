@@ -1,8 +1,9 @@
 //! The digest the panel collected: validation, clamping and the chat log.
 
+use super::store::ReportKind;
 use crate::core::error::ApiError;
 use jiff::{tz::TimeZone, Timestamp, Zoned};
-use serde_json::Value;
+use serde::Deserialize;
 use std::collections::HashSet;
 
 const MAX_CHATS: usize = 200;
@@ -21,25 +22,36 @@ pub(super) struct DigestMessage {
     pub at: i64,
 }
 
-/// Read an optional string field; a value of another type is a bad request.
-pub(super) fn optional_string<'a>(
-    value: Option<&'a Value>,
-    field: &str,
-) -> Result<Option<&'a str>, ApiError> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.as_str())),
-        Some(_) => Err(ApiError::bad_request(format!("{field} must be a string"))),
-    }
+/// One message of a chat in the digest the panel collected.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MessageDigest {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub is_self: bool,
+    #[serde(default)]
+    pub at: Option<f64>,
+}
+
+/// One chat of the digest the panel collected.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ChatDigest {
+    #[serde(default)]
+    pub name: String,
+    /// `direct` or `group`; an absent kind reads as a private chat.
+    #[serde(default)]
+    pub kind: Option<ReportKind>,
+    pub messages: Vec<MessageDigest>,
 }
 
 /// Read the digest the panel collected. Empty-text messages are skipped;
 /// everything else is clamped.
-pub(super) fn read_digest(body: &Value) -> Result<Vec<DigestMessage>, ApiError> {
-    let chats = body
-        .get("chats")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ApiError::bad_request("chats must be an array"))?;
+pub(super) fn read_digest(chats: Option<&[ChatDigest]>) -> Result<Vec<DigestMessage>, ApiError> {
+    let chats = chats.ok_or_else(|| ApiError::bad_request("chats must be an array"))?;
     if chats.len() > MAX_CHATS {
         return Err(ApiError::bad_request(format!(
             "chats cannot exceed {MAX_CHATS} conversations"
@@ -48,60 +60,37 @@ pub(super) fn read_digest(body: &Value) -> Result<Vec<DigestMessage>, ApiError> 
 
     let mut messages = Vec::new();
     for chat in chats {
-        if !chat.is_object() {
-            return Err(ApiError::bad_request("chats entries must be objects"));
-        }
-        let name = optional_string(chat.get("name"), "chat name")?.unwrap_or_default();
-        let name = name.trim();
+        let name = chat.name.trim();
         let chat_name = if name.is_empty() {
             "chat".to_string()
         } else {
             name.chars().take(120).collect()
         };
-        let group = match chat.get("kind") {
-            None => false,
-            Some(Value::String(kind)) if kind == "group" => true,
-            Some(Value::String(kind)) if kind == "direct" => false,
-            Some(_) => {
+        let group = match chat.kind {
+            None | Some(ReportKind::Direct) => false,
+            Some(ReportKind::Group) => true,
+            Some(ReportKind::All) => {
                 return Err(ApiError::bad_request("chat kind must be direct or group"));
             }
         };
-        let chat_messages = chat
-            .get("messages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| ApiError::bad_request("chat messages must be an array"))?;
-        if chat_messages.len() > MAX_MESSAGES_PER_CHAT {
+        if chat.messages.len() > MAX_MESSAGES_PER_CHAT {
             return Err(ApiError::bad_request(format!(
                 "messages per chat cannot exceed {MAX_MESSAGES_PER_CHAT}"
             )));
         }
-        for message in chat_messages {
-            if !message.is_object() {
-                return Err(ApiError::bad_request("chat messages must be objects"));
-            }
-            let text = message
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
+        for message in &chat.messages {
+            let text = message.text.trim();
             if text.is_empty() {
                 continue;
             }
-            let sender: String = message
-                .get("senderName")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(120)
-                .collect();
+            let sender: String = message.sender_name.trim().chars().take(120).collect();
             messages.push(DigestMessage {
                 chat: chat_name.clone(),
                 group,
                 sender,
-                is_self: message.get("isSelf") == Some(&Value::Bool(true)),
+                is_self: message.is_self,
                 text: text.chars().take(MAX_MESSAGE_CHARS).collect(),
-                at: message_at(message.get("at")),
+                at: message_at(message.at),
             });
         }
     }
@@ -119,8 +108,8 @@ pub(super) fn read_digest(body: &Value) -> Result<Vec<DigestMessage>, ApiError> 
 
 /// The send time in milliseconds; anything that is not a finite number is 0.
 /// A number too large for a timestamp becomes one that no clock can show.
-fn message_at(value: Option<&Value>) -> i64 {
-    match value.and_then(Value::as_f64) {
+fn message_at(value: Option<f64>) -> i64 {
+    match value {
         Some(at) if !at.is_finite() => 0,
         Some(at) if at >= i64::MIN as f64 && at <= i64::MAX as f64 => at as i64,
         Some(_) => i64::MAX,

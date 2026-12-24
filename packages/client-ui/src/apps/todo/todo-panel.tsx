@@ -5,6 +5,7 @@ import { t } from "../../i18n.ts";
 import { IconButton } from "../../primitives/icon-button.tsx";
 import { Spinner } from "../../primitives/spinner.tsx";
 import type { AppsClient } from "../client.ts";
+import { appsErrorState, type AppsErrorState } from "../errors.ts";
 import type { AppPanelProps, AppScope } from "../types.ts";
 import { todoStore, type TodoItem } from "./todo-store.ts";
 import "./todo-panel.css";
@@ -13,14 +14,16 @@ import "./todo-panel.css";
 export function TodoPanel({ scope, conversationTitle, client }: AppPanelProps) {
   const [draft, setDraft] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<AppsErrorState | null>(null);
   const allTodos = useSyncExternalStore(todoStore.subscribe, todoStore.snapshot);
   const threadState = todoStore.forScope(allTodos, scope);
-  const { items, status, error } = threadState;
+  const { items, status, error, errorDetail } = threadState;
   const pending = items.filter((item) => !item.completed);
   const completed = items.filter((item) => item.completed);
   const contextLabel = conversationTitle.trim() || t("sidePanel.title");
   const { serverId, accountId, threadId } = scope;
+  // A failed add wins over a failed load; a failed load shows here only beside the items it kept.
+  const shownError = submitError ?? (error && items.length > 0 ? { error, errorDetail } : null);
 
   useEffect(() => {
     void todoStore.load(client, { serverId, accountId, threadId });
@@ -34,7 +37,7 @@ export function TodoPanel({ scope, conversationTitle, client }: AppPanelProps) {
     void todoStore
       .add(client, scope, trimmed)
       .then(() => setDraft(""))
-      .catch((err) => setSubmitError(err instanceof Error ? err.message : t("todos.saveFailed")))
+      .catch((err) => setSubmitError(appsErrorState(err)))
       .finally(() => setSubmitting(false));
   };
 
@@ -65,9 +68,10 @@ export function TodoPanel({ scope, conversationTitle, client }: AppPanelProps) {
         </IconButton>
       </form>
 
-      {(submitError || (error && items.length > 0)) && (
+      {shownError && (
         <div className="todo-inline-error" role="alert">
-          <span>{submitError || error}</span>
+          <span>{shownError.error}</span>
+          {shownError.errorDetail && <small>{shownError.errorDetail}</small>}
         </div>
       )}
 
@@ -82,7 +86,10 @@ export function TodoPanel({ scope, conversationTitle, client }: AppPanelProps) {
             <ListTodo size={22} strokeWidth={1.6} />
           </span>
           <h3>{t("todos.loadFailed")}</h3>
-          <p>{error || t("todos.emptyHint", { name: contextLabel })}</p>
+          <p>
+            {error || t("todos.emptyHint", { name: contextLabel })}
+            {errorDetail && <small>{errorDetail}</small>}
+          </p>
           <button type="button" className="todo-retry-btn" onClick={() => void todoStore.load(client, scope, true)}>
             <RefreshCw size={13} strokeWidth={1.8} aria-hidden="true" />
             <span>{t("todos.retry")}</span>

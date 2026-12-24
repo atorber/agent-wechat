@@ -79,6 +79,26 @@ checksum = "fixture"
         self.write("package.json", '{"name":"workspace","version":"1.0.0"}')
         self.package = self.write("packages/cli/package.json", '{"name":"cli","version":"1.0.0","engines":{"node":">=24"}}')
         self.write("pnpm-lock.yaml", 'lockfileVersion: "9.0"\n')
+        self.apps_service_manifest = self.write("packages/apps-service/Cargo.toml", '''
+[package]
+name = "apps-service"
+version = "0.1.0"
+[workspace]
+[dependencies]
+axum = "0.8"
+''')
+        self.apps_service_lock = self.write("packages/apps-service/Cargo.lock", '''
+version = 4
+[[package]]
+name = "apps-service"
+version = "0.1.0"
+dependencies = ["axum"]
+[[package]]
+name = "axum"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "apps-service-fixture"
+''')
 
     def write(self, name, content):
         path = self.root / name
@@ -174,6 +194,46 @@ wechat-platform = { path = "../wechat-platform", version = "=1.0.0-beta.8" }
 
     def test_real_repository_desktop_digest(self):
         digest = cache_digest(REPO_ROOT, "desktop")
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_apps_service_release_reuses_dependencies_across_version_bumps(self):
+        before = cache_digest(self.root, "apps-service")
+        for path in [self.apps_service_manifest, self.apps_service_lock]:
+            path.write_text(path.read_text().replace("0.1.0", "0.2.0"))
+        self.assertEqual(before, cache_digest(self.root, "apps-service"))
+        self.write("packages/apps-service/src/main.rs", 'fn main() {}\n')
+        self.assertEqual(before, cache_digest(self.root, "apps-service"))
+
+    def test_apps_service_dependency_and_config_changes_invalidate_cache(self):
+        before = cache_digest(self.root, "apps-service")
+        self.apps_service_lock.write_text(
+            self.apps_service_lock.read_text().replace('version = "0.8.0"', 'version = "0.8.1"')
+        )
+        after_lock = cache_digest(self.root, "apps-service")
+        self.assertNotEqual(before, after_lock)
+        self.apps_service_manifest.write_text(
+            self.apps_service_manifest.read_text().replace('axum = "0.8"', 'axum = "0.9"')
+        )
+        after_manifest = cache_digest(self.root, "apps-service")
+        self.assertNotEqual(after_lock, after_manifest)
+        self.write("packages/apps-service/.cargo/config.toml", '[build]\njobs = 4\n')
+        self.assertNotEqual(after_manifest, cache_digest(self.root, "apps-service"))
+
+    def test_apps_service_changes_leave_other_scopes_alone(self):
+        before = {scope: cache_digest(self.root, scope) for scope in ("rust", "desktop", "pnpm")}
+        self.apps_service_lock.write_text(
+            self.apps_service_lock.read_text().replace('version = "0.8.0"', 'version = "0.9.0"')
+        )
+        after = {scope: cache_digest(self.root, scope) for scope in before}
+        self.assertEqual(before, after)
+        self.assertNotEqual(after["desktop"], cache_digest(self.root, "apps-service"))
+
+    def test_unknown_scope_is_rejected(self):
+        with self.assertRaises(ValueError):
+            cache_digest(self.root, "apps_service")
+
+    def test_real_repository_apps_service_digest(self):
+        digest = cache_digest(REPO_ROOT, "apps-service")
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
 
@@ -526,6 +586,37 @@ class WorkflowCacheSharingTest(unittest.TestCase):
             self.assertIn("scripts/generate-types.sh --check", runs)
             self.assertIn("pnpm client:smoke", runs)
             self.assertIn("scripts/smoke/calls-api.mjs", runs)
+
+    def test_apps_service_is_built_and_checked_where_it_is_bundled(self):
+        desktop = self.read_workflow("desktop.yml")
+        self.assertIn("python scripts/ci/cache-key.py apps-service --github-output", desktop)
+        self.assertIn("key-prefix: apps-service-v1-", desktop)
+        self.assertIn("lockfile-hash: ${{ steps.cache-key.outputs.apps-service }}", desktop)
+        build = "cargo build --release --locked --manifest-path packages/apps-service/Cargo.toml"
+        self.assertIn(f"{build} --target ${{{{ matrix.target }}}}", desktop)
+        # Every sidecar preparation needs the binary, including the release path
+        # that takes the CLI from a verified artifact.
+        first_build = desktop.index(build)
+        for prepare in re.findall(r"prepare:sidecars --target \$\{\{ matrix\.target \}\}", desktop):
+            self.assertLess(first_build, desktop.index(prepare))
+
+        ci = self.read_workflow("ci.yml")
+        for command in (
+            "cargo fmt --all --check --manifest-path packages/apps-service/Cargo.toml",
+            "cargo clippy --all-targets --locked --manifest-path packages/apps-service/Cargo.toml -- -D warnings",
+            "cargo test --locked --manifest-path packages/apps-service/Cargo.toml",
+        ):
+            self.assertIn(command, ci)
+        if yaml is not None:
+            cd = yaml.safe_load(ci)
+            job = cd["jobs"]["apps-service"]
+            self.assertEqual(job["needs"], "changes")
+            self.assertEqual(job["if"], "needs.changes.outputs.apps-service == 'true'")
+            filters = next(
+                s for s in cd["jobs"]["changes"]["steps"] if s.get("id") == "filter"
+            )["with"]["filters"]
+            self.assertIn("packages/apps-service/**", filters)
+            self.assertIn("rust-toolchain.toml", filters)
 
     def test_reusable_workflow_caller_permissions_cover_callees(self):
         if yaml is None:

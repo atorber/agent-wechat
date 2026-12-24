@@ -1,10 +1,10 @@
 use crate::{
     apps::assistant::{
-        config::{resolve_runtime_config, ProviderCatalogEntry},
+        config::{resolve_runtime_config_async, ProviderCatalogEntry},
         protocol::{
             truncate_chars, ApprovalOutcome, AskUserQuestionAnswerItem, AssistantAvailability,
             AssistantEventKind, ChatContextMessage, QuotedChatMessage, SdkUserQuestionResult,
-            SessionStatus,
+            SessionStatus, TurnErrorPayload,
         },
         runtime::DshSupervisor,
         store::{
@@ -26,6 +26,9 @@ use std::time::Duration;
 const MAX_PROMPT_CHARS: usize = 16_000;
 const MAX_CONTEXT_MESSAGES: usize = 80;
 const MAX_POLL_WAIT_MS: u64 = 15_000;
+const MAX_CONTEXT_MESSAGE_CHARS: usize = 2_000;
+const MAX_QUOTED_CHARS: usize = 2_000;
+const MAX_SENDER_NAME_CHARS: usize = 120;
 
 #[derive(Clone)]
 pub struct AssistantState {
@@ -178,13 +181,14 @@ fn clean_opt(value: Option<String>) -> Option<String> {
 
 async fn build_status_response(state: &AssistantState) -> Result<StatusResponse, ApiError> {
     let settings = store::load_settings(&state.ctx.db).await?;
-    let cfg = resolve_runtime_config(
-        &state.ctx.data_dir,
-        &state.supervisor.options,
-        settings.dsh_path.as_deref(),
-        settings.provider.as_deref(),
-        settings.model.as_deref(),
+    let cfg = resolve_runtime_config_async(
+        state.ctx.data_dir.clone(),
+        state.supervisor.options.clone(),
+        settings.dsh_path.clone(),
+        settings.provider.clone(),
+        settings.model.clone(),
     )
+    .await
     .map_err(|err| ApiError::internal(err.to_string()))?;
     let runtime_active = state.supervisor.is_runtime_active().await;
 
@@ -263,13 +267,14 @@ pub async fn create_session(
     }
     .normalized()?;
     let settings = store::load_settings(&state.ctx.db).await?;
-    let cfg = resolve_runtime_config(
-        &state.ctx.data_dir,
-        &state.supervisor.options,
-        settings.dsh_path.as_deref(),
-        settings.provider.as_deref(),
-        settings.model.as_deref(),
+    let cfg = resolve_runtime_config_async(
+        state.ctx.data_dir.clone(),
+        state.supervisor.options.clone(),
+        settings.dsh_path.clone(),
+        settings.provider.clone(),
+        settings.model.clone(),
     )
+    .await
     .map_err(|err| ApiError::internal(err.to_string()))?;
 
     let title = clean_opt(body.title)
@@ -297,11 +302,33 @@ pub async fn delete_session(
     Query(scope): Query<AppScope>,
 ) -> Result<StatusCode, ApiError> {
     let scope = scope.normalized()?;
-    let deleted = store::delete_session_scoped(&state.ctx.db, id, scope).await?;
-    if !deleted {
+    let session = store::get_session_scoped(&state.ctx.db, id.clone(), scope.clone()).await?;
+    // A turn that is still running owns the shared DSH runtime. Stop it
+    // before the row it belongs to is gone, or the turn keeps running a
+    // conversation the user deleted.
+    if session.status == SessionStatus::Running {
+        state.supervisor.stop_session(&session.id).await?;
+    }
+    if !store::delete_session_scoped(&state.ctx.db, id.clone(), scope).await? {
         return Err(ApiError::not_found("assistant session not found"));
     }
+    state
+        .supervisor
+        .forget_session(&session.dsh_session_id, &session.id)
+        .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The message to report for an error a route already returned.
+fn error_message(err: &ApiError) -> String {
+    match err {
+        ApiError::Unavailable(message)
+        | ApiError::Internal(message)
+        | ApiError::BadRequest(message)
+        | ApiError::Conflict(message)
+        | ApiError::NotFound(message) => message.clone(),
+        ApiError::Unauthorized => "Unauthorized".to_string(),
+    }
 }
 
 fn format_prompt_for_dsh(
@@ -314,9 +341,12 @@ fn format_prompt_for_dsh(
         parts.push("<wechat_conversation>".to_string());
         for msg in context {
             let speaker = if msg.is_self {
-                format!("Me ({})", msg.sender_name.trim())
+                format!(
+                    "Me ({})",
+                    truncate_chars(msg.sender_name.trim(), MAX_SENDER_NAME_CHARS)
+                )
             } else {
-                msg.sender_name.trim().to_string()
+                truncate_chars(msg.sender_name.trim(), MAX_SENDER_NAME_CHARS)
             };
             let ts = msg
                 .timestamp
@@ -325,20 +355,25 @@ fn format_prompt_for_dsh(
                 .filter(|s| !s.is_empty())
                 .map(|t| format!("[{t}] "))
                 .unwrap_or_default();
-            parts.push(format!("{ts}{speaker}: {}", msg.text.trim()));
+            parts.push(format!(
+                "{ts}{speaker}: {}",
+                truncate_chars(msg.text.trim(), MAX_CONTEXT_MESSAGE_CHARS)
+            ));
         }
         parts.push("</wechat_conversation>".to_string());
     }
     if let Some(q) = quoted {
-        let sender = q
-            .sender_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Message");
+        let sender = truncate_chars(
+            q.sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Message"),
+            MAX_SENDER_NAME_CHARS,
+        );
         parts.push(format!(
             "<quoted_message sender=\"{sender}\">\n{}\n</quoted_message>",
-            q.text.trim()
+            truncate_chars(q.text.trim(), MAX_QUOTED_CHARS)
         ));
     }
     parts.push(text.to_string());
@@ -368,21 +403,17 @@ pub async fn send_message(
         return Err(ApiError::bad_request("chatContext exceeds 80 messages"));
     }
 
-    let existing = store::get_session_scoped(&state.ctx.db, id.clone(), scope).await?;
-    if existing.status == SessionStatus::Running {
-        return Err(ApiError::conflict(
-            "assistant session is already processing a message",
-        ));
-    }
+    let existing = store::get_session_scoped(&state.ctx.db, id.clone(), scope.clone()).await?;
 
     let settings = store::load_settings(&state.ctx.db).await?;
-    let cfg = resolve_runtime_config(
-        &state.ctx.data_dir,
-        &state.supervisor.options,
-        settings.dsh_path.as_deref(),
-        settings.provider.as_deref(),
-        settings.model.as_deref(),
+    let cfg = resolve_runtime_config_async(
+        state.ctx.data_dir.clone(),
+        state.supervisor.options.clone(),
+        settings.dsh_path.clone(),
+        settings.provider.clone(),
+        settings.model.clone(),
     )
+    .await
     .map_err(|err| ApiError::internal(err.to_string()))?;
     if cfg.dsh_bin.is_none() {
         return Err(ApiError::unavailable(
@@ -411,18 +442,50 @@ pub async fn send_message(
     let session = store::mark_turn_started(
         &state.ctx.db,
         existing.id.clone(),
+        scope,
         new_title,
         cfg.provider.clone(),
         cfg.model.clone(),
     )
     .await?;
-    let event = store::append_event(
+    let event = match store::append_event(
         &state.ctx.db,
         existing.id.clone(),
         AssistantEventKind::UserMessage,
         event_payload,
     )
-    .await?;
+    .await
+    {
+        Ok(event) => event,
+        Err(err) => {
+            // Undo the whole claim. The turn cannot run without the user's
+            // message in its timeline; a row left `running` would make every
+            // later message to this session fail as "already processing", and
+            // an advanced turn count or auto-title would make the next message
+            // resume a DSH session that never received a query and title the
+            // session from text that is not in its timeline.
+            let undone = store::release_turn_claim(
+                &state.ctx.db,
+                existing.clone(),
+                session.turn_count,
+                Some(error_message(&err)),
+            )
+            .await;
+            match undone {
+                Ok(true) => {}
+                Ok(false) => eprintln!(
+                    "apps-service: session {} no longer shows the claim of the failed message write; it was left as it is",
+                    existing.id
+                ),
+                Err(undo_err) => eprintln!(
+                    "apps-service: failed to return session {} to idle after a failed message write: {undo_err}",
+                    existing.id
+                ),
+            }
+            state.supervisor.notify(&existing.id).await;
+            return Err(err);
+        }
+    };
     state.supervisor.notify(&existing.id).await;
 
     if let Err(err) = state
@@ -436,14 +499,7 @@ pub async fn send_message(
         )
         .await
     {
-        let err_msg = match &err {
-            ApiError::Unavailable(m)
-            | ApiError::Internal(m)
-            | ApiError::BadRequest(m)
-            | ApiError::Conflict(m)
-            | ApiError::NotFound(m) => m.clone(),
-            ApiError::Unauthorized => "Unauthorized".to_string(),
-        };
+        let err_msg = error_message(&err);
         let _ = store::set_session_status(
             &state.ctx.db,
             existing.id.clone(),
@@ -455,7 +511,7 @@ pub async fn send_message(
             &state.ctx.db,
             existing.id.clone(),
             AssistantEventKind::TurnError,
-            json!({ "message": err_msg }),
+            TurnErrorPayload::turn_failed(err_msg).to_value(),
         )
         .await;
         state.supervisor.notify(&existing.id).await;
@@ -480,8 +536,8 @@ pub async fn poll_events(
     }
     .normalized()?;
     let wait_ms = query.wait_ms.min(MAX_POLL_WAIT_MS);
-    let mut rx = state.supervisor.subscribe(&id).await;
     let session = store::get_session_scoped(&state.ctx.db, id.clone(), scope.clone()).await?;
+    let mut rx = state.supervisor.subscribe(&id).await;
     let mut events = store::list_events_after(&state.ctx.db, id.clone(), query.after_seq).await?;
 
     if events.is_empty() && session.status == SessionStatus::Running && wait_ms > 0 {

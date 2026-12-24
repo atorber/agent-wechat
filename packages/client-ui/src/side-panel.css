@@ -119,6 +119,12 @@
   color: var(--muted);
 }
 
+.side-panel-placeholder small {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+}
+
 .dark .side-panel {
   background: var(--surface);
   border-left-color: var(--line);
@@ -288,4 +294,3 @@
 .dark .side-panel-app-menu-item:hover:not(:disabled) {
   background: var(--canvas);
 }
-

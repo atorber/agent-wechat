@@ -15,7 +15,21 @@ pub(crate) async fn send(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let builder = Request::builder().method(method).uri(uri);
+    send_with_token(app, method, uri, None, body).await
+}
+
+/// Send one request with a bearer token and read its JSON body.
+pub(crate) async fn send_with_token(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
     let req = match body {
         Some(value) => builder
             .header(header::CONTENT_TYPE, "application/json")

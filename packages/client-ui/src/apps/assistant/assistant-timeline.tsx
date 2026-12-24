@@ -1,11 +1,10 @@
 import { useState } from "react";
-import { AlertCircle, Check, Copy, CornerDownLeft, ListTodo, RefreshCw, ShieldAlert, Sparkles, Wrench } from "lucide-react";
-import { ArticleMarkdown } from "../../article-markdown-view.tsx";
+import { AlertCircle, RefreshCw, ShieldAlert, Sparkles, Wrench } from "lucide-react";
 import { t } from "../../i18n.ts";
 import { Spinner } from "../../primitives/spinner.tsx";
 import type { AppsClient } from "../client.ts";
-import { todoStore } from "../todo/todo-store.ts";
 import type { AppChatBridge, AppScope } from "../types.ts";
+import { AssistantReplyCard } from "./assistant-reply-card.tsx";
 import { assistantStore } from "./assistant-store.ts";
 import type {
   ApprovalOutcome,
@@ -16,6 +15,7 @@ import type {
   AssistantTimelineEvent,
   QuestionRequestPayload,
 } from "./assistant-types.ts";
+import { turnErrorDetail, turnErrorText } from "./turn-error.ts";
 
 export type AssistantTimelineProps = {
   scope: AppScope;
@@ -177,13 +177,18 @@ export function AssistantTimeline({
                 onCancel={() => void assistantStore.respondQuestion(client, scope, event.payload.requestId, { cancelled: true })}
               />
             );
-          case "turn_error":
+          case "turn_error": {
+            const detail = turnErrorDetail(event.payload);
             return (
               <div key={event.seq} className="assistant-error-card" role="alert">
                 <AlertCircle size={14} strokeWidth={1.9} aria-hidden="true" />
-                <span>{event.payload.message}</span>
+                <span>
+                  {turnErrorText(event.payload)}
+                  {detail && <small>{detail}</small>}
+                </span>
               </div>
             );
+          }
           case "status":
             if (event.payload.stopped) {
               return (
@@ -204,92 +209,6 @@ export function AssistantTimeline({
         </div>
       )}
     </div>
-  );
-}
-
-function AssistantReplyCard({
-  text,
-  reasoning,
-  scope,
-  client,
-  chatBridge,
-}: {
-  text: string;
-  reasoning?: string;
-  scope: AppScope;
-  client: AppsClient;
-  chatBridge?: AppChatBridge;
-}) {
-  const [notice, setNotice] = useState<string | null>(null);
-  const flash = (msg: string) => {
-    setNotice(msg);
-    setTimeout(() => setNotice((cur) => (cur === msg ? null : cur)), 2000);
-  };
-
-  return (
-    <article className="assistant-msg assistant-msg-assistant">
-      {reasoning && (
-        <details className="assistant-thinking">
-          <summary>{t("assistant.reasoningLabel")}</summary>
-          <p>{reasoning}</p>
-        </details>
-      )}
-      {text && (
-        <div className="assistant-markdown">
-          <ArticleMarkdown markdown={text} />
-        </div>
-      )}
-      {text && (
-        <div className="assistant-msg-actions">
-          <button
-            type="button"
-            className="assistant-action-btn"
-            onClick={() => {
-              void navigator.clipboard
-                ?.writeText(text)
-                .then(() => flash(t("assistant.copied")))
-                .catch(() => {});
-            }}
-          >
-            <Copy size={12} strokeWidth={1.8} aria-hidden="true" />
-            <span>{t("assistant.copy")}</span>
-          </button>
-          {chatBridge && (
-            <button
-              type="button"
-              className="assistant-action-btn"
-              onClick={() => {
-                chatBridge.insertDraft(text);
-                flash(t("assistant.inserted"));
-              }}
-            >
-              <CornerDownLeft size={12} strokeWidth={1.8} aria-hidden="true" />
-              <span>{t("assistant.insertDraft")}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="assistant-action-btn"
-            onClick={() => {
-              const snippet = text.split("\n")[0]?.trim() || text.slice(0, 200);
-              void todoStore
-                .add(client, scope, snippet)
-                .then(() => flash(t("todos.added")))
-                .catch(() => flash(t("todos.saveFailed")));
-            }}
-          >
-            <ListTodo size={12} strokeWidth={1.8} aria-hidden="true" />
-            <span>{t("assistant.addTodo")}</span>
-          </button>
-          {notice && (
-            <span className="assistant-action-notice" role="status">
-              <Check size={11} strokeWidth={2.4} aria-hidden="true" />
-              {notice}
-            </span>
-          )}
-        </div>
-      )}
-    </article>
   );
 }
 

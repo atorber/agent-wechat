@@ -1,40 +1,6 @@
-use crate::{build_router, core::db::DbPool};
-use axum::{
-    body::Body,
-    http::{header, Method, Request, StatusCode},
-};
-use http_body_util::BodyExt;
-use serde_json::{json, Value};
-use tower::ServiceExt;
-
-async fn send(
-    app: &axum::Router,
-    method: Method,
-    uri: &str,
-    token: Option<&str>,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(t) = token {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
-    }
-    let req = match body {
-        Some(value) => builder
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(value.to_string()))
-            .unwrap(),
-        None => builder.body(Body::empty()).unwrap(),
-    };
-    let response = app.clone().oneshot(req).await.unwrap();
-    let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, json)
-}
+use crate::{apps::test_support::send_with_token as send, build_router, core::db::DbPool};
+use axum::http::{Method, StatusCode};
+use serde_json::json;
 
 #[tokio::test]
 async fn todo_crud_dedup_and_scope_isolation() {

@@ -1,16 +1,17 @@
 use crate::{
     apps::assistant::{
-        config::{parse_cordis_patch_yaml, select_default_route, AssistantRuntimeOptions},
+        config::{
+            parse_cordis_patch_yaml, select_default_route, AssistantRuntimeOptions, RuntimeEnv,
+            USER_RESPONSE_TIMEOUT,
+        },
+        runtime::SharedSupervisor,
         AssistantApp,
     },
+    apps::test_support::send,
     build_router_with_modules,
-    core::db::DbPool,
+    core::{db::DbPool, error::ApiError},
 };
-use axum::{
-    body::Body,
-    http::{header, Method, Request, StatusCode},
-};
-use http_body_util::BodyExt;
+use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -18,32 +19,6 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tower::ServiceExt;
-
-async fn send(
-    app: &axum::Router,
-    method: Method,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let builder = Request::builder().method(method).uri(uri);
-    let req = match body {
-        Some(value) => builder
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(value.to_string()))
-            .unwrap(),
-        None => builder.body(Body::empty()).unwrap(),
-    };
-    let response = app.clone().oneshot(req).await.unwrap();
-    let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, json)
-}
 
 fn write_mock_dsh(dir: &TempDir, log_path: &Path, mode: &str) -> PathBuf {
     let script_path = dir.path().join("mock-dsh");
@@ -63,7 +38,7 @@ def emit(obj):
     sys.stdout.flush()
 
 patch = sys.argv[sys.argv.index("--patch") + 1] if "--patch" in sys.argv else ""
-log({{"argv": sys.argv, "cwd": os.getcwd(), "patch": patch, "patchReadable": bool(patch) and os.path.isfile(patch)}})
+log({{"argv": sys.argv, "cwd": os.getcwd(), "patch": patch, "patchReadable": bool(patch) and os.path.isfile(patch), "pid": os.getpid()}})
 
 for line in sys.stdin:
     line = line.strip()
@@ -193,9 +168,11 @@ async fn status_reports_missing_binary_and_send_returns_503_unavailable() {
         dsh_home: Some(dsh_home),
         default_provider: Some("deepseek-official".to_string()),
         default_model: Some("deepseek-chat".to_string()),
+        env: RuntimeEnv::default(),
+        user_response_timeout: USER_RESPONSE_TIMEOUT,
     };
     let db = DbPool::open_in_memory().unwrap();
-    let app = build_router_with_modules(
+    let (app, _shutdown) = build_router_with_modules(
         vec![Box::new(AssistantApp::with_options(options))],
         db,
         dir.path().join("data"),
@@ -256,9 +233,11 @@ async fn end_to_end_mock_dsh_turn_long_poll_approval_and_scope_isolation() {
         dsh_home: Some(dsh_home),
         default_provider: None,
         default_model: None,
+        env: RuntimeEnv::default(),
+        user_response_timeout: USER_RESPONSE_TIMEOUT,
     };
     let db = DbPool::open_in_memory().unwrap();
-    let app = build_router_with_modules(
+    let (app, _shutdown) = build_router_with_modules(
         vec![Box::new(AssistantApp::with_options(options))],
         db,
         dir.path().join("data"),
@@ -424,9 +403,11 @@ async fn stop_terminates_turn_and_next_message_triggers_session_resume() {
         dsh_home: Some(dsh_home),
         default_provider: Some("deepseek-official".to_string()),
         default_model: Some("deepseek-chat".to_string()),
+        env: RuntimeEnv::default(),
+        user_response_timeout: USER_RESPONSE_TIMEOUT,
     };
     let db = DbPool::open_in_memory().unwrap();
-    let app = build_router_with_modules(
+    let (app, _shutdown) = build_router_with_modules(
         vec![Box::new(AssistantApp::with_options(options))],
         db,
         dir.path().join("data"),
@@ -522,5 +503,384 @@ async fn stop_terminates_turn_and_next_message_triggers_session_resume() {
     assert!(
         log_text.contains("\"session/resume\""),
         "expected session/resume in log: {log_text}"
+    );
+}
+
+/// Builds the assistant app over a `hang_then_reply` mock DSH and creates one
+/// session. The first prompt ("SLOW …") makes the mock sleep for 30 s.
+async fn app_with_hanging_turn(
+    dir: &TempDir,
+) -> (
+    axum::Router,
+    DbPool,
+    String,
+    SharedSupervisor,
+    crate::core::app::ShutdownRegistry,
+) {
+    let log_path = dir.path().join("dsh.log");
+    let mock_bin = write_mock_dsh(dir, &log_path, "hang_then_reply");
+    let dsh_home = dir.path().join("dsh-home");
+    fs::create_dir_all(&dsh_home).unwrap();
+    let options = AssistantRuntimeOptions {
+        dsh_bin: Some(mock_bin),
+        dsh_home: Some(dsh_home),
+        default_provider: Some("deepseek-official".to_string()),
+        default_model: Some("deepseek-chat".to_string()),
+        env: RuntimeEnv::default(),
+        user_response_timeout: USER_RESPONSE_TIMEOUT,
+    };
+    let supervisor = SharedSupervisor::new(options);
+    let db = DbPool::open_in_memory().unwrap();
+    let (app, shutdown) = build_router_with_modules(
+        vec![Box::new(AssistantApp::with_shared_supervisor(
+            supervisor.clone(),
+        ))],
+        db.clone(),
+        dir.path().join("data"),
+        None,
+        None,
+    )
+    .unwrap();
+    let (status, created) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/assistant/sessions",
+        Some(json!({ "serverId": "srv-1", "accountId": "acc-1", "threadId": "chat-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["session"]["id"].as_str().unwrap().to_string();
+    (app, db, sid, supervisor, shutdown)
+}
+
+async fn send_slow_prompt(app: &axum::Router, sid: &str) -> StatusCode {
+    let (status, queued) = send(
+        app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "chat-1",
+            "text": "SLOW turn"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "queued body: {queued}");
+    status
+}
+
+#[tokio::test]
+async fn deleting_a_running_session_stops_the_dsh_turn_first() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, sid, _supervisor, _shutdown) = app_with_hanging_turn(&dir).await;
+    send_slow_prompt(&app, &sid).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (_, session) = send(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/apps/assistant/sessions/{sid}/events?serverId=srv-1&accountId=acc-1&threadId=chat-1&afterSeq=0&waitMs=0"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(session["session"]["status"], "running");
+
+    let (status, body) = send(
+        &app,
+        Method::DELETE,
+        &format!(
+            "/v1/apps/assistant/sessions/{sid}?serverId=srv-1&accountId=acc-1&threadId=chat-1"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "delete body: {body}");
+
+    let (status, _) = send(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/apps/assistant/sessions/{sid}/events?serverId=srv-1&accountId=acc-1&threadId=chat-1&afterSeq=0&waitMs=0"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, list) = send(
+        &app,
+        Method::GET,
+        "/v1/apps/assistant/sessions?serverId=srv-1&accountId=acc-1&threadId=chat-1",
+        None,
+    )
+    .await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 0);
+
+    // The mock logs its pid at start-up; after delete the process must be gone.
+    let log_text = fs::read_to_string(dir.path().join("dsh.log")).unwrap();
+    let startup = log_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry.get("argv").is_some())
+        .expect("mock dsh should log its startup arguments");
+    let pid = startup["pid"].as_i64().unwrap();
+    assert_pid_gone(pid);
+    let _ = db;
+}
+
+#[cfg(unix)]
+fn assert_pid_gone(pid: i64) {
+    let mut alive = false;
+    for _ in 0..50 {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 {
+            return;
+        }
+        alive = true;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("mock dsh pid {pid} is still alive ({alive})");
+}
+
+#[cfg(not(unix))]
+fn assert_pid_gone(_pid: i64) {}
+
+#[tokio::test]
+async fn a_failed_event_write_returns_the_session_to_idle() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, sid, _supervisor, _shutdown) = app_with_hanging_turn(&dir).await;
+    db.run(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_event_insert BEFORE INSERT ON assistant_events
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+        )
+        .map_err(ApiError::from)
+    })
+    .await
+    .unwrap();
+
+    let (status, err) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "chat-1",
+            "text": "Hello"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {err}");
+    assert_eq!(err["error"]["code"], "internal_error");
+
+    // The row must not stay `running`, or every later message would be a 409.
+    let (_, session) = send(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/apps/assistant/sessions/{sid}/events?serverId=srv-1&accountId=acc-1&threadId=chat-1&afterSeq=0&waitMs=0"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(session["session"]["status"], "idle");
+    // The rollback undoes the whole claim, not just the status: the turn count
+    // must be back to zero and the auto-title must not have taken "Hello" (a
+    // text that is not in the timeline) from the message that never landed.
+    assert_eq!(session["session"]["turnCount"], 0);
+    assert_eq!(session["session"]["title"], "New conversation");
+    assert_eq!(session["session"]["lastError"], "storage error");
+
+    db.run(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_event_insert;")
+            .map_err(ApiError::from)
+    })
+    .await
+    .unwrap();
+    let (status, queued) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "chat-1",
+            "text": "Hello"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "queued body: {queued}");
+    // The next message starts a fresh turn instead of resuming a DSH session
+    // that never received a query.
+    assert_eq!(queued["session"]["turnCount"], 1);
+    assert_eq!(queued["session"]["title"], "Hello");
+    let log_text = fs::read_to_string(dir.path().join("dsh.log")).unwrap();
+    assert!(
+        !log_text.contains("\"session/resume\""),
+        "the next turn must not resume: {log_text}"
+    );
+}
+
+#[tokio::test]
+async fn claim_rules_reject_a_second_turn_and_a_foreign_scope() {
+    let dir = TempDir::new().unwrap();
+    let (app, _db, sid, _supervisor, _shutdown) = app_with_hanging_turn(&dir).await;
+    send_slow_prompt(&app, &sid).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // While the first turn runs, a second prompt on the same session is a 409.
+    let (status, err) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "chat-1",
+            "text": "Second"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {err}");
+    assert_eq!(err["error"]["code"], "conflict");
+
+    // Another thread's scope does not match the row, so nothing is claimed.
+    let (status, err) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "other",
+            "text": "Second"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {err}");
+
+    // A message to a session that does not exist is a 404, not a 409.
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/assistant/sessions/no-such-session/messages",
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "chat-1",
+            "text": "Hello"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A session in the same scope, created next to `sid`.
+async fn create_session(app: &axum::Router, thread: &str) -> String {
+    let (status, created) = send(
+        app,
+        Method::POST,
+        "/v1/apps/assistant/sessions",
+        Some(json!({ "serverId": "srv-1", "accountId": "acc-1", "threadId": thread })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    created["session"]["id"].as_str().unwrap().to_string()
+}
+
+async fn session_state(app: &axum::Router, sid: &str) -> Value {
+    let (_, body) = send(
+        app,
+        Method::GET,
+        &format!(
+            "/v1/apps/assistant/sessions/{sid}/events?serverId=srv-1&accountId=acc-1&threadId=chat-1&afterSeq=0&waitMs=0"
+        ),
+        None,
+    )
+    .await;
+    body
+}
+
+#[tokio::test]
+async fn stopping_an_idle_session_leaves_the_running_turn_alone() {
+    let dir = TempDir::new().unwrap();
+    let (app, _db, busy, _supervisor, _shutdown) = app_with_hanging_turn(&dir).await;
+    let idle = create_session(&app, "chat-1").await;
+    send_slow_prompt(&app, &busy).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Stopping a session with no turn of its own is a no-op, not a 409: it has
+    // nothing in the shared runtime to stop, and the other turn must keep
+    // running.
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{idle}/stop"),
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "chat-1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stop body: {body}");
+    assert_eq!(body["session"]["status"], "idle");
+    assert_eq!(
+        session_state(&app, &busy).await["session"]["status"],
+        "running"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_turn_while_a_report_tap_is_open_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (app, _db, sid, supervisor, _shutdown) = app_with_hanging_turn(&dir).await;
+    send_slow_prompt(&app, &sid).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // A daily report holds an event tap on a DSH session of its own.
+    let _tap = supervisor
+        .get_or_init(DbPool::open_in_memory().unwrap())
+        .tap_session_events("aw-report-test")
+        .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/stop"),
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "chat-1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "stop body: {body}");
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(
+        session_state(&app, &sid).await["session"]["status"],
+        "running"
+    );
+
+    // Deleting the running session goes through the same rule: it stops the
+    // turn first, so it is refused while the report is generating and the
+    // session stays.
+    let (status, body) = send(
+        &app,
+        Method::DELETE,
+        &format!(
+            "/v1/apps/assistant/sessions/{sid}?serverId=srv-1&accountId=acc-1&threadId=chat-1"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "delete body: {body}");
+    assert_eq!(
+        session_state(&app, &sid).await["session"]["status"],
+        "running"
     );
 }

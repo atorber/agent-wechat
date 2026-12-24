@@ -44,9 +44,16 @@
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--canvas);
-  color: var(--danger, #d93025);
+  color: var(--danger, #ae4141);
   font-size: 12px;
   line-height: 1.4;
+}
+
+.todo-inline-error small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .todo-retry-btn {

@@ -38,6 +38,7 @@ import { favoritesScenes } from "./favorites-scenes.mjs";
 import { mediaGroupScenes } from "./media-group-scenes.mjs";
 import { mediaReplyScenes } from "./media-reply-scenes.mjs";
 import { partialQuoteScenes } from "./partial-quote-scenes.mjs";
+import { sidePanelScenes } from "./side-panel-scenes.mjs";
 import { meScenes } from "./me-scenes.mjs";
 import { momentsScenes } from "./moments-scenes.mjs";
 import { FIXED_TIME, assertLightboxCentered, expectDirectHeaderLayout, row, standardWorld, viewports } from "./shared.mjs";
@@ -1443,4 +1444,5 @@ export const scenes = [
   ...meScenes,
   ...accessKeysScenes,
   ...workplaceScenes,
+  ...sidePanelScenes,
 ];

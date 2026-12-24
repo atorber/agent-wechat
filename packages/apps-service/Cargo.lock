@@ -80,6 +80,7 @@ dependencies = [
  "clap",
  "http-body-util",
  "jiff",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

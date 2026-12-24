@@ -3,15 +3,14 @@
 use crate::core::error::ApiError;
 use jiff::civil::Date;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const COLUMNS: &str =
     "server_id, account_id, thread_id, thread_name, kind, day, content, generation, created_at, updated_at";
 
 /// Which chats a report covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum ReportKind {
     All,
@@ -28,12 +27,18 @@ impl ReportKind {
         }
     }
 
-    /// The kind stored in a row; anything unexpected reads as `all`.
-    fn from_db(value: &str) -> Self {
+    /// The kind stored in a row. An unexpected value is an error: reading it
+    /// as `all` would silently widen the scope of the report.
+    fn from_db(value: &str) -> rusqlite::Result<Self> {
         match value {
-            "direct" => ReportKind::Direct,
-            "group" => ReportKind::Group,
-            _ => ReportKind::All,
+            "all" => Ok(ReportKind::All),
+            "direct" => Ok(ReportKind::Direct),
+            "group" => Ok(ReportKind::Group),
+            other => Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                format!("unknown report kind {other:?}").into(),
+            )),
         }
     }
 }
@@ -106,16 +111,12 @@ fn infer_report_kind(thread_id: &str) -> ReportKind {
 
 /// An explicit report kind from a request. An absent or empty value returns
 /// `None`.
-pub(super) fn parse_report_kind(value: Option<&Value>) -> Result<Option<ReportKind>, ApiError> {
-    let kind = match value {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(text)) => match text.as_str() {
-            "" => return Ok(None),
-            "all" => ReportKind::All,
-            "direct" => ReportKind::Direct,
-            "group" => ReportKind::Group,
-            _ => return Err(ApiError::bad_request("kind must be all, direct or group")),
-        },
+pub(super) fn parse_report_kind(value: Option<&str>) -> Result<Option<ReportKind>, ApiError> {
+    let kind = match value.map(str::trim) {
+        None | Some("") => return Ok(None),
+        Some("all") => ReportKind::All,
+        Some("direct") => ReportKind::Direct,
+        Some("group") => ReportKind::Group,
         Some(_) => return Err(ApiError::bad_request("kind must be all, direct or group")),
     };
     Ok(Some(kind))
@@ -127,7 +128,7 @@ pub(super) fn report_scope(
     account_id: Option<&str>,
     thread_id: Option<&str>,
     thread_name: Option<&str>,
-    kind: Option<&Value>,
+    kind: Option<&str>,
 ) -> Result<ReportScope, ApiError> {
     let account_id = account_id.unwrap_or_default().trim();
     if account_id.is_empty() {
@@ -199,7 +200,7 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<ReportDocument> {
         account_id: row.get("account_id")?,
         thread_id: row.get("thread_id")?,
         thread_name: row.get("thread_name")?,
-        kind: ReportKind::from_db(&row.get::<_, String>("kind")?),
+        kind: ReportKind::from_db(&row.get::<_, String>("kind")?)?,
         day: row.get("day")?,
         content: row.get("content")?,
         generation: row.get("generation")?,

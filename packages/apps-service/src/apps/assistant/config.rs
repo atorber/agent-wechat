@@ -1,9 +1,13 @@
+use crate::core::secure_fs;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const PERMISSION_PRESET_PATCH: &str = r#"
@@ -20,12 +24,59 @@ const ALLOWED_LLM_PLUGINS: &[&str] = &[
     "@deepseek-ai/dsh-llm-deepseek",
 ];
 
+/// How long an approval or question may wait for the user before the service
+/// gives up on it and tells DSH the user did not answer.
+pub const USER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The environment the runtime resolver reads, captured once when the options
+/// are built so that a request never reads the process environment.
 #[derive(Clone, Debug, Default)]
+pub struct RuntimeEnv {
+    pub dsh_home: Option<OsString>,
+    pub home: Option<OsString>,
+    pub path: Option<OsString>,
+    pub dsh_bin: Option<OsString>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+impl RuntimeEnv {
+    /// The current process environment.
+    pub fn from_process() -> Self {
+        Self {
+            dsh_home: env::var_os("DSH_HOME"),
+            home: env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")),
+            path: env::var_os("PATH"),
+            dsh_bin: env::var_os("APPS_DSH_BIN"),
+            provider: env::var("APPS_DSH_PROVIDER").ok(),
+            model: env::var("APPS_DSH_MODEL").ok(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct AssistantRuntimeOptions {
     pub dsh_bin: Option<PathBuf>,
     pub dsh_home: Option<PathBuf>,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
+    /// The environment the resolver reads, snapshotted at construction.
+    pub env: RuntimeEnv,
+    /// How long an approval or question waits for the user.
+    pub user_response_timeout: Duration,
+}
+
+impl Default for AssistantRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            dsh_bin: None,
+            dsh_home: None,
+            default_provider: None,
+            default_model: None,
+            env: RuntimeEnv::from_process(),
+            user_response_timeout: USER_RESPONSE_TIMEOUT,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,10 +110,10 @@ pub fn resolve_dsh_home(options: &AssistantRuntimeOptions) -> PathBuf {
     if let Some(ref home) = options.dsh_home {
         return home.clone();
     }
-    if let Some(env_home) = env::var_os("DSH_HOME").filter(|v| !v.is_empty()) {
+    if let Some(env_home) = options.env.dsh_home.as_ref().filter(|v| !v.is_empty()) {
         return PathBuf::from(env_home);
     }
-    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+    if let Some(home) = options.env.home.as_ref() {
         return PathBuf::from(home).join(".dsh");
     }
     PathBuf::from(".dsh")
@@ -85,20 +136,20 @@ pub fn discover_dsh_binary(
         }
         return None;
     }
-    if let Some(env_bin) = env::var_os("APPS_DSH_BIN").filter(|v| !v.is_empty()) {
+    if let Some(env_bin) = options.env.dsh_bin.as_ref().filter(|v| !v.is_empty()) {
         let path = PathBuf::from(env_bin);
         if is_executable_file(&path) {
             return Some(path);
         }
     }
-    if let Some(found) = find_in_path("dsh") {
+    if let Some(found) = find_in_path("dsh", options.env.path.as_ref()) {
         return Some(found);
     }
-    find_in_common_locations()
+    find_in_common_locations(options.env.home.as_ref())
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
+fn find_in_path(name: &str, path_var: Option<&OsString>) -> Option<PathBuf> {
+    let path_var = path_var?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if is_executable_file(&candidate) {
@@ -117,9 +168,9 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn find_in_common_locations() -> Option<PathBuf> {
+fn find_in_common_locations(home: Option<&OsString>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = home.map(PathBuf::from) {
         let nvm_dir = home.join(".nvm/versions/node");
         if let Ok(entries) = fs::read_dir(nvm_dir) {
             let mut nvm_bins: Vec<PathBuf> = entries
@@ -416,10 +467,10 @@ pub fn extract_cordis_llm_patch(
 
     let catalog = parse_cordis_patch_yaml(&content);
     if let Some(parent) = out_patch_path.parent() {
-        fs::create_dir_all(parent)
+        secure_fs::create_dir_owner_only(parent)
             .with_context(|| format!("create assistant config directory {}", parent.display()))?;
     }
-    fs::write(out_patch_path, &catalog.patch_yaml)
+    secure_fs::write_owner_only(out_patch_path, &catalog.patch_yaml)
         .with_context(|| format!("write assistant DSH patch {}", out_patch_path.display()))?;
     Ok(catalog)
 }
@@ -450,11 +501,11 @@ pub fn select_default_route(
         return (p.to_string(), m.to_string());
     }
 
-    let env_p = env::var("APPS_DSH_PROVIDER").ok();
-    let env_m = env::var("APPS_DSH_MODEL").ok();
+    let env_p = options.env.provider.as_deref();
+    let env_m = options.env.model.as_deref();
     if let (Some(p), Some(m)) = (
-        env_p.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        env_m.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        env_p.map(str::trim).filter(|s| !s.is_empty()),
+        env_m.map(str::trim).filter(|s| !s.is_empty()),
     ) {
         return (p.to_string(), m.to_string());
     }
@@ -511,7 +562,7 @@ pub fn resolve_runtime_config(
     let assistant_dir = absolute(&data_dir.join("assistant"))?;
     let workspace_dir = assistant_dir.join("workspace");
     let patch_path = assistant_dir.join("dsh-llm.patch.yml");
-    fs::create_dir_all(&workspace_dir)
+    secure_fs::create_dir_owner_only(&workspace_dir)
         .with_context(|| format!("create assistant workspace {}", workspace_dir.display()))?;
 
     let dsh_home = absolute(&resolve_dsh_home(options))?;
@@ -537,6 +588,29 @@ pub fn resolve_runtime_config(
 fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path)
         .with_context(|| format!("resolve absolute path for {}", path.display()))
+}
+
+/// Resolve the runtime configuration off the async runtime. The resolver reads
+/// the DSH profile, writes the generated patch and looks for the `dsh` binary,
+/// all of which block, so a handler must not run it inline.
+pub async fn resolve_runtime_config_async(
+    data_dir: PathBuf,
+    options: AssistantRuntimeOptions,
+    saved_dsh_path: Option<String>,
+    saved_provider: Option<String>,
+    saved_model: Option<String>,
+) -> Result<ResolvedRuntimeConfig> {
+    tokio::task::spawn_blocking(move || {
+        resolve_runtime_config(
+            &data_dir,
+            &options,
+            saved_dsh_path.as_deref(),
+            saved_provider.as_deref(),
+            saved_model.as_deref(),
+        )
+    })
+    .await
+    .context("resolve the DSH runtime configuration")?
 }
 
 #[cfg(test)]
@@ -579,6 +653,7 @@ mod path_tests {
             dsh_home: Some(dsh_home),
             default_provider: None,
             default_model: None,
+            ..AssistantRuntimeOptions::default()
         };
 
         let cfg = resolve_runtime_config(&data_dir, &options, None, None, None).unwrap();

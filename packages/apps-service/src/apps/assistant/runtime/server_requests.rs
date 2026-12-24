@@ -65,8 +65,39 @@ pub(super) async fn handle_server_request(
                     }),
                 )
                 .await;
+            let wait = shared.user_response_timeout;
+            let shared_for_wait = shared.clone();
+            let local_for_wait = local_id.clone();
+            let request_for_wait = request_id.clone();
             tokio::spawn(async move {
-                let outcome = rx.await.unwrap_or(ApprovalOutcome::Cancelled);
+                let outcome = match tokio::time::timeout(wait, rx).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(_)) => ApprovalOutcome::Cancelled,
+                    Err(_) => {
+                        // The user never answered: take the entry back so a
+                        // later answer is refused, and record the cancellation
+                        // the UI would have recorded.
+                        if shared_for_wait
+                            .pending_approvals
+                            .lock()
+                            .await
+                            .remove(&request_for_wait)
+                            .is_some()
+                        {
+                            shared_for_wait
+                                .record_and_notify(
+                                    &local_for_wait,
+                                    AssistantEventKind::ApprovalResolved,
+                                    json!({
+                                        "requestId": request_for_wait,
+                                        "outcome": ApprovalOutcome::Cancelled
+                                    }),
+                                )
+                                .await;
+                        }
+                        ApprovalOutcome::Cancelled
+                    }
+                };
                 let _ = rt
                     .send_json(&json!({
                         "jsonrpc": "2.0",
@@ -116,10 +147,36 @@ pub(super) async fn handle_server_request(
                     }),
                 )
                 .await;
+            let wait = shared.user_response_timeout;
+            let shared_for_wait = shared.clone();
+            let local_for_wait = local_id.clone();
+            let request_for_wait = request_id.clone();
             tokio::spawn(async move {
-                let result = rx
-                    .await
-                    .unwrap_or(SdkUserQuestionResult::Cancelled { cancelled: true });
+                let result = match tokio::time::timeout(wait, rx).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => SdkUserQuestionResult::Cancelled { cancelled: true },
+                    Err(_) => {
+                        // The user never answered: take the entry back so a
+                        // later answer is refused, and record the cancellation
+                        // the UI would have recorded.
+                        if shared_for_wait
+                            .pending_questions
+                            .lock()
+                            .await
+                            .remove(&request_for_wait)
+                            .is_some()
+                        {
+                            shared_for_wait
+                                .record_and_notify(
+                                    &local_for_wait,
+                                    AssistantEventKind::QuestionResolved,
+                                    json!({ "requestId": request_for_wait, "cancelled": true }),
+                                )
+                                .await;
+                        }
+                        SdkUserQuestionResult::Cancelled { cancelled: true }
+                    }
+                };
                 let result_val = match result {
                     SdkUserQuestionResult::Answered(AskUserQuestionAnswer { answers }) => {
                         json!({ "answers": answers })

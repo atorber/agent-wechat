@@ -7,7 +7,8 @@
 use super::ReportState;
 use crate::{
     apps::assistant::{
-        config::{resolve_runtime_config, ResolvedRuntimeConfig},
+        config::{resolve_runtime_config_async, ResolvedRuntimeConfig},
+        protocol::{read_turn_progress, TurnProgress},
         store as assistant_store,
     },
     core::error::ApiError,
@@ -27,13 +28,14 @@ pub(super) async fn generate_report(
     prompt: String,
 ) -> Result<String, ApiError> {
     let settings = assistant_store::load_settings(&state.ctx.db).await?;
-    let cfg = resolve_runtime_config(
-        &state.ctx.data_dir,
-        &state.supervisor.options,
-        settings.dsh_path.as_deref(),
-        settings.provider.as_deref(),
-        settings.model.as_deref(),
+    let cfg = resolve_runtime_config_async(
+        state.ctx.data_dir.clone(),
+        state.supervisor.options.clone(),
+        settings.dsh_path.clone(),
+        settings.provider.clone(),
+        settings.model.clone(),
     )
+    .await
     .map_err(|err| ApiError::unavailable(err.to_string()))?;
 
     let dsh_session_id = format!("aw-report-{}", Uuid::new_v4());
@@ -70,20 +72,23 @@ async fn run_turn(
             }
             Err(_) => return Err(ApiError::unavailable("report generation timed out")),
         };
-        match event.get("type").and_then(Value::as_str) {
-            Some("assistant/message") => {
-                let value = assistant_text(event.get("data"));
+        match read_turn_progress(&event) {
+            TurnProgress::Message(value) => {
                 if !value.is_empty() {
                     text = value;
                 }
             }
-            Some("turn/end") => {
-                if let Some(failure) = turn_failure(event.get("data")) {
-                    return Err(ApiError::unavailable(failure));
+            TurnProgress::Finished { failure } => {
+                if let Some(failure) = failure {
+                    return Err(ApiError::unavailable(
+                        failure
+                            .summary
+                            .unwrap_or_else(|| "the report turn failed".to_string()),
+                    ));
                 }
                 break;
             }
-            _ => {}
+            TurnProgress::Other => {}
         }
     }
 
@@ -92,37 +97,4 @@ async fn run_turn(
         return Err(ApiError::unavailable("the model returned an empty report"));
     }
     Ok(content.to_string())
-}
-
-/// The text of an assistant message: its `text` blocks joined by newlines.
-fn assistant_text(data: Option<&Value>) -> String {
-    let Some(content) = data
-        .and_then(|data| data.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(Value::as_array)
-    else {
-        return String::new();
-    };
-    let blocks: Vec<&str> = content
-        .iter()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|block| block.get("text").and_then(Value::as_str))
-        .filter(|text| !text.trim().is_empty())
-        .collect();
-    blocks.join("\n").trim().to_string()
-}
-
-/// The error a `turn/end` event reports, if the turn ended in one.
-fn turn_failure(data: Option<&Value>) -> Option<String> {
-    let reason = data?.get("reason")?;
-    if reason.get("kind").and_then(Value::as_str) != Some("error") {
-        return None;
-    }
-    let message = reason
-        .get("error")
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .unwrap_or("the report turn failed");
-    Some(message.to_string())
 }

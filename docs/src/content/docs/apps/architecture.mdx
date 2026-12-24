@@ -3,7 +3,7 @@ title: App architecture
 description: How Workplace and right-side panel apps stay separate from the WeChat daemon and share one backend service.
 ---
 
-Workspace apps (starting with **Todo**) extend the client without modifying official WeChat profiles or the native WeChat daemon. They share one standalone Rust service (`packages/apps-service/`) and one frontend plugin registry (`packages/client-ui/src/apps/`).
+Workspace apps — **Todo**, the **AI assistant** and the **daily report** — extend the client without modifying official WeChat profiles or the native WeChat daemon. They share one standalone Rust service (`packages/apps-service/`) and one frontend plugin registry (`packages/client-ui/src/apps/`).
 
 ## System overview
 
@@ -33,22 +33,25 @@ flowchart LR
   subgraph SVC["apps-service (Rust + axum + SQLite)"]
     CORE["Core: auth, CORS, scope, migrations"]
     TODO["AppModule: todo"]
-    MORE["Future AppModule entries"]
+    ASST["AppModule: assistant"]
+    REPORT["AppModule: report"]
     DB[("apps.db (WAL)")]
     CORE --> TODO
-    CORE --> MORE
+    CORE --> ASST
+    CORE --> REPORT
     TODO --> DB
-    MORE --> DB
+    ASST --> DB
+    REPORT --> DB
   end
 
   CLIENT -->|"Desktop app"| IPC
-  CLIENT -->|"Browser or remote sync"| CORE
+  CLIENT -->|"Browser build"| CORE
 ```
 
 ## Why apps run outside the daemon
 
-- **Clean storage boundary:** Settled WeChat messages, contacts, and groups belong in the official profile (`wechat-profile`), and daemon operational state belongs in `wechat-store`. App data such as todos lives in its own `apps.db` under `apps-service`.
-- **Independent lifecycle:** Restarting, upgrading, or rolling back `apps-service` never touches WeChat login state, credential generations, or logout fences.
+- **Clean storage boundary:** WeChat messages, contacts and groups stay in the official profile, and the daemon's own state stays with the daemon. App data such as todos lives in its own `apps.db` under `apps-service`.
+- **Independent lifecycle:** Restarting, upgrading, or rolling back `apps-service` never touches WeChat login state or the daemon's data.
 - **No OpenSSL dependency:** `packages/apps-service/` is a standalone Rust workspace using `axum` and `rusqlite` with bundled SQLite, so it compiles and ships as a single small executable on macOS, Windows, and Linux.
 
 ## Deployment modes
@@ -56,12 +59,12 @@ flowchart LR
 | Mode | How it runs | Transport | Data location |
 | --- | --- | --- | --- |
 | **Desktop local** | Tauri spawns the bundled `externalBin` (`binaries/apps-service`) on `127.0.0.1:0` with a random 32-byte bearer token | `invoke("apps_service_request")` via Rust IPC proxy (keeps strict WebView CSP intact) | `<app_local_data_dir>/apps/apps.db` |
-| **Remote / multi-device** | Same `apps-service` binary runs on a server or container with `--token` and optional `--cors-origin` | Direct HTTP in browser (`VITE_APPS_SERVICE_URL`), or via IPC proxy in desktop after calling `apps_service_set_remote` | `--data-dir/apps.db` on the server |
+| **Remote** | The same `apps-service` binary runs on a server or container with `--token` and optional `--cors-origin` | Direct HTTP from a browser build (`VITE_APPS_SERVICE_URL`) | `--data-dir/apps.db` on the server |
 
 App state is never persisted in `localStorage`. Every read and write goes through `AppsClient` to `apps-service`.
 
 :::note[Good to know]
-Bundling `apps-service` inside each desktop installer gives every machine its own local `apps.db`. To sync app data across devices, point each desktop app (or browser build) to the same remote `apps-service` endpoint and token.
+Bundling `apps-service` inside each desktop installer gives every machine its own local `apps.db`, and the desktop app always talks to its bundled copy. A browser build can reach a service running elsewhere with `VITE_APPS_SERVICE_URL`.
 :::
 
 ## Data scoping and migrations
@@ -81,11 +84,7 @@ All registered app modules share one SQLite database (`apps.db` in WAL mode) wit
 
 ## Service endpoints
 
-| Route | Purpose |
-| --- | --- |
-| `GET /v1/health` | Liveness check (always exempt from bearer auth) |
-| `GET /v1/apps` | Returns the manifest list (`id`, `name`, `version`) of registered app modules |
-| `/v1/apps/{app_id}/...` | Module-owned REST routes (for example, `/v1/apps/todo/items`) |
+The service answers a small REST API: a liveness check at `/v1/health` that needs no token, the list of registered apps at `/v1/apps`, and each app's own routes under `/v1/apps/{app_id}/…`. [Develop an app](/apps/develop/) shows how a module declares its routes.
 
 ## UI surfaces
 

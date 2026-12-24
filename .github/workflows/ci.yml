@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'packages/**'
+      - 'rust-toolchain.toml'
       - 'docs/**'
       # The docs reference pages are generated from these listings.
       - 'interfaces/**'
@@ -52,6 +53,7 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       release: ${{ steps.filter.outputs.release }}
       helpers: ${{ steps.filter.outputs.helpers }}
+      apps-service: ${{ steps.filter.outputs.apps-service }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
@@ -130,6 +132,10 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/actions/apt-install/**'
               - 'scripts/ci/apt-reuse.py'
+            apps-service:
+              - 'packages/apps-service/**'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/ci.yml'
 
   release-tools:
     needs: changes
@@ -193,6 +199,28 @@ jobs:
         run: |
           node --test scripts/i18n/*.test.mjs
           pnpm i18n check
+
+  # apps-service is a Cargo workspace of its own outside native-client-rust, so
+  # the native jobs never compile it. It keeps no dependency cache: nothing on
+  # main builds its test profile, and a per-PR cache would only crowd out the
+  # shared ones.
+  apps-service:
+    needs: changes
+    if: needs.changes.outputs.apps-service == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.93.1
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all --check --manifest-path packages/apps-service/Cargo.toml
+      - name: Lint
+        run: cargo clippy --all-targets --locked --manifest-path packages/apps-service/Cargo.toml -- -D warnings
+      - name: Test
+        run: cargo test --locked --manifest-path packages/apps-service/Cargo.toml
 
   # Runs on every change this workflow sees: any source file can break a limit.
   code-size:

@@ -122,9 +122,15 @@ export type StatusPayload = {
   stopped?: boolean;
 };
 
+/**
+ * A turn that ended badly, or a DSH event this build does not understand. The
+ * service writes `code` and, when it has one, `detail`; rows written before it did
+ * carry authored English in `message` instead, so both stay optional.
+ */
 export type TurnErrorPayload = {
-  message: string;
-  code?: string;
+  code?: "turn_failed" | "unsupported_event";
+  detail?: string;
+  message?: string;
 };
 
 export type AssistantTimelineEvent =
@@ -142,6 +148,7 @@ export type AssistantTimelineEvent =
 export type AssistantThreadState = {
   status: "idle" | "loading" | "ready" | "error";
   error: string | null;
+  errorDetail: string | null;
   sessions: AssistantSession[];
   activeSessionId: string | null;
   events: AssistantTimelineEvent[];

@@ -1,6 +1,7 @@
 import type { NativeContact, NativeMessage, NativeThread } from "@agent-wechat/shared";
 import type { CachedHistory } from "./history-cache.ts";
 import type { ConversationCategory } from "./conversation-filters.ts";
+import type { Section } from "./section.ts";
 
 const stores = ["threads", "contacts", "messages", "chatState", "syncState", "avatars", "avatarMeta", "media", "mediaMeta", "drafts", "receipts"] as const;
 type Store = (typeof stores)[number];
@@ -21,7 +22,7 @@ export type AccountSnapshot = {
 };
 export type ViewState = {
   thread?: string;
-  section?: "chats" | "contacts" | "favorites" | "moments" | "workplace" | "me";
+  section?: Section;
   categories?: ConversationCategory[];
   filter?: "all" | "unread" | "groups";
 };

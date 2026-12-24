@@ -1,4 +1,5 @@
 import type { AppsClient } from "../client.ts";
+import { appsErrorState } from "../errors.ts";
 import type { AppScope } from "../types.ts";
 
 export type TodoItem = {
@@ -17,6 +18,7 @@ export type TodoItem = {
 export type TodoThreadState = {
   status: "idle" | "loading" | "ready" | "error";
   error: string | null;
+  errorDetail: string | null;
   items: TodoItem[];
 };
 
@@ -29,6 +31,7 @@ const EMPTY_ITEMS: TodoItem[] = [];
 const IDLE_STATE: TodoThreadState = {
   status: "idle",
   error: null,
+  errorDetail: null,
   items: EMPTY_ITEMS,
 };
 
@@ -43,10 +46,6 @@ function scopeQuery(scope: AppScope): string {
     threadId: scope.threadId,
   });
   return params.toString();
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 let state: Record<string, TodoThreadState> = {};
@@ -90,6 +89,7 @@ export const todoStore = {
     setThreadState(key, {
       status: "loading",
       error: null,
+      errorDetail: null,
       items: current?.items ?? EMPTY_ITEMS,
     });
 
@@ -99,13 +99,14 @@ export const todoStore = {
         setThreadState(key, {
           status: "ready",
           error: null,
+          errorDetail: null,
           items: res.items,
         });
       })
       .catch((err) => {
         setThreadState(key, {
           status: "error",
-          error: errorMessage(err),
+          ...appsErrorState(err),
           items: state[key]?.items ?? EMPTY_ITEMS,
         });
       })
@@ -134,6 +135,7 @@ export const todoStore = {
     setThreadState(key, {
       status: "ready",
       error: null,
+      errorDetail: null,
       items: exists ? current.items.map((item) => (item.id === res.item.id ? res.item : item)) : [res.item, ...current.items],
     });
     return res;
@@ -145,6 +147,7 @@ export const todoStore = {
     setThreadState(key, {
       ...prev,
       error: null,
+      errorDetail: null,
       items: prev.items.map((item) => (item.id === id ? { ...item, completed: nextCompleted } : item)),
     });
     try {
@@ -158,12 +161,13 @@ export const todoStore = {
       setThreadState(key, {
         status: "ready",
         error: null,
+        errorDetail: null,
         items: latest.items.map((item) => (item.id === id ? res.item : item)),
       });
     } catch (err) {
       setThreadState(key, {
         ...prev,
-        error: errorMessage(err),
+        ...appsErrorState(err),
       });
     }
   },
@@ -174,6 +178,7 @@ export const todoStore = {
     setThreadState(key, {
       ...prev,
       error: null,
+      errorDetail: null,
       items: prev.items.filter((item) => item.id !== id),
     });
     try {
@@ -181,7 +186,7 @@ export const todoStore = {
     } catch (err) {
       setThreadState(key, {
         ...prev,
-        error: errorMessage(err),
+        ...appsErrorState(err),
       });
     }
   },
@@ -192,6 +197,7 @@ export const todoStore = {
     setThreadState(key, {
       ...prev,
       error: null,
+      errorDetail: null,
       items: prev.items.filter((item) => !item.completed),
     });
     try {
@@ -199,7 +205,7 @@ export const todoStore = {
     } catch (err) {
       setThreadState(key, {
         ...prev,
-        error: errorMessage(err),
+        ...appsErrorState(err),
       });
     }
   },

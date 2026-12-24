@@ -95,6 +95,9 @@ impl AppModule for AssistantApp {
 
     fn router(&self, ctx: AppContext) -> Router {
         let supervisor = self.supervisor.get_or_init(ctx.db.clone());
+        let supervisor_for_shutdown = supervisor.clone();
+        ctx.shutdown
+            .register(async move { supervisor_for_shutdown.shutdown().await });
         let state = AssistantState { ctx, supervisor };
         Router::new()
             .route("/status", get(routes::get_status))

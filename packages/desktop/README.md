@@ -30,6 +30,7 @@ Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for
 pnpm install --frozen-lockfile
 pnpm --filter @agent-wechat/shared build
 cargo build --release --locked --manifest-path packages/native-client-rust/Cargo.toml --target YOUR_TARGET -p wx-native
+cargo build --release --locked --manifest-path packages/apps-service/Cargo.toml --target YOUR_TARGET
 pnpm --filter @agent-wechat/desktop prepare:sidecars --target YOUR_TARGET
 pnpm --filter @agent-wechat/desktop app:build --target YOUR_TARGET --bundles YOUR_FORMAT
 ```

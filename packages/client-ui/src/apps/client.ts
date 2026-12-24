@@ -1,7 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { desktop } from "../desktop.ts";
 
-export type AppsServiceErrorCode = "bad_request" | "unauthorized" | "not_found" | "internal_error" | "unavailable" | "unknown";
+export type AppsServiceErrorCode = "bad_request" | "unauthorized" | "not_found" | "conflict" | "internal_error" | "unavailable" | "unknown";
+
+/** Codes the service itself reports; `unknown` is set locally and never arrives on the wire. */
+const servedErrorCodes: readonly AppsServiceErrorCode[] = ["bad_request", "unauthorized", "not_found", "conflict", "internal_error", "unavailable"];
+
+/** The error code the service reported, or `unknown` when it is missing or not one we know. */
+function servedErrorCode(value: string | undefined): AppsServiceErrorCode {
+  return servedErrorCodes.find((code) => code === value) ?? "unknown";
+}
 
 export class AppsServiceError extends Error {
   readonly code: AppsServiceErrorCode;
@@ -42,7 +50,7 @@ function readBrowserConfig(): { baseUrl: string; token?: string } {
 function parseError(status: number, rawBody: string): AppsServiceError {
   try {
     const parsed = JSON.parse(rawBody) as ErrorPayload;
-    const code = (parsed.error?.code as AppsServiceErrorCode | undefined) ?? "unknown";
+    const code = servedErrorCode(parsed.error?.code);
     const message = parsed.error?.message || rawBody || `HTTP ${status}`;
     return new AppsServiceError(code, status, message);
   } catch {

@@ -2,7 +2,7 @@ use crate::{
     apps::assistant::protocol::{AssistantEventKind, SessionStatus},
     core::{db::DbPool, error::ApiError, scope::AppScope},
 };
-use rusqlite::{params, Row};
+use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -87,7 +87,7 @@ fn map_event(row: &Row<'_>) -> rusqlite::Result<AssistantTimelineEvent> {
     Ok(AssistantTimelineEvent {
         session_id: row.get(0)?,
         seq: row.get(1)?,
-        kind: AssistantEventKind::from_db(&kind_raw),
+        kind: AssistantEventKind::from_db(2, &kind_raw)?,
         payload,
         created_at: row.get(4)?,
     })
@@ -241,10 +241,10 @@ pub async fn set_session_status(
 }
 
 pub async fn list_running_session_ids(db: &DbPool) -> Result<Vec<String>, ApiError> {
-    db.run(|conn| {
-        let mut stmt =
-            conn.prepare("SELECT id FROM assistant_sessions WHERE status = 'running'")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let running = SessionStatus::Running.as_str();
+    db.run(move |conn| {
+        let mut stmt = conn.prepare("SELECT id FROM assistant_sessions WHERE status = ?1")?;
+        let rows = stmt.query_map(params![running], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
         for row in rows {
             ids.push(row?);
@@ -257,33 +257,107 @@ pub async fn list_running_session_ids(db: &DbPool) -> Result<Vec<String>, ApiErr
 pub async fn mark_turn_started(
     db: &DbPool,
     session_id: String,
+    scope: AppScope,
     new_title: Option<String>,
     provider: String,
     model: String,
 ) -> Result<AssistantSession, ApiError> {
     let now = now_millis();
+    let running = SessionStatus::Running.as_str();
     db.run(move |conn| {
-        if let Some(title) = new_title {
-            conn.execute(
-                "UPDATE assistant_sessions \
-                 SET title = ?1, status = 'running', provider = ?2, model = ?3, \
-                     turn_count = turn_count + 1, last_error = NULL, updated_at = ?4 \
-                 WHERE id = ?5",
-                params![title, provider, model, now, session_id],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE assistant_sessions \
-                 SET status = 'running', provider = ?1, model = ?2, \
-                     turn_count = turn_count + 1, last_error = NULL, updated_at = ?3 \
-                 WHERE id = ?4",
-                params![provider, model, now, session_id],
-            )?;
+        // One statement claims the turn, so two requests for the same session
+        // cannot both start one. The scope is part of the condition: a session
+        // id from another account must not start a turn here.
+        let changed = conn.execute(
+            "UPDATE assistant_sessions \
+             SET title = COALESCE(?1, title), status = ?2, provider = ?3, model = ?4, \
+                 turn_count = turn_count + 1, last_error = NULL, updated_at = ?5 \
+             WHERE id = ?6 AND server_id = ?7 AND account_id = ?8 AND thread_id = ?9 \
+               AND status != ?2",
+            params![
+                new_title,
+                running,
+                provider,
+                model,
+                now,
+                session_id,
+                scope.server_id,
+                scope.account_id,
+                scope.thread_id,
+            ],
+        )?;
+        if changed == 0 {
+            // Either the session is already running a turn, or it is gone.
+            // A database error here is neither, and must not read as 404.
+            let exists = conn
+                .query_row(
+                    "SELECT 1 FROM assistant_sessions \
+                     WHERE id = ?1 AND server_id = ?2 AND account_id = ?3 AND thread_id = ?4",
+                    params![
+                        session_id,
+                        scope.server_id,
+                        scope.account_id,
+                        scope.thread_id,
+                    ],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            return Err(if exists {
+                ApiError::conflict("assistant session is already processing a message")
+            } else {
+                ApiError::not_found("assistant session not found")
+            });
         }
         let sql = format!("SELECT {SESSION_COLS} FROM assistant_sessions WHERE id = ?1");
         let mut stmt = conn.prepare(&sql)?;
         stmt.query_row(params![session_id], map_session)
             .map_err(ApiError::from)
+    })
+    .await
+}
+
+/// Undo `mark_turn_started` for a turn whose first event could not be written.
+///
+/// `previous` is the session as it read before the claim and `claimed_turn_count`
+/// the turn count the claim produced. Status, title, provider, model, turn
+/// count and last error all go back to what `previous` had. The row is only
+/// rewritten while it still shows exactly this claim (`running` with that turn
+/// count), so a newer claim is never rolled back over; `false` says the claim
+/// no longer matched.
+pub async fn release_turn_claim(
+    db: &DbPool,
+    previous: AssistantSession,
+    claimed_turn_count: i64,
+    last_error: Option<String>,
+) -> Result<bool, ApiError> {
+    let now = now_millis();
+    let idle = SessionStatus::Idle.as_str();
+    let running = SessionStatus::Running.as_str();
+    db.run(move |conn| {
+        let changed = conn.execute(
+            "UPDATE assistant_sessions \
+             SET status = ?1, title = ?2, provider = ?3, model = ?4, \
+                 turn_count = ?5, last_error = ?6, updated_at = ?7 \
+             WHERE id = ?8 AND server_id = ?9 AND account_id = ?10 AND thread_id = ?11 \
+               AND status = ?12 AND turn_count = ?13",
+            params![
+                idle,
+                previous.title,
+                previous.provider,
+                previous.model,
+                previous.turn_count,
+                last_error,
+                now,
+                previous.id,
+                previous.server_id,
+                previous.account_id,
+                previous.thread_id,
+                running,
+                claimed_turn_count,
+            ],
+        )?;
+        Ok(changed == 1)
     })
     .await
 }

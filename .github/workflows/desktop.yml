@@ -115,7 +115,9 @@ jobs:
           'C:\Strawberry\perl\bin' | Out-File $env:GITHUB_PATH -Append
       - name: Identify desktop build dependencies
         id: cache-key
-        run: python scripts/ci/cache-key.py desktop --github-output
+        run: |
+          python scripts/ci/cache-key.py desktop --github-output
+          python scripts/ci/cache-key.py apps-service --github-output
       - name: Restore CLI dependencies only for standalone desktop builds
         if: inputs.native_artifact_prefix == ''
         uses: Swatinem/rust-cache@v2
@@ -139,6 +141,16 @@ jobs:
           # already strips bundles, sidecars, binaries and workspace outputs);
           # PRs and releases read it, and release-only ARM64 targets never save.
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.release && matrix.platform != 'windows-arm64' && matrix.platform != 'linux-arm64' }}
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: packages/apps-service -> target
+          target-path: packages/apps-service/target
+          key-prefix: apps-service-v1-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ env.VCToolsVersion }}-${{ env.WindowsSDKVersion }}-${{ env.RUSTFLAGS }}
+          lockfile-hash: ${{ steps.cache-key.outputs.apps-service }}
+          shared-key: true
+          cache-on-failure: true
+          # Same producer as the desktop target cache above.
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.release && matrix.platform != 'windows-arm64' && matrix.platform != 'linux-arm64' }}
       - run: pnpm install --frozen-lockfile --filter @agent-wechat/desktop...
       - run: pnpm --filter @agent-wechat/desktop build
       - run: pnpm --filter @agent-wechat/shared build
@@ -149,6 +161,16 @@ jobs:
         if: inputs.native_artifact_prefix == '' && runner.os == 'Windows'
         shell: pwsh
         run: cargo build --release --locked --manifest-path packages/native-client-rust/Cargo.toml --target ${{ matrix.target }} -p wx-native
+      # apps-service is bundled into every desktop app as a sidecar binary. It is
+      # a workspace of its own, so the release packaging compiles it here too,
+      # where only the CLI comes from a verified artifact.
+      - name: Build apps-service
+        if: runner.os != 'Windows'
+        run: cargo build --release --locked --manifest-path packages/apps-service/Cargo.toml --target ${{ matrix.target }}
+      - name: Build Windows apps-service
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release --locked --manifest-path packages/apps-service/Cargo.toml --target ${{ matrix.target }}
       - name: Prepare the standalone CLI and media helpers
         if: inputs.native_artifact_prefix == ''
         run: pnpm --filter @agent-wechat/desktop prepare:sidecars --target ${{ matrix.target }}

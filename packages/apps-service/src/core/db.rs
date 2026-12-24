@@ -1,7 +1,8 @@
 use crate::core::app::Migration;
 use crate::core::error::ApiError;
+use crate::core::secure_fs;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -25,12 +26,14 @@ impl DbPool {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
+                secure_fs::create_dir_owner_only(parent)
                     .with_context(|| format!("create apps db directory {}", parent.display()))?;
             }
         }
         let conn = Connection::open(path)
             .with_context(|| format!("open apps database {}", path.display()))?;
+        secure_fs::set_owner_only_file(path)
+            .with_context(|| format!("restrict apps database {}", path.display()))?;
         Self::init(conn)
     }
 
@@ -83,13 +86,15 @@ impl DbPool {
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
 
         for migration in sorted {
-            let applied: bool = conn
+            let applied = conn
                 .query_row(
                     "SELECT 1 FROM app_migrations WHERE app_id = ?1 AND version = ?2",
                     params![app_id, migration.version],
                     |_| Ok(true),
                 )
-                .unwrap_or(false);
+                .optional()
+                .with_context(|| format!("check migration {} v{}", app_id, migration.version))?
+                .is_some();
             if applied {
                 continue;
             }

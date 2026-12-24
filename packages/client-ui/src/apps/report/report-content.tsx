@@ -3,6 +3,7 @@ import { Check, Plus } from "lucide-react";
 import { ArticleMarkdown } from "../../article-markdown-view.tsx";
 import { t } from "../../i18n.ts";
 import type { AppsClient } from "../client.ts";
+import { appsErrorState, type AppsErrorState } from "../errors.ts";
 import { todoStore } from "../todo/todo-store.ts";
 import { hasReportSections, parseReportSections, reportTodoSourceId } from "./report-sections.ts";
 
@@ -31,7 +32,7 @@ export function ReportContent({ content, day, serverId, accountId, todoThreadId,
   const allTodos = useSyncExternalStore(todoStore.subscribe, todoStore.snapshot);
   const todoState = todoStore.forScope(allTodos, todoScope);
   const [adding, setAdding] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AppsErrorState | null>(null);
 
   useEffect(() => {
     if (sections.todos.length > 0) void todoStore.load(client, todoScope);
@@ -51,7 +52,7 @@ export function ReportContent({ content, day, serverId, accountId, todoThreadId,
     setError(null);
     void todoStore
       .add(client, todoScope, text, { messageId: sourceId })
-      .catch((err) => setError(err instanceof Error ? err.message : t("report.todoAddFailed")))
+      .catch((err) => setError(appsErrorState(err)))
       .finally(() => setAdding(null));
   };
 
@@ -102,7 +103,10 @@ export function ReportContent({ content, day, serverId, accountId, todoThreadId,
       )}
       {error && (
         <div className="report-error" role="alert">
-          <span>{error}</span>
+          <span>
+            {error.error}
+            {error.errorDetail && <small>{error.errorDetail}</small>}
+          </span>
         </div>
       )}
       {sections.extra && <ArticleMarkdown markdown={sections.extra} />}

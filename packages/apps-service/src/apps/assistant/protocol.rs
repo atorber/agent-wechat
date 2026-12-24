@@ -56,6 +56,49 @@ pub enum AssistantEventKind {
     TurnError,
 }
 
+/// Why a turn failed. The client owns the text it shows for each code; the
+/// service only reports which failure it saw and an optional raw detail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnErrorCode {
+    /// The turn ended with an error DSH reported, or the prompt could not be
+    /// submitted to DSH at all.
+    TurnFailed,
+    /// DSH sent a `session.event` this version does not understand.
+    UnsupportedEvent,
+}
+
+/// The payload of a `turn_error` timeline event. `code` is always present;
+/// `detail` is raw diagnostic text (DSH's message or the service's error text)
+/// and is left out when there is none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnErrorPayload {
+    pub code: TurnErrorCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl TurnErrorPayload {
+    pub fn new(code: TurnErrorCode, detail: Option<String>) -> Self {
+        let detail = detail
+            .map(|text| truncate_chars(text.trim(), 800))
+            .filter(|text| !text.is_empty());
+        Self { code, detail }
+    }
+
+    /// A `turn_failed` payload for a message DSH or the service produced.
+    pub fn turn_failed(detail: impl Into<String>) -> Self {
+        Self::new(TurnErrorCode::TurnFailed, Some(detail.into()))
+    }
+
+    pub fn to_value(&self) -> Value {
+        // A struct of strings cannot fail to serialize; if it ever did, the
+        // code alone is still a payload the client can read.
+        serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({ "code": self.code }))
+    }
+}
+
 impl AssistantEventKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -72,18 +115,25 @@ impl AssistantEventKind {
         }
     }
 
-    pub fn from_db(raw: &str) -> Self {
+    /// The kind stored in a row. An unexpected value is an error: reading an
+    /// unknown kind as `Status` would hide a corrupted timeline.
+    pub fn from_db(column: usize, raw: &str) -> rusqlite::Result<Self> {
         match raw {
-            "user_message" => Self::UserMessage,
-            "assistant_message" => Self::AssistantMessage,
-            "tool_call" => Self::ToolCall,
-            "tool_result" => Self::ToolResult,
-            "approval_request" => Self::ApprovalRequest,
-            "approval_resolved" => Self::ApprovalResolved,
-            "question_request" => Self::QuestionRequest,
-            "question_resolved" => Self::QuestionResolved,
-            "turn_error" => Self::TurnError,
-            _ => Self::Status,
+            "user_message" => Ok(Self::UserMessage),
+            "assistant_message" => Ok(Self::AssistantMessage),
+            "tool_call" => Ok(Self::ToolCall),
+            "tool_result" => Ok(Self::ToolResult),
+            "approval_request" => Ok(Self::ApprovalRequest),
+            "approval_resolved" => Ok(Self::ApprovalResolved),
+            "question_request" => Ok(Self::QuestionRequest),
+            "question_resolved" => Ok(Self::QuestionResolved),
+            "status" => Ok(Self::Status),
+            "turn_error" => Ok(Self::TurnError),
+            other => Err(rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                format!("unknown assistant event kind {other:?}").into(),
+            )),
         }
     }
 }
@@ -362,17 +412,18 @@ pub fn project_dsh_event(event: &Value) -> Option<(AssistantEventKind, Value)> {
             let message = err
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("Assistant turn failed");
-            let code = err.get("code").and_then(Value::as_str);
-            let mut payload = serde_json::Map::new();
-            payload.insert(
-                "message".into(),
-                Value::String(truncate_chars(message, 800)),
-            );
-            if let Some(c) = code {
-                payload.insert("code".into(), Value::String(c.to_string()));
-            }
-            Some((AssistantEventKind::TurnError, Value::Object(payload)))
+                .map(str::to_string);
+            let code = err.get("code").and_then(Value::as_str).map(str::to_string);
+            // The service reports which failure it saw and DSH's own text; the
+            // client decides what to show when DSH gave no text. DSH's own
+            // error code, when it has one, is folded into that text.
+            let detail = match (message, code) {
+                (Some(message), Some(code)) => Some(format!("{message} ({code})")),
+                (Some(message), None) => Some(message),
+                (None, _) => None,
+            };
+            let payload = TurnErrorPayload::new(TurnErrorCode::TurnFailed, detail);
+            Some((AssistantEventKind::TurnError, payload.to_value()))
         }
         _ => None,
     }
@@ -397,10 +448,284 @@ fn extract_tool_result_preview(data: &Value) -> String {
     truncate_chars(&parts.join("\n"), 800)
 }
 
+/// The `session.event` frames a turn reads by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+enum SessionEventType {
+    #[serde(rename = "assistant/message")]
+    AssistantMessage,
+    #[serde(rename = "turn/end")]
+    TurnEnd,
+}
+
+/// A raw `session.event` payload. `event_type` is `None` for a frame this
+/// service does not read, so such a frame is skipped instead of failing.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEventFrame {
+    #[serde(rename = "type", default)]
+    event_type: Option<SessionEventType>,
+    #[serde(default)]
+    data: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssistantMessageData {
+    message: AssistantMessagePayload,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssistantMessagePayload {
+    #[serde(default)]
+    content: Vec<AssistantContentBlock>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssistantContentBlock {
+    #[serde(rename = "type", default)]
+    block_type: Option<ContentBlockType>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ContentBlockType {
+    Text,
+    Reasoning,
+    Thinking,
+}
+
+impl AssistantMessageData {
+    /// The message's text: its `text` blocks joined by newlines.
+    fn text(&self) -> String {
+        let blocks: Vec<&str> = self
+            .message
+            .content
+            .iter()
+            .filter(|block| block.block_type == Some(ContentBlockType::Text))
+            .filter_map(|block| block.text.as_deref())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        blocks.join("\n").trim().to_string()
+    }
+}
+
+/// Why a turn ended, when it ended in an error. `summary` is what the user
+/// sees; it is `None` when DSH reported no message.
+#[derive(Clone, Debug)]
+pub struct TurnFailure {
+    pub summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnEndData {
+    #[serde(default)]
+    reason: TurnEndReason,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnEndReason {
+    #[serde(default)]
+    kind: Option<TurnEndKind>,
+    #[serde(default)]
+    error: Option<TurnEndError>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TurnEndKind {
+    Error,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnEndError {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl TurnEndData {
+    fn failure(&self) -> Option<TurnFailure> {
+        if self.reason.kind != Some(TurnEndKind::Error) {
+            return None;
+        }
+        let summary = self
+            .reason
+            .error
+            .as_ref()
+            .and_then(|error| error.message.as_deref())
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string);
+        Some(TurnFailure { summary })
+    }
+}
+
+/// What one raw `session.event` frame means to a turn that collects text.
+#[derive(Clone, Debug)]
+pub enum TurnProgress {
+    /// The model wrote an assistant message; its text replaces any earlier
+    /// text of the same turn.
+    Message(String),
+    /// The turn is over. `failure` is set when it ended in an error.
+    Finished { failure: Option<TurnFailure> },
+    /// A frame a turn does not read.
+    Other,
+}
+
+/// Read one `session.event` payload through the typed shapes above, so a
+/// caller does not walk the JSON itself.
+pub fn read_turn_progress(event: &Value) -> TurnProgress {
+    let Ok(frame) = serde_json::from_value::<SessionEventFrame>(event.clone()) else {
+        return TurnProgress::Other;
+    };
+    match frame.event_type {
+        Some(SessionEventType::AssistantMessage) => {
+            match serde_json::from_value::<AssistantMessageData>(frame.data) {
+                Ok(data) => TurnProgress::Message(data.text()),
+                Err(_) => TurnProgress::Other,
+            }
+        }
+        Some(SessionEventType::TurnEnd) => {
+            match serde_json::from_value::<TurnEndData>(frame.data) {
+                Ok(data) => TurnProgress::Finished {
+                    failure: data.failure(),
+                },
+                // A turn that ended in a shape this version cannot read still
+                // ended; report it as finished without an error summary.
+                Err(_) => TurnProgress::Finished { failure: None },
+            }
+        }
+        None => TurnProgress::Other,
+    }
+}
+
 pub fn parse_json_rpc_result<T: for<'de> Deserialize<'de>>(
     value: Value,
     label: &str,
 ) -> Result<T, ApiError> {
     serde_json::from_value(value)
         .map_err(|err| ApiError::internal(format!("invalid DSH {label} response: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        project_dsh_event, read_turn_progress, AssistantEventKind, TurnErrorCode, TurnErrorPayload,
+        TurnProgress,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn turn_error_payload_carries_a_code_and_an_optional_detail() {
+        let failed = json!({
+            "type": "turn/end",
+            "data": { "reason": { "kind": "error", "error": {
+                "message": "quota exceeded",
+                "code": "rate_limit"
+            } } }
+        });
+        let (kind, payload) = project_dsh_event(&failed).expect("a failed turn is visible");
+        assert_eq!(kind, AssistantEventKind::TurnError);
+        assert_eq!(payload["code"], "turn_failed");
+        assert_eq!(payload["detail"], "quota exceeded (rate_limit)");
+
+        // DSH gave no message: the code alone, so the client shows its own text.
+        let bare = json!({ "type": "turn/end", "data": { "reason": { "kind": "error" } } });
+        let (_, payload) = project_dsh_event(&bare).expect("a failed turn is visible");
+        assert_eq!(payload["code"], "turn_failed");
+        assert!(payload.get("detail").is_none());
+
+        let unsupported = TurnErrorPayload::new(TurnErrorCode::UnsupportedEvent, None).to_value();
+        assert_eq!(unsupported["code"], "unsupported_event");
+        assert!(unsupported.get("detail").is_none());
+
+        // Detail is raw text truncated to 800 characters, and blank text is
+        // no detail at all.
+        let long = TurnErrorPayload::turn_failed("x".repeat(900));
+        assert_eq!(
+            long.detail.as_deref().map(|text| text.chars().count()),
+            Some(801)
+        );
+        assert_eq!(TurnErrorPayload::turn_failed("   ").detail, None);
+    }
+
+    #[test]
+    fn event_kind_from_db_rejects_an_unknown_kind() {
+        assert_eq!(
+            AssistantEventKind::from_db(2, "status").unwrap(),
+            AssistantEventKind::Status
+        );
+        assert_eq!(
+            AssistantEventKind::from_db(2, "turn_error").unwrap(),
+            AssistantEventKind::TurnError
+        );
+        let err = AssistantEventKind::from_db(2, "not_a_kind").unwrap_err();
+        assert!(
+            matches!(err, rusqlite::Error::FromSqlConversionFailure(2, _, _)),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn turn_progress_reads_a_message_and_its_end() {
+        let message = json!({
+            "type": "assistant/message",
+            "data": { "message": { "role": "assistant", "content": [
+                { "type": "reasoning", "text": "thinking" },
+                { "type": "text", "text": "first" },
+                { "type": "text", "text": "  " },
+                { "type": "text", "text": "second" }
+            ] } }
+        });
+        match read_turn_progress(&message) {
+            TurnProgress::Message(text) => assert_eq!(text, "first\nsecond"),
+            other => panic!("expected a message, got {other:?}"),
+        }
+
+        let ended = json!({ "type": "turn/end", "data": { "reason": { "kind": "completed" } } });
+        assert!(matches!(
+            read_turn_progress(&ended),
+            TurnProgress::Finished { failure: None }
+        ));
+
+        let failed = json!({
+            "type": "turn/end",
+            "data": { "reason": { "kind": "error", "error": { "message": "quota exceeded" } } }
+        });
+        match read_turn_progress(&failed) {
+            TurnProgress::Finished {
+                failure: Some(failure),
+            } => assert_eq!(failure.summary.as_deref(), Some("quota exceeded")),
+            other => panic!("expected a failed turn, got {other:?}"),
+        }
+
+        let failed_without_message =
+            json!({ "type": "turn/end", "data": { "reason": { "kind": "error" } } });
+        match read_turn_progress(&failed_without_message) {
+            TurnProgress::Finished {
+                failure: Some(failure),
+            } => assert_eq!(failure.summary, None),
+            other => panic!("expected a failed turn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn turn_progress_skips_frames_it_does_not_read() {
+        let tool = json!({ "type": "tool/call", "data": { "callId": "c-1" } });
+        assert!(matches!(read_turn_progress(&tool), TurnProgress::Other));
+        assert!(matches!(
+            read_turn_progress(&json!({})),
+            TurnProgress::Other
+        ));
+        // A message frame without the fields a message needs is skipped, not
+        // reported as an empty message.
+        let bare = json!({ "type": "assistant/message", "data": {} });
+        assert!(matches!(read_turn_progress(&bare), TurnProgress::Other));
+    }
 }

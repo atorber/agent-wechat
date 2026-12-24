@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, ChevronRight, MessageCircleMore, Newspaper, RefreshCw, Sparkles } from "lucide-react";
 import type { AppsClient } from "../apps/client.ts";
+import { appsErrorState, type AppsErrorState } from "../apps/errors.ts";
 import { ReportContent, WORKPLACE_TODO_THREAD_ID } from "../apps/report/report-content.tsx";
 import type { ReportDigest } from "../apps/report/report-source.ts";
 import { reportGenerationKey, reportPreview, reportStore, type ReportDocument } from "../apps/report/report-store.ts";
@@ -56,7 +57,7 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
   const account = reportStore.forScope(all, scope);
   const [selected, setSelected] = useState<{ day: string; threadId: string } | null>(null);
   const [collecting, setCollecting] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<AppsErrorState | null>(null);
   const [stats, setStats] = useState<{ chats: number; messages: number } | null>(null);
   const [tab, setTab] = useState<"every" | "all" | "direct" | "group">("every");
 
@@ -80,17 +81,21 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
       const [start, end] = dayRange(today);
       const digest = await collectReportDigest(start, end);
       if (digest.messages.length === 0) {
-        setActionError(t("report.noMessages"));
+        setActionError({ error: t("report.noMessages"), errorDetail: null });
         return;
       }
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      await reportStore.generate(client, scope, today, digest, timeZone);
+      const result = await reportStore.generate(client, scope, today, digest, timeZone);
+      if (result.status === "busy") {
+        setActionError({ error: t("report.alreadyGenerating"), errorDetail: null });
+        return;
+      }
       setStats({
         chats: new Set(digest.messages.map((message) => message.chatName)).size,
         messages: digest.messages.length,
       });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : t("report.generateFailed"));
+      setActionError(appsErrorState(err));
     } finally {
       setCollecting(false);
     }
@@ -178,7 +183,8 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
 
           {actionError && (
             <div className="todo-inline-error" role="alert">
-              <span>{actionError}</span>
+              <span>{actionError.error}</span>
+              {actionError.errorDetail && <small>{actionError.errorDetail}</small>}
             </div>
           )}
 
@@ -220,7 +226,10 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
                 <Newspaper size={22} strokeWidth={1.6} />
               </span>
               <h3>{t("report.loadFailed")}</h3>
-              <p>{account.error || t("report.emptyHint")}</p>
+              <p>
+                {account.error || t("report.emptyHint")}
+                {account.errorDetail && <small>{account.errorDetail}</small>}
+              </p>
               <button type="button" className="workplace-retry-btn" onClick={() => void reportStore.load(client, scope, true)}>
                 <RefreshCw size={13} strokeWidth={1.8} aria-hidden="true" />
                 <span>{t("report.retry")}</span>

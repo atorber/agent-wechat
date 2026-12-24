@@ -2,7 +2,7 @@ pub mod apps;
 pub mod core;
 
 use crate::core::{
-    app::{AppContext, AppManifest},
+    app::{AppContext, AppManifest, ShutdownRegistry},
     auth::{require_bearer_token, AuthState},
     cors::{cors_layer, CorsState},
     db::DbPool,
@@ -42,6 +42,21 @@ pub fn build_router_with_data_dir(
     token: Option<String>,
     cors_origin: Option<String>,
 ) -> Result<Router> {
+    let (router, _shutdown) =
+        build_router_with_modules(apps::registered_apps(), db, data_dir, token, cors_origin)?;
+    Ok(router)
+}
+
+/// Builds the HTTP router for every registered app module together with the
+/// registry of cleanup steps those modules registered. The service runs the
+/// registry after it stops serving, so a module-owned child process does not
+/// outlive it.
+pub fn build_service_with_data_dir(
+    db: DbPool,
+    data_dir: PathBuf,
+    token: Option<String>,
+    cors_origin: Option<String>,
+) -> Result<(Router, ShutdownRegistry)> {
     build_router_with_modules(apps::registered_apps(), db, data_dir, token, cors_origin)
 }
 
@@ -52,7 +67,7 @@ pub fn build_router_with_modules(
     data_dir: PathBuf,
     token: Option<String>,
     cors_origin: Option<String>,
-) -> Result<Router> {
+) -> Result<(Router, ShutdownRegistry)> {
     let mut manifests = Vec::with_capacity(modules.len());
     let mut router = Router::new().route(
         "/v1/health",
@@ -62,6 +77,7 @@ pub fn build_router_with_modules(
     let ctx = AppContext {
         db: db.clone(),
         data_dir,
+        shutdown: ShutdownRegistry::new(),
     };
     for module in modules {
         let id = module.id();
@@ -95,7 +111,8 @@ pub fn build_router_with_modules(
         _ => Vec::new(),
     };
 
-    Ok(router
+    let shutdown = ctx.shutdown.clone();
+    let router = router
         .layer(middleware::from_fn_with_state(
             auth_state,
             require_bearer_token,
@@ -105,5 +122,6 @@ pub fn build_router_with_modules(
                 origins: cors_origins,
             },
             cors_layer,
-        )))
+        ));
+    Ok((router, shutdown))
 }

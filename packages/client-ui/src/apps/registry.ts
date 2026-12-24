@@ -33,10 +33,6 @@ export const APP_REGISTRY: readonly AppDefinition[] = [
   },
 ];
 
-export function isAppId(value: string | null): value is AppId {
-  return APP_REGISTRY.some((app) => app.id === value);
-}
-
 export function getApp(id: AppId | null): AppDefinition | undefined {
   return APP_REGISTRY.find((app) => app.id === id);
 }

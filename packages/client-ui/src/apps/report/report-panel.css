@@ -109,6 +109,12 @@
   overflow-wrap: anywhere;
 }
 
+.report-error small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
 .report-body {
   flex: 1;
   min-height: 0;
@@ -152,7 +158,7 @@
   width: 38px;
   height: 38px;
   border-radius: 10px;
-  background: #2f7cf6;
+  background: var(--accent);
   color: #ffffff;
   display: grid;
   place-items: center;
