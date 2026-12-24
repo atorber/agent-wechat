@@ -1835,8 +1835,27 @@
   }
 
   .chat-header:has(.call-return-chip) .chat-heading {
-    min-width: 0;
+    /* Keep the contact name readable: the chip's text gives way instead. */
+    min-width: 48px;
     overflow: hidden;
+  }
+
+  .chat-header:has(.call-return-chip) .header-actions > .icon-btn,
+  .chat-header:has(.call-return-chip) .header-actions > .side-panel-menu-anchor {
+    flex-shrink: 0;
+  }
+
+  .chat-header:has(.call-return-chip) .call-header-actions {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .chat-header:has(.call-return-chip) .call-return-chip {
+    min-width: 0;
+  }
+
+  .chat-header:has(.call-return-chip) .call-return-chip span:last-child {
+    min-width: 0;
   }
 
   .chat-header:has(.call-return-chip) .chat-heading h2 {
@@ -1852,7 +1871,9 @@
 
   .chat-header:has(.call-return-chip) .header-actions {
     gap: 2px;
-    flex-shrink: 0;
+    /* The buttons keep their size; only the chip shrinks when the row is full. */
+    min-width: 0;
+    flex-shrink: 1;
   }
 
   .call-return-chip {

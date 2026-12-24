@@ -288,14 +288,16 @@ export async function prepareCallScene(page, options = {}) {
 
 async function expectConsistentHeaderActionGaps(page, expect) {
   const buttons = page.locator(".chat-header .header-actions .icon-btn");
-  await expect(buttons).toHaveCount(4);
+  // Six with a chat selected: the two side-panel buttons (assistant, apps
+  // menu) and the four buttons that were there before them.
+  await expect(buttons).toHaveCount(6);
   const gaps = await buttons.evaluateAll((elements) => {
     const rects = elements.map((el) => el.getBoundingClientRect());
     return rects.slice(1).map((rect, index) => Math.round(rect.left - rects[index].right));
   });
-  expect(gaps).toHaveLength(3);
+  expect(gaps).toHaveLength(5);
   expect(gaps[0]).toBeGreaterThan(0);
-  expect(gaps).toEqual([gaps[2], gaps[2], gaps[2]]);
+  expect(gaps).toEqual([gaps[0], gaps[0], gaps[0], gaps[0], gaps[0]]);
   await expectDirectHeaderLayout(page, expect);
 }
 

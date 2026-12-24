@@ -87,7 +87,8 @@ export const contactDetailsScenes = [
     ready: async ({ page, expect }) => {
       await expect(page.getByRole("heading", { name: "Labels", exact: true })).toBeVisible();
       await expect(page.getByRole("button", { name: /Book Club/ })).toBeVisible();
-      await expect(page.getByRole("button", { name: /Work/ })).toBeVisible();
+      // Scoped to the label list: the navigation also has a "Workplace" button.
+      await expect(page.locator(".contact-labels-list-pane").getByRole("button", { name: /Work/ })).toBeVisible();
       await expect(page.locator(".contact-labels-detail-pane").getByText("Mei Chen", { exact: true })).toBeVisible();
     },
   },
