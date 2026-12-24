@@ -550,6 +550,10 @@ export const callScenes = [
       }
       await page.getByRole("button", { name: /Daniel Park/ }).click();
       await expect(page.getByRole("heading", { name: "Daniel Park" })).toBeVisible();
+      // The chip shares the row with the side-panel buttons, so the name has
+      // to keep its minimum width instead of collapsing (see calls.css).
+      const nameWidth = await page.locator(".chat-heading").evaluate((el) => el.getBoundingClientRect().width);
+      expect(nameWidth).toBeGreaterThanOrEqual(48);
       await expect(popout).toBeVisible();
       await expect.poll(() => popout.locator("canvas.call-video-canvas").evaluate((el) => el.width)).toBeGreaterThan(0);
       await expect(page.getByRole("button", { name: /Mei Chen ·/ })).toBeVisible();
