@@ -1174,6 +1174,7 @@
     "hubsAccessKeysHelp": "为脚本和智能体创建受限密钥，或导出此 Hub 的所有者密钥供 wx CLI 使用。",
     "sectionsLabel": "设置分区",
     "tabGeneral": "通用",
+    "tabMessagePush": "消息推送",
     "tabHubs": "Hub",
     "subtitleSignedIn": "{{account}} · {{hub}}",
     "subtitleHubOnly": "{{hub}}",

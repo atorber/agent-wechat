@@ -1095,6 +1095,7 @@
   "settings": {
     "sectionsLabel": "Settings sections",
     "tabGeneral": "General",
+    "tabMessagePush": "Message push",
     "tabAccessKeys": "Access keys",
     "tabHubs": "Hubs",
     "subtitleSignedIn": "{{account}} · {{hub}}",

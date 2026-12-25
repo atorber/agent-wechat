@@ -39,9 +39,17 @@ const { HubAccessKeyCard, LocalHubTroubleshootBlock } = await import("../src/set
 const { DesktopWebhookSettings } = await import("../src/settings-webhook.tsx");
 
 test("webhook controls remain available in both desktop settings entry points and retain their actions", async () => {
-  for (const file of ["desktop-ui.tsx", "settings-general-tab.tsx"]) {
+  for (const file of ["desktop-ui.tsx", "settings-message-push-tab.tsx"]) {
     assert.match(readFileSync(resolve(SRC_ROOT, file), "utf8"), /<DesktopWebhookSettings\s+store=/);
   }
+  const dialogSrc = readFileSync(resolve(SRC_ROOT, "settings-dialog.tsx"), "utf8");
+  assert.match(dialogSrc, /\{\s*id:\s*"message-push",[^\n]*desktopOnly:\s*true\s*\}/);
+  assert.match(dialogSrc, /<SettingsMessagePushTab\s+store=/);
+  assert.doesNotMatch(
+    readFileSync(resolve(SRC_ROOT, "settings-general-tab.tsx"), "utf8"),
+    /DesktopWebhookSettings/,
+    "the General tab must not keep the message webhook settings now that Message push owns them",
+  );
   const harness = createSettingsHarness();
   const toggles = [];
   let saves = 0;
@@ -67,6 +75,29 @@ test("webhook controls remain available in both desktop settings entry points an
     await harness.render(createElement(DesktopWebhookSettings, { store: { ...store, busy: true } }));
     await act(async () => harness.dispatch(form, "submit"));
     assert.equal(saves, 1, "busy settings must not submit twice");
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test("Message push settings tab hosts the webhook form and shows the desktop notice and error", async () => {
+  const { SettingsMessagePushTab } = await import("../src/settings-message-push-tab.tsx");
+  const harness = createSettingsHarness();
+  const store = {
+    settings: { webhookEnabled: false, webhookUrl: null, webhookStatus: "" },
+    busy: false,
+    webhookUrl: "",
+    toggleWebhook: () => {},
+    saveWebhook: () => {},
+    setWebhookUrl: () => {},
+    notice: "Saved",
+    error: "Could not save the webhook",
+  };
+  try {
+    await harness.render(createElement(SettingsMessagePushTab, { store }));
+    assert.ok(findNodes(harness.doc.body, (node) => node.tagName === "FORM").length, "Message push must own the webhook form");
+    assert.ok(findNodes(harness.doc.body, (node) => node.getAttribute("role") === "status" && node.textContent === "Saved").length);
+    assert.ok(findNodes(harness.doc.body, (node) => node.getAttribute("role") === "alert").length);
   } finally {
     await harness.unmount();
   }

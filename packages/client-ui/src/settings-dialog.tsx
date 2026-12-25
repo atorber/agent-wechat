@@ -10,15 +10,17 @@ import { SettingsAccountsTab } from "./settings-accounts-tab.tsx";
 import { useDesktopSettingsStore } from "./settings-desktop-store.ts";
 import { SettingsGeneralTab } from "./settings-general-tab.tsx";
 import { SettingsHubsTab } from "./settings-hubs-tab.tsx";
+import { SettingsMessagePushTab } from "./settings-message-push-tab.tsx";
 import { Icon, type IconName } from "./ui.tsx";
 import "./settings-dialog.css";
 import "./settings-sections.css";
 import "./settings-access-keys.css";
 
-export type SettingsSection = "general" | "accounts" | "access-keys" | "hubs";
+export type SettingsSection = "general" | "message-push" | "accounts" | "access-keys" | "hubs";
 
-const SECTIONS: readonly { id: SettingsSection; icon: IconName }[] = [
+const SECTIONS: readonly { id: SettingsSection; icon: IconName; desktopOnly?: boolean }[] = [
   { id: "general", icon: "sliders" },
+  { id: "message-push", icon: "send", desktopOnly: true },
   { id: "accounts", icon: "people" },
   { id: "access-keys", icon: "key" },
   { id: "hubs", icon: "server" },
@@ -28,6 +30,8 @@ function sectionLabel(section: SettingsSection): string {
   switch (section) {
     case "general":
       return t("settings.tabGeneral");
+    case "message-push":
+      return t("settings.tabMessagePush");
     case "accounts":
       return t("main.accounts");
     case "access-keys":
@@ -37,7 +41,7 @@ function sectionLabel(section: SettingsSection): string {
   }
 }
 
-/** Unified Settings modal organized into four scope-aligned tabs: General, Accounts, Access keys, and Hubs. */
+/** Unified Settings modal organized into scope-aligned tabs: General, Message push (desktop only), Accounts, Access keys, and Hubs. */
 export function SettingsDialog({
   connection,
   session,
@@ -88,6 +92,7 @@ export function SettingsDialog({
   const titleId = useId();
   const tabIdPrefix = useId();
   const [section, setSection] = useState<SettingsSection>(() => (focusTroubleshoot ? "hubs" : (initialSection ?? "general")));
+  const visibleSections = SECTIONS.filter((item) => !item.desktopOnly || desktop);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(() => initialAccountId ?? account?.id ?? state.accounts[0]?.id ?? null);
   const hubKey = `${connection.endpoint}\0${connection.serverId}`;
   const [keyCountState, setKeyCountState] = useState<{ hub: string; count: number | null }>({ hub: hubKey, count: null });
@@ -183,20 +188,20 @@ export function SettingsDialog({
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     let nextIndex: number | null = null;
-    if (event.key === "ArrowDown" || event.key === "ArrowRight") nextIndex = (index + 1) % SECTIONS.length;
-    else if (event.key === "ArrowUp" || event.key === "ArrowLeft") nextIndex = (index - 1 + SECTIONS.length) % SECTIONS.length;
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") nextIndex = (index + 1) % visibleSections.length;
+    else if (event.key === "ArrowUp" || event.key === "ArrowLeft") nextIndex = (index - 1 + visibleSections.length) % visibleSections.length;
     else if (event.key === "Home") nextIndex = 0;
-    else if (event.key === "End") nextIndex = SECTIONS.length - 1;
+    else if (event.key === "End") nextIndex = visibleSections.length - 1;
     if (nextIndex === null) return;
     event.preventDefault();
-    const target = SECTIONS[nextIndex];
+    const target = visibleSections[nextIndex];
     if (selectSection(target.id)) {
       document.getElementById(`${tabIdPrefix}-tab-${target.id}`)?.focus();
     }
   }
 
   function renderTabs() {
-    return SECTIONS.map((item, index) => {
+    return visibleSections.map((item, index) => {
       const selected = section === item.id;
       const badge =
         item.id === "accounts" && state.accounts.length > 0
@@ -280,6 +285,7 @@ export function SettingsDialog({
               onPeekingChange={setPeeking}
             />
           )}
+          {section === "message-push" && <SettingsMessagePushTab store={desktopStore} />}
           {section === "accounts" && (
             <SettingsAccountsTab
               connection={connection}

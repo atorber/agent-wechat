@@ -2110,6 +2110,7 @@
   "settings.tabAccessKeys": {"source":"81b42f5d8dd2","machine":"81123c56d5d8"},
   "settings.tabGeneral": {"source":"c910d474dcd7","machine":"835b700e028c"},
   "settings.tabHubs": {"source":"8e00cfdd7378","machine":"d87c9ca31f37"},
+  "settings.tabMessagePush": {"source":"b8ded26815a2"},
   "settings.thisDeviceHub": {"source":"d052579c6a31","machine":"7f573cc66bcf"},
   "settings.turnOnInGeneral": {"source":"dc214c153640","machine":"0627bde1b437"},
   "sharedLink.open": {"source":"8a893eb9a941"},
