@@ -586,11 +586,7 @@ pub(crate) fn open_call_action(app: tauri::AppHandle, target: CallActionTarget) 
             .call_alerts
             .clear_account_alerts(&target.account_id);
         *desktop.notifications.pending_call.lock().await = Some(target.clone());
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        crate::window_lifecycle::reveal_main_window(&app);
         let _ = app.emit("desktop-call-action", target);
     });
 }

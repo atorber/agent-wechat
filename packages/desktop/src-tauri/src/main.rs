@@ -17,6 +17,7 @@ mod notifications;
 mod transport;
 mod updates;
 mod webhooks;
+mod window_lifecycle;
 #[cfg(any(windows, test))]
 mod windows_notifications;
 
@@ -1484,20 +1485,14 @@ fn request_quit(app: tauri::AppHandle) {
                     .message(i18n::text("quitStillStopping"))
                     .title("AgentWechat")
                     .show(|_| {});
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                }
+                window_lifecycle::reveal_main_window(&app);
             }
         }
     });
 }
 fn show_main_window(app: &tauri::AppHandle) {
     notifications::dismiss_call_alerts(app);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    window_lifecycle::reveal_main_window(app);
 }
 #[expect(clippy::too_many_lines)]
 fn main() {
@@ -1580,13 +1575,13 @@ fn main() {
                 )
                 .menu(&menu)
                 .build(app)?;
+            window_lifecycle::install(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
-                notifications::set_window_focused(window.app_handle(), false);
+                window_lifecycle::hide_on_close(window);
             }
             tauri::WindowEvent::Focused(focused) => {
                 notifications::set_window_focused(window.app_handle(), *focused);

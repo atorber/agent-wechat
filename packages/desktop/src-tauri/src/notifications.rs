@@ -548,11 +548,7 @@ pub(crate) fn open_target(app: tauri::AppHandle, target: Target) {
             return;
         }
         *desktop.notifications.pending.lock().await = Some(target.clone());
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        crate::window_lifecycle::reveal_main_window(&app);
         let _ = app.emit("desktop-open-thread", target);
     });
 }

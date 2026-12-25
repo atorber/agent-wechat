@@ -2729,6 +2729,7 @@ pub async fn call_set_video_visible(
 
 #[tauri::command]
 pub fn call_set_fullscreen(window: tauri::WebviewWindow, enabled: bool) -> Result<bool, String> {
+    crate::window_lifecycle::on_fullscreen_requested(enabled);
     window
         .set_fullscreen(enabled)
         .map_err(|error| error.to_string())?;
