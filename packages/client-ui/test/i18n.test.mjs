@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import en from "../locales/en.json" with { type: "json" };
+import zhCN from "../locales/zh-CN.json" with { type: "json" };
 import { currentLanguage, formatLocale, languagePreference, matchLanguage, setLanguagePreference, subscribeLanguage, t } from "../src/i18n.ts";
 
 test("system tags map to shipped languages; Traditional Chinese does not map to Simplified", () => {
@@ -50,4 +51,23 @@ test("a key missing from a translation falls back to English", (context) => {
   assert.equal(t(/** @type {any} */ ("ui.doesNotExist")), "ui.doesNotExist");
   // English-only plural form: zh-CN has no `_one`, Chinese uses `_other` for every count.
   assert.equal(t("attachmentPicker.attachmentCount", { count: 1 }), "1 个附件");
+});
+
+test("daily report strings are translated in zh-CN", (context) => {
+  context.after(() => setLanguagePreference("system"));
+  for (const key of Object.keys(en.report)) {
+    const value = /** @type {Record<string, unknown>} */ (zhCN.report)[key];
+    assert.equal(typeof value, "string", `missing zh-CN translation for report.${key}`);
+    assert.ok(String(value).trim().length > 0, `empty zh-CN translation for report.${key}`);
+  }
+  assert.equal(typeof zhCN.sidePanel.apps.report.label, "string");
+  assert.ok(zhCN.sidePanel.apps.report.label.trim().length > 0);
+  assert.equal(typeof zhCN.sidePanel.apps.report.description, "string");
+  assert.ok(zhCN.sidePanel.apps.report.description.trim().length > 0);
+
+  setLanguagePreference("zh-CN");
+  assert.equal(t("sidePanel.apps.report.label"), "日报");
+  assert.equal(t("report.scopeGroup", { name: "产品群" }), "群聊：产品群");
+  assert.equal(t("report.meta", { time: "09:15", count: 2 }), "更新于 09:15 · v2");
+  assert.equal(t("sidePanel.apps.report.description", { name: t("workplace.allConversations") }), "在这里生成全部聊天的每日总结。");
 });
