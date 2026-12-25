@@ -347,3 +347,31 @@ fn mark_read_waits_for_newer_incoming_messages_to_be_seen() {
     );
     assert_eq!(newer_incoming(&json!({}), "a"), None);
 }
+
+#[test]
+fn transient_failures_are_retried_but_permanent_ones_consume_the_event() {
+    assert!(retryable_status(408));
+    assert!(retryable_status(429));
+    assert!(retryable_status(500));
+    assert!(retryable_status(503));
+    assert!(!retryable_status(400));
+    assert!(!retryable_status(401));
+    assert!(!retryable_status(404));
+
+    let deferred: anyhow::Error = Deferred("contact sync is not ready").into();
+    assert!(retryable(&deferred));
+    let permanent = anyhow::anyhow!("Notification message identity mismatch");
+    assert!(!retryable(&permanent));
+}
+
+#[test]
+fn malformed_cursors_are_skipped_and_repeated_failures_back_off() {
+    assert_eq!(frame_cursor(&json!({"cursor":"7"})).unwrap(), 7);
+    assert!(frame_cursor(&json!({})).is_err());
+    assert!(frame_cursor(&json!({"cursor":"seven"})).is_err());
+    assert_eq!(retry_delay(0), Duration::from_secs(2));
+    assert_eq!(retry_delay(1), Duration::from_secs(2));
+    assert_eq!(retry_delay(2), Duration::from_secs(4));
+    assert_eq!(retry_delay(3), Duration::from_secs(8));
+    assert_eq!(retry_delay(99), Duration::from_secs(60));
+}

@@ -21,16 +21,27 @@ pub struct DbPool {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[cfg(unix)]
+fn restrict(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("restrict permissions of {}", path.display()))
+}
+
 impl DbPool {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create apps db directory {}", parent.display()))?;
+                #[cfg(unix)]
+                restrict(parent, 0o700)?;
             }
         }
         let conn = Connection::open(path)
             .with_context(|| format!("open apps database {}", path.display()))?;
+        #[cfg(unix)]
+        restrict(path, 0o600)?;
         Self::init(conn)
     }
 

@@ -320,15 +320,13 @@ export function installDesktopLinks(): () => void {
     if (link.hasAttribute("download") && link.href.startsWith("blob:")) {
       event.preventDefault();
       void saveDesktopBlob(link.href, link.download || "download").catch(() => {
-        globalThis.dispatchEvent(
-          new CustomEvent("desktop-error", {
-            detail: t("desktop.fileNotSaved"),
-          }),
-        );
+        globalThis.alert(t("desktop.fileNotSaved"));
       });
     } else if (/^https?:/.test(link.href)) {
       event.preventDefault();
-      void invoke("plugin:opener|open_url", { url: link.href });
+      void invoke("plugin:opener|open_url", { url: link.href }).catch(() => {
+        globalThis.alert(t("desktopUi.operationCouldNotCompleted"));
+      });
     }
   };
   document.addEventListener("click", click);

@@ -375,6 +375,7 @@ pub(crate) async fn listen_calls(app: tauri::AppHandle, active: Arc<Active>, acc
     };
 
     let mut conferences = ConferenceTracker::default();
+    let mut first_connect = true;
     let mut posted_offer_call_id: Option<String> = None;
     let mut no_cap_backoff = NO_CAPABILITY_INITIAL_BACKOFF;
 
@@ -404,7 +405,6 @@ pub(crate) async fn listen_calls(app: tauri::AppHandle, active: Arc<Active>, acc
             continue;
         }
         no_cap_backoff = NO_CAPABILITY_INITIAL_BACKOFF;
-        conferences.seed(&control.conference_invitations);
 
         let desktop = app.state::<Desktop>();
         let account_enabled = desktop
@@ -435,6 +435,17 @@ pub(crate) async fn listen_calls(app: tauri::AppHandle, active: Arc<Active>, acc
             account: &account,
             server_id: &server_id,
         };
+
+        // Only invitations present at the first connect are old enough to skip. After a
+        // reconnect the hello snapshot can contain invitations that arrived while the
+        // socket was down, so they still have to be announced.
+        if first_connect {
+            first_connect = false;
+            conferences.seed(&control.conference_invitations);
+        } else if !control.conference_invitations.is_empty() {
+            handle_conference_invitations(&control.conference_invitations, &mut conferences, &ctx)
+                .await;
+        }
 
         if let CallEvent::Hello {
             current_offer,

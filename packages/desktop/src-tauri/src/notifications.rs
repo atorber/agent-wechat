@@ -24,6 +24,8 @@ pub struct Notifications {
     pub(crate) pending_call: Mutex<Option<CallActionTarget>>,
     pub(crate) call_alerts: CallAlertStore,
     status: Mutex<String>,
+    /// The last delivery or stream problem, shown beside the listening status.
+    last_error: Mutex<Option<String>>,
     last_sound: Mutex<Option<Instant>>,
 }
 
@@ -55,7 +57,17 @@ impl Notifications {
             pending_call: Mutex::new(None),
             call_alerts,
             status: Mutex::new(String::new()),
+            last_error: Mutex::new(None),
             last_sound: Mutex::new(None),
+        }
+    }
+
+    /// The listening status line plus the most recent delivery or stream problem.
+    async fn status_line(&self) -> String {
+        let base = listening_status();
+        match self.last_error.lock().await.as_deref() {
+            Some(error) => format!("{base}; {error}"),
+            None => base,
         }
     }
 }
@@ -212,6 +224,45 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         "Invalid notification identity"
     );
     Ok(value)
+}
+fn frame_cursor(frame: &Value) -> Result<u64> {
+    field(frame, "cursor")?
+        .parse::<u64>()
+        .context("Invalid notification cursor")
+}
+/// A delivery that could not be attempted yet. The event is replayed instead of
+/// consumed, unlike a permanent failure.
+#[derive(Debug)]
+struct Deferred(&'static str);
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl std::error::Error for Deferred {}
+/// Whether replaying the same event can deliver a failed alert.
+fn retryable(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<Deferred>().is_some() {
+        return true;
+    }
+    error.chain().any(|cause| {
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+            return match error.status() {
+                Some(status) => retryable_status(status.as_u16()),
+                None => error.is_timeout() || error.is_connect() || error.is_request(),
+            };
+        }
+        cause
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some()
+    })
+}
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429) || (500..600).contains(&status)
+}
+/// Seconds to wait before reconnecting after repeated stream failures.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((2u64 << failures.saturating_sub(1).min(5)).min(60))
 }
 fn live(event: &Value) -> bool {
     event["kind"] == "message.committed"
@@ -609,7 +660,8 @@ async fn coordinate(app: tauri::AppHandle) {
                         );
                     }
                 }
-                *desktop.notifications.status.lock().await = listening_status();
+                *desktop.notifications.status.lock().await =
+                    desktop.notifications.status_line().await;
             } else {
                 *desktop.notifications.status.lock().await = "Waiting for the hub".into();
             }
@@ -679,7 +731,9 @@ async fn listen(app: tauri::AppHandle, active: Arc<Active>, account: String) -> 
             Sha256::digest(serde_json::to_vec(&(server, &account))?)
         ));
     let mut ledger = Ledger::load(&path)?;
+    let desktop = app.state::<Desktop>();
     let mut cursor = None;
+    let mut failures: u32 = 0;
     loop {
         // App startup and hub selection begin at the current event boundary.
         // Network reconnects within this listener resume the in-memory cursor.
@@ -696,11 +750,13 @@ async fn listen(app: tauri::AppHandle, active: Arc<Active>, account: String) -> 
         url.query_pairs_mut()
             .append_pair("after", &cursor.unwrap().to_string());
         if let Ok(mut response) = response(&active, url).await {
-            if response.status() == reqwest::StatusCode::GONE {
+            let status = response.status();
+            if status == reqwest::StatusCode::GONE {
                 cursor = None;
-            } else if response.status().is_success() {
+            } else if status.is_success() {
+                failures = 0;
                 let mut parser = Frames::default();
-                loop {
+                'stream: loop {
                     let chunk =
                         tokio::time::timeout(Duration::from_secs(45), response.chunk()).await;
                     let Ok(Ok(Some(chunk))) = chunk else {
@@ -718,13 +774,37 @@ async fn listen(app: tauri::AppHandle, active: Arc<Active>, account: String) -> 
                             cursor = None;
                             break;
                         }
-                        let next = field(&frame, "cursor")?.parse::<u64>()?;
+                        let next = match frame_cursor(&frame) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                // One malformed frame must not end the listener and
+                                // re-baseline the cursor, which would skip live events.
+                                *desktop.notifications.last_error.lock().await =
+                                    Some(format!("a notification frame was skipped: {error}"));
+                                continue;
+                            }
+                        };
                         if next <= cursor.unwrap_or(0) {
                             continue;
                         }
                         if live(&frame) {
-                            let _ =
-                                alert(&app, &active, &account, &frame, &mut ledger, &path).await;
+                            match alert(&app, &active, &account, &frame, &mut ledger, &path).await {
+                                Ok(()) => {
+                                    *desktop.notifications.last_error.lock().await = None;
+                                }
+                                Err(error) if retryable(&error) => {
+                                    // Keep the cursor: the hub replays this event after
+                                    // the reconnect, so a transient failure must not
+                                    // consume it.
+                                    *desktop.notifications.last_error.lock().await =
+                                        Some(format!("retrying a notification: {error}"));
+                                    break 'stream;
+                                }
+                                Err(error) => {
+                                    *desktop.notifications.last_error.lock().await =
+                                        Some(format!("an alert was skipped: {error}"));
+                                }
+                            }
                         }
                         cursor = Some(next);
                     }
@@ -732,11 +812,16 @@ async fn listen(app: tauri::AppHandle, active: Arc<Active>, account: String) -> 
                         break;
                     }
                 }
+            } else {
+                *desktop.notifications.last_error.lock().await =
+                    Some(format!("the notification stream returned HTTP {status}"));
             }
         }
         // A transport failure keeps the last received cursor. Only a stream
-        // reset response or malformed frame requires a fresh baseline.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // reset response or malformed frame requires a fresh baseline. Repeated
+        // failures back off instead of polling a deterministic error every 2s.
+        failures = failures.saturating_add(1);
+        tokio::time::sleep(retry_delay(failures)).await;
     }
 }
 async fn alert(
@@ -750,8 +835,13 @@ async fn alert(
     let id = field(&event["data"], "messageId")?;
     let thread_id = field(&event["data"], "threadId")?;
     let status = get(active, api(active, &["v1", "accounts", account])?).await?;
-    if status["authenticated"] != true || status["contactSyncReady"] != true {
+    if status["authenticated"] != true {
         return Ok(());
+    }
+    if status["contactSyncReady"] != true {
+        // The account is still loading after the hub started; replay this event
+        // rather than consume it before a notification can be delivered.
+        return Err(Deferred("contact sync is not ready").into());
     }
     let message_url = api(active, &["v1", "accounts", account, "messages", id])?;
     let mut message = None;

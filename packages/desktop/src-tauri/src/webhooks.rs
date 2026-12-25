@@ -7,16 +7,19 @@ use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 use tauri::{Manager, State};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 
 const MAX_ATTEMPTS: u8 = 3;
 const MAX_PENDING: usize = 64;
+/// Webhook requests allowed in flight at once. A slow receiver occupies one slot,
+/// not the whole delivery pipeline.
+const MAX_IN_FLIGHT: usize = 4;
 
 #[derive(Clone)]
 struct Job {
@@ -32,6 +35,11 @@ struct Job {
 pub struct Webhooks {
     status: Mutex<String>,
     tx: StdMutex<Option<mpsc::Sender<Job>>>,
+    in_flight: Arc<Semaphore>,
+    /// One delivery per (hub, account) at a time: the receipt ledger is a
+    /// read-modify-write file, so concurrent jobs for one account could lose a
+    /// receipt and deliver the same message again.
+    accounts: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Default for Webhooks {
@@ -39,6 +47,8 @@ impl Default for Webhooks {
         Self {
             status: Mutex::new(String::new()),
             tx: StdMutex::new(None),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            accounts: StdMutex::new(HashMap::new()),
         }
     }
 }
@@ -120,8 +130,14 @@ pub fn start(app: tauri::AppHandle) {
                 return;
             }
         };
+        // Each job runs in its own task: a receiver that is slow or failing must
+        // not hold up messages for other accounts or later messages.
         while let Some(job) = rx.recv().await {
-            deliver_job(&worker, &client, job).await;
+            let worker = worker.clone();
+            let client = client.clone();
+            tauri::async_runtime::spawn(async move {
+                deliver_job(&worker, &client, job).await;
+            });
         }
     });
 }
@@ -131,37 +147,82 @@ async fn set_status(app: &tauri::AppHandle, status: impl Into<String>) {
     *desktop.webhooks.status.lock().await = status.into();
 }
 
-async fn deliver_job(app: &tauri::AppHandle, client: &reqwest::Client, job: Job) {
+async fn deliver_job(app: &tauri::AppHandle, client: &reqwest::Client, mut job: Job) {
+    let desktop = app.state::<Desktop>();
+    // The receipt ledger is read and rewritten around every attempt, so two jobs
+    // for one account must not overlap. Different accounts still run in parallel.
+    let lock = {
+        let mut accounts = desktop
+            .webhooks
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        accounts
+            .entry(format!("{}|{}", job.server_id, job.account))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _account = lock.lock().await;
+    loop {
+        match deliver_once(app, client, &job).await {
+            Ok(()) => return,
+            Err(reason) => {
+                if job.attempt + 1 >= MAX_ATTEMPTS {
+                    set_status(app, format!("Webhook delivery failed: {reason}")).await;
+                    return;
+                }
+                job.attempt += 1;
+                set_status(
+                    app,
+                    format!(
+                        "Webhook delivery retrying ({}/{}): {reason}",
+                        job.attempt, MAX_ATTEMPTS
+                    ),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(2u64.pow(u32::from(job.attempt)))).await;
+            }
+        }
+    }
+}
+
+/// Makes one delivery attempt. A `Ok` result means the job is settled: either
+/// delivered, already recorded, or no longer matching the active webhook.
+async fn deliver_once(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    job: &Job,
+) -> Result<(), String> {
     let desktop = app.state::<Desktop>();
     let url = {
         let inner = desktop.inner.lock().await;
         if !inner.config.webhook_active() {
-            return;
+            return Ok(());
         }
         let Some(active) = inner.active.as_ref() else {
-            return;
+            return Ok(());
         };
         if active.connection.server_id.as_deref() != Some(job.server_id.as_str())
             || active.connection.id != job.connection_id
         {
-            return;
+            return Ok(());
         }
         inner.config.webhook_url.clone().unwrap_or_default()
     };
     let Ok(endpoint) = config::webhook_endpoint(&url) else {
         set_status(app, "Webhook URL is invalid").await;
-        return;
+        return Ok(());
     };
     let base = match desktop.config_file.parent() {
         Some(path) => path.to_path_buf(),
         None => {
             set_status(app, "Cannot locate webhook state").await;
-            return;
+            return Ok(());
         }
     };
     let Ok(path) = ledger_path(&base, &job.server_id, &job.account) else {
         set_status(app, "Cannot locate webhook state").await;
-        return;
+        return Ok(());
     };
     if let Some(parent) = path.parent() {
         let _ = wechat_platform::private_dir(parent);
@@ -170,11 +231,11 @@ async fn deliver_job(app: &tauri::AppHandle, client: &reqwest::Client, job: Job)
         Ok(ledger) => ledger,
         Err(error) => {
             set_status(app, format!("Cannot read webhook state: {error}")).await;
-            return;
+            return Ok(());
         }
     };
     if ledger.contains(&job.message_id) {
-        return;
+        return Ok(());
     }
     let body = json!({
         "type": "message.committed",
@@ -185,6 +246,10 @@ async fn deliver_job(app: &tauri::AppHandle, client: &reqwest::Client, job: Job)
         "message": job.message,
         "sentAt": chrono::Utc::now().to_rfc3339(),
     });
+    // Hold a request slot only while the HTTP call runs, never across a retry sleep.
+    let Ok(permit) = desktop.webhooks.in_flight.clone().acquire_owned().await else {
+        return Err("Webhook delivery stopped".to_string());
+    };
     let result = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -192,6 +257,7 @@ async fn deliver_job(app: &tauri::AppHandle, client: &reqwest::Client, job: Job)
         .json(&body)
         .send()
         .await;
+    drop(permit);
     match result {
         Ok(response) if response.status().is_success() => {
             if let Err(error) = ledger.record(&path, &job.message_id, &job.cursor) {
@@ -200,49 +266,14 @@ async fn deliver_job(app: &tauri::AppHandle, client: &reqwest::Client, job: Job)
                     format!("Delivered, but could not record receipt: {error}"),
                 )
                 .await;
-                return;
+                return Ok(());
             }
             set_status(app, "Last webhook delivery succeeded").await;
+            Ok(())
         }
-        Ok(response) => {
-            let status = response.status();
-            retry_or_fail(app, job, format!("Webhook responded with {status}")).await;
-        }
-        Err(error) => {
-            retry_or_fail(app, job, format!("Webhook request failed: {error}")).await;
-        }
+        Ok(response) => Err(format!("Webhook responded with {}", response.status())),
+        Err(error) => Err(format!("Webhook request failed: {error}")),
     }
-}
-
-async fn retry_or_fail(app: &tauri::AppHandle, mut job: Job, reason: String) {
-    if job.attempt + 1 >= MAX_ATTEMPTS {
-        set_status(app, format!("Webhook delivery failed: {reason}")).await;
-        return;
-    }
-    job.attempt += 1;
-    set_status(
-        app,
-        format!(
-            "Webhook delivery retrying ({}/{}): {reason}",
-            job.attempt, MAX_ATTEMPTS
-        ),
-    )
-    .await;
-    let delay = Duration::from_secs(2u64.pow(u32::from(job.attempt)));
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(delay).await;
-        let desktop = app.state::<Desktop>();
-        let sender = desktop
-            .webhooks
-            .tx
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(tx) = sender {
-            let _ = tx.try_send(job);
-        }
-    });
 }
 
 /// Queues one live incoming message for webhook delivery without blocking the

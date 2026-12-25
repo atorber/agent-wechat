@@ -11,7 +11,7 @@ use std::{
 };
 use tauri::State;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::Mutex,
 };
@@ -127,11 +127,28 @@ fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) -> tokio::tas
     })
 }
 
-async fn spawn_local(binaries: &Path, data_dir: &Path) -> Result<OwnedAppsService> {
-    let exe = hub::executable(binaries, "apps-service")
-        .context("Bundled apps-service executable is missing; reinstall AgentWechat")?;
+fn ensure_data_dir(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("create apps data directory {}", data_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restrict apps data directory {}", data_dir.display()))?;
+    }
+    wechat_platform::private_dir(data_dir)
+        .with_context(|| format!("apps data directory {} must be private", data_dir.display()))?;
+    Ok(())
+}
+
+async fn spawn_local(
+    binaries: &Path,
+    data_dir: &Path,
+    pid: &AtomicU32,
+) -> Result<OwnedAppsService> {
+    let exe = hub::executable(binaries, "apps-service")
+        .context("Bundled apps-service executable is missing; reinstall AgentWechat")?;
+    ensure_data_dir(data_dir)?;
     let token = Zeroizing::new(generate_token());
 
     let mut command = Command::new(&exe);
@@ -139,9 +156,8 @@ async fn spawn_local(binaries: &Path, data_dir: &Path) -> Result<OwnedAppsServic
         .args(["--host", "127.0.0.1", "--port", "0"])
         .arg("--data-dir")
         .arg(data_dir)
-        .arg("--token")
-        .arg(token.as_str())
-        .stdin(Stdio::null())
+        .arg("--token-stdin")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -152,6 +168,18 @@ async fn spawn_local(binaries: &Path, data_dir: &Path) -> Result<OwnedAppsServic
     }
 
     let mut child = command.spawn().context("Failed to start apps-service")?;
+    pid.store(child.id().unwrap_or(0), Ordering::Release);
+    {
+        let stdin = child.stdin.as_mut().context("apps-service missing stdin")?;
+        // The token goes over the pipe instead of argv, where any local process
+        // could read it. The pipe stays open for the child's lifetime: its other
+        // end reports EOF when the desktop exits, which ends the service.
+        stdin
+            .write_all(format!("{}\n", token.as_str()).as_bytes())
+            .await
+            .context("Send the apps-service token")?;
+        stdin.flush().await.context("Send the apps-service token")?;
+    }
     let stderr_drain = spawn_stderr_drain(child.stderr.take());
     let stdout = child.stdout.take().context("apps-service missing stdout")?;
     let mut lines = BufReader::new(stdout).lines();
@@ -225,9 +253,13 @@ impl AppsServiceManager {
             }
         }
 
-        let started = spawn_local(&self.binaries, &self.data_dir).await?;
-        let pid = started.child.id().unwrap_or(0);
-        self.pid.store(pid, Ordering::Release);
+        let started = match spawn_local(&self.binaries, &self.data_dir, &self.pid).await {
+            Ok(started) => started,
+            Err(error) => {
+                self.pid.store(0, Ordering::Release);
+                return Err(error);
+            }
+        };
         let result = (started.endpoint.clone(), Some(started.token.to_string()));
         *guard = Some(started);
         Ok(result)

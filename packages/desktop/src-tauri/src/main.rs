@@ -2,6 +2,7 @@
 mod apps_service;
 mod call_notifications;
 mod calls;
+mod cli_install;
 mod config;
 mod credentials;
 mod emoji;
@@ -713,30 +714,32 @@ impl Desktop {
         self.resume_local_with_key(None).await
     }
     async fn resume_local_with_key(&self, key_override: Option<Zeroizing<String>>) -> Result<()> {
-        let key = {
-            let mut inner = self.inner.lock().await;
+        let installation_id = {
+            let inner = self.inner.lock().await;
             if !local_wanted(&inner.config) {
                 return Ok(());
             }
-            match key_override {
-                Some(key) => key,
-                None => match credentials::read(&inner.config.installation_id, "local").and_then(
-                    |value| {
-                        value.context(
-                            "The local hub access key is missing; restore it before starting this hub",
-                        )
-                    },
-                ) {
-                    Ok(key) => key,
-                    Err(error) => {
-                        let failed = LocalHubStatus::failed(error.to_string(), false, false);
-                        inner.local_status = failed.clone();
-                        drop(inner);
-                        self.emit_hub_status(&failed);
-                        return Err(error);
-                    }
-                },
-            }
+            inner.config.installation_id.clone()
+        };
+        // Read the keyring outside the state lock: it can block on an OS prompt,
+        // which must not pause every other desktop operation.
+        let key = match key_override {
+            Some(key) => key,
+            None => match credentials::read(&installation_id, "local").and_then(|value| {
+                value.context(
+                    "The local hub access key is missing; restore it before starting this hub",
+                )
+            }) {
+                Ok(key) => key,
+                Err(error) => {
+                    let failed = LocalHubStatus::failed(error.to_string(), false, false);
+                    let mut inner = self.inner.lock().await;
+                    inner.local_status = failed.clone();
+                    drop(inner);
+                    self.emit_hub_status(&failed);
+                    return Err(error);
+                }
+            },
         };
         self.start_local_unlocked(key, true).await?;
         Ok(())
@@ -925,7 +928,7 @@ impl Desktop {
         }
     }
     async fn activate(&self, id: &str) -> Result<Session> {
-        let (mut connection, key) = {
+        let (mut connection, installation_id) = {
             let inner = self.inner.lock().await;
             let connection = inner
                 .config
@@ -934,15 +937,17 @@ impl Desktop {
                 .find(|connection| connection.id == id)
                 .context("Saved hub was not found")?
                 .clone();
-            let key = credentials::read(&inner.config.installation_id, id)?
-                .context("The saved access key is missing; reconnect to this hub")?;
             let connection = if connection.local {
                 hub::local_connection(&inner.config)
             } else {
                 connection
             };
-            (connection, key)
+            (connection, inner.config.installation_id.clone())
         };
+        // Read the keyring outside the state lock: it can block on an OS prompt,
+        // which must not pause every other desktop operation.
+        let key = credentials::read(&installation_id, id)?
+            .context("The saved access key is missing; reconnect to this hub")?;
         let identity = if connection.local {
             self.start_local_unlocked(Zeroizing::new(key.to_string()), true)
                 .await?
@@ -1018,19 +1023,28 @@ async fn desktop_bootstrap(state: State<'_, Desktop>) -> Result<Option<Session>,
 #[tauri::command]
 async fn desktop_local(state: State<'_, Desktop>) -> Result<Session, String> {
     let result = async {
-        let mut inner = state.inner.lock().await;
-        if !inner.config.connections.iter().any(|value| value.local) {
+        let installation_id = {
+            let inner = state.inner.lock().await;
+            if inner.config.connections.iter().any(|value| value.local) {
+                None
+            } else {
+                Some(inner.config.installation_id.clone())
+            }
+        };
+        if let Some(installation_id) = installation_id {
             // Never replace a missing key for an existing hub or create a second identity.
             if state.data.exists() && std::fs::read_dir(&state.data)?.next().is_some() { bail!("This hub already has data but no saved connection; restore its access key before continuing"); }
-            let key = match credentials::read(&inner.config.installation_id, "local")? { Some(key) => key, None => {
-                let key = hub::fresh_key(); credentials::write(&inner.config.installation_id, "local", &key)?; key
+            let key = match credentials::read(&installation_id, "local")? { Some(key) => key, None => {
+                let key = hub::fresh_key(); credentials::write(&installation_id, "local", &key)?; key
             } };
             drop(key);
-            let connection = hub::local_connection(&inner.config);
-            inner.config.connections.push(connection);
-            inner.config.save(&state.config_file)?;
+            let mut inner = state.inner.lock().await;
+            if !inner.config.connections.iter().any(|value| value.local) {
+                let connection = hub::local_connection(&inner.config);
+                inner.config.connections.push(connection);
+                inner.config.save(&state.config_file)?;
+            }
         }
-        drop(inner);
         state.activate("local").await
     }.await;
     result.map_err(|error: anyhow::Error| error.to_string())
@@ -1066,15 +1080,25 @@ async fn desktop_remote(
         };
         let identity = hub::identity(&connection, &key).await?;
         connection.server_id = identity["serverId"].as_str().map(str::to_owned);
-        let mut inner = state.inner.lock().await;
-        if inner.config.connections.len() >= 32 {
-            bail!("Remove a saved hub before adding another");
-        }
-        credentials::write(&inner.config.installation_id, &connection.id, &key)?;
+        let installation_id = {
+            let inner = state.inner.lock().await;
+            if inner.config.connections.len() >= 32 {
+                bail!("Remove a saved hub before adding another");
+            }
+            inner.config.installation_id.clone()
+        };
         let id = connection.id.clone();
-        inner.config.connections.push(connection);
-        inner.config.save(&state.config_file)?;
-        drop(inner);
+        // Write the keyring outside the state lock: it can block on an OS prompt,
+        // which must not pause every other desktop operation.
+        credentials::write(&installation_id, &id, &key)?;
+        {
+            let mut inner = state.inner.lock().await;
+            if inner.config.connections.len() >= 32 {
+                bail!("Remove a saved hub before adding another");
+            }
+            inner.config.connections.push(connection);
+            inner.config.save(&state.config_file)?;
+        }
         state.activate(&id).await
     }
     .await;
@@ -1143,12 +1167,14 @@ async fn desktop_restart_local(state: State<'_, Desktop>) -> Result<Option<Sessi
         if active_is_local {
             return state.activate("local").await.map(Some);
         }
-        let key = {
+        let installation_id = {
             let inner = state.inner.lock().await;
-            credentials::read(&inner.config.installation_id, "local")?.context(
-                "The local hub access key is missing; restore it before starting this hub",
-            )?
+            inner.config.installation_id.clone()
         };
+        // Read the keyring outside the state lock: it can block on an OS prompt,
+        // which must not pause every other desktop operation.
+        let key = credentials::read(&installation_id, "local")?
+            .context("The local hub access key is missing; restore it before starting this hub")?;
         state.start_local_unlocked(key, true).await?;
         Ok(None)
     }
@@ -1288,12 +1314,17 @@ async fn desktop_save_local(
         match state.activate("local").await {
             Ok(session) => Ok(Some(session)),
             Err(error) => {
-                {
+                let previous_active = {
                     let mut inner = state.inner.lock().await;
                     inner.config = previous;
                     inner.config.save(&state.config_file)?;
+                    inner.config.active.clone()
+                };
+                // Return to whichever hub was selected before this save, which is
+                // not necessarily the local one (for example when none was active).
+                if let Some(id) = previous_active {
+                    let _ = state.activate(&id).await;
                 }
-                let _ = state.activate("local").await;
                 Err(error)
             }
         }
@@ -1303,11 +1334,17 @@ async fn desktop_save_local(
 }
 #[tauri::command]
 async fn desktop_forget(state: State<'_, Desktop>, id: String) -> Result<(), String> {
-    let mut inner = state.inner.lock().await;
     if id == "local" {
         return Err("The local hub cannot be removed here; its profiles are preserved".into());
     }
-    credentials::remove(&inner.config.installation_id, &id).map_err(|error| error.to_string())?;
+    let installation_id = {
+        let inner = state.inner.lock().await;
+        inner.config.installation_id.clone()
+    };
+    // Touch the keyring outside the state lock: it can block on an OS prompt,
+    // which must not pause every other desktop operation.
+    credentials::remove(&installation_id, &id).map_err(|error| error.to_string())?;
+    let mut inner = state.inner.lock().await;
     inner.config.connections.retain(|value| value.id != id);
     let mut cleared_active = false;
     if inner.config.active.as_ref() == Some(&id) {
@@ -1324,81 +1361,6 @@ async fn desktop_forget(state: State<'_, Desktop>, id: String) -> Result<(), Str
         state.calls.shutdown_all().await;
     }
     saved
-}
-#[tauri::command]
-fn desktop_install_cli(state: State<'_, Desktop>) -> Result<String, String> {
-    install_cli(&state.binaries).map_err(|error| error.to_string())
-}
-fn install_cli(binaries: &std::path::Path) -> Result<String> {
-    let source = hub::executable(binaries, "wx")?;
-    #[cfg(unix)]
-    {
-        let directory =
-            PathBuf::from(std::env::var_os("HOME").context("Home folder is unavailable")?)
-                .join(".local/bin");
-        std::fs::create_dir_all(&directory)?;
-        let destination = directory.join("wx");
-        if let Ok(existing) = std::fs::symlink_metadata(&destination) {
-            if !existing.file_type().is_symlink() || std::fs::read_link(&destination)? != source {
-                bail!(
-                    "Another wx command is already installed in ~/.local/bin; it was not replaced"
-                );
-            }
-        } else {
-            std::os::unix::fs::symlink(source, &destination)?;
-        }
-        Ok("Installed in ~/.local/bin. Add that folder to your shell PATH if needed, then open a new terminal.".into())
-    }
-    #[cfg(windows)]
-    {
-        use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-        let directory = PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").context("Local application folder is unavailable")?,
-        )
-        .join("AgentWechat/bin");
-        std::fs::create_dir_all(&directory)?;
-        std::fs::copy(source, directory.join("wx.exe"))?;
-        let (environment, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey("Environment")?;
-        let current: String = environment.get_value("Path").unwrap_or_default();
-        let selected = directory.to_string_lossy();
-        if !current
-            .split(';')
-            .any(|item| item.eq_ignore_ascii_case(&selected))
-        {
-            let value = if current.is_empty() {
-                selected.to_string()
-            } else {
-                format!("{current};{selected}")
-            };
-            let bytes: Vec<u8> = value
-                .encode_utf16()
-                .chain(Some(0))
-                .flat_map(u16::to_le_bytes)
-                .collect();
-            environment.set_raw_value(
-                "Path",
-                &winreg::RegValue {
-                    bytes,
-                    vtype: winreg::enums::RegType::REG_EXPAND_SZ,
-                },
-            )?;
-        }
-        let environment_name: Vec<u16> = "Environment".encode_utf16().chain(Some(0)).collect();
-        // Notify Explorer so newly launched terminals inherit the updated user PATH.
-        // The UTF-16 string stays alive throughout the synchronous, timed call.
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
-                windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST,
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE,
-                0,
-                environment_name.as_ptr() as isize,
-                windows_sys::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG,
-                1000,
-                std::ptr::null_mut(),
-            );
-        }
-        Ok("Installed for this Windows user. Restart your terminal to use wx.".into())
-    }
 }
 #[tauri::command]
 fn desktop_quit(app: tauri::AppHandle) {
@@ -1627,7 +1589,7 @@ fn main() {
             files::desktop_copy_key,
             files::desktop_copy_token,
             desktop_forget,
-            desktop_install_cli,
+            cli_install::desktop_install_cli,
             desktop_quit,
             notifications::notifications_context,
             notifications::notifications_take_target,

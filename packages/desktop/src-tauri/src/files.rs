@@ -241,11 +241,15 @@ pub async fn desktop_save_download(
 
 #[tauri::command]
 pub async fn desktop_reveal(state: State<'_, Desktop>, id: String) -> Result<String, String> {
-    let inner = state.inner.lock().await;
-    if !inner.config.connections.iter().any(|value| value.id == id) {
-        return Err("Saved hub was not found".into());
-    }
-    crate::credentials::read(&inner.config.installation_id, &id)
+    let installation_id = {
+        let inner = state.inner.lock().await;
+        if !inner.config.connections.iter().any(|value| value.id == id) {
+            return Err("Saved hub was not found".into());
+        }
+        inner.config.installation_id.clone()
+    };
+    // Read the keyring outside the state lock: it can block on an OS prompt.
+    crate::credentials::read(&installation_id, &id)
         .map_err(|error| error.to_string())?
         .map(|value| value.to_string())
         .ok_or("The saved access key is missing".into())
@@ -340,19 +344,22 @@ pub async fn desktop_export_key(
     state: State<'_, Desktop>,
     id: String,
 ) -> Result<bool, String> {
-    let inner = state.inner.lock().await;
-    if !inner
-        .config
-        .connections
-        .iter()
-        .any(|connection| connection.id == id)
-    {
-        return Err("Saved hub was not found".into());
-    }
-    let key = crate::credentials::read(&inner.config.installation_id, &id)
+    let installation_id = {
+        let inner = state.inner.lock().await;
+        if !inner
+            .config
+            .connections
+            .iter()
+            .any(|connection| connection.id == id)
+        {
+            return Err("Saved hub was not found".into());
+        }
+        inner.config.installation_id.clone()
+    };
+    // Read the keyring outside the state lock: it can block on an OS prompt.
+    let key = crate::credentials::read(&installation_id, &id)
         .map_err(|error| error.to_string())?
         .ok_or("The saved access key is missing")?;
-    drop(inner);
     tauri::async_runtime::spawn_blocking(move || {
         let Some(selected) = app
             .dialog()
@@ -376,16 +383,21 @@ pub async fn desktop_copy_key(
     state: State<'_, Desktop>,
     id: String,
 ) -> Result<(), String> {
-    let inner = state.inner.lock().await;
-    if !inner
-        .config
-        .connections
-        .iter()
-        .any(|connection| connection.id == id)
-    {
-        return Err("Saved hub was not found".into());
-    }
-    let key = crate::credentials::read(&inner.config.installation_id, &id)
+    let installation_id = {
+        let inner = state.inner.lock().await;
+        if !inner
+            .config
+            .connections
+            .iter()
+            .any(|connection| connection.id == id)
+        {
+            return Err("Saved hub was not found".into());
+        }
+        inner.config.installation_id.clone()
+    };
+    // Read the keyring and write the clipboard outside the state lock so neither
+    // synchronous OS call pauses other desktop operations.
+    let key = crate::credentials::read(&installation_id, &id)
         .map_err(|error| error.to_string())?
         .ok_or("The saved access key is missing")?;
     app.clipboard()

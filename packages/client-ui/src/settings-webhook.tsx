@@ -3,7 +3,7 @@ import { t } from "./i18n.ts";
 import { Switch } from "./primitives/switch.tsx";
 import type { DesktopSettingsStore } from "./settings-desktop-store.ts";
 
-/** Message webhook preferences shared by onboarding and the General settings tab. */
+/** Message webhook preferences shared by onboarding and the Message push settings tab. */
 export function DesktopWebhookSettings({ store }: { store: DesktopSettingsStore }) {
   const helpId = useId();
   const { settings, busy, webhookUrl } = store;
@@ -25,7 +25,7 @@ export function DesktopWebhookSettings({ store }: { store: DesktopSettingsStore 
         <Switch
           label={t("desktopUi.messageWebhook")}
           checked={settings?.webhookEnabled ?? false}
-          disabled={busy || !settings || (!settings.webhookEnabled && !webhookUrl.trim())}
+          disabled={busy || !settings || (!settings.webhookEnabled && !(settings.webhookUrl ?? "").trim())}
           onChange={store.toggleWebhook}
         />
       </div>
