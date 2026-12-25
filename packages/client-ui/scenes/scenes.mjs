@@ -35,13 +35,16 @@ import { redPacketScenes } from "./red-packet-scenes.mjs";
 import { groupExtrasScenes } from "./group-extras-scenes.mjs";
 import { foldScenes } from "./fold-scenes.mjs";
 import { favoritesScenes } from "./favorites-scenes.mjs";
+import { markedUnreadScenes } from "./marked-unread-scenes.mjs";
 import { mediaGroupScenes } from "./media-group-scenes.mjs";
 import { mediaReplyScenes } from "./media-reply-scenes.mjs";
+import { locationScenes } from "./location-scenes.mjs";
 import { partialQuoteScenes } from "./partial-quote-scenes.mjs";
 import { meScenes } from "./me-scenes.mjs";
 import { momentsScenes } from "./moments-scenes.mjs";
 import { FIXED_TIME, assertLightboxCentered, expectDirectHeaderLayout, row, standardWorld, viewports } from "./shared.mjs";
 import { patScenes } from "./pat-scenes.mjs";
+import { sendRetryScenes } from "./send-retry-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
 import { workplaceScenes } from "./workplace-scenes.mjs";
 
@@ -749,6 +752,7 @@ export const scenes = [
   ...contactScenes,
   ...groupExtrasScenes,
   ...foldScenes,
+  ...markedUnreadScenes,
   {
     name: "contacts",
     route: "contacts",
@@ -1439,8 +1443,10 @@ export const scenes = [
   ...redPacketScenes,
   ...mediaGroupScenes,
   ...mediaReplyScenes,
+  ...locationScenes,
   ...partialQuoteScenes,
   ...meScenes,
   ...accessKeysScenes,
   ...workplaceScenes,
+  ...sendRetryScenes,
 ];

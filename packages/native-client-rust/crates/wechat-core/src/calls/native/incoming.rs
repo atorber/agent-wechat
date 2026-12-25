@@ -104,6 +104,7 @@ pub(super) async fn prepare(
         camera_enabled: AtomicBool::new(false),
         initial_camera_off_pending: AtomicBool::new(false),
         initial_camera_off_deadlines: Mutex::new(None),
+        duration_deadline: Mutex::new(None),
         rx_video_packets_seen: Arc::new(AtomicBool::new(false)),
         peer_camera_on: AtomicBool::new(true),
         video_watch: Mutex::default(),
@@ -438,14 +439,7 @@ impl Actor {
             "Incoming preparation receiver closed"
         );
         self.start_preconnect();
-        // Give the offered client a chance to answer before a blocking poll
-        // starts. The actor still serializes Join, cancellation and LiveSync.
-        let wait = FIRST_ANSWER_WINDOW.min(
-            self.request
-                .expires
-                .saturating_duration_since(Instant::now()),
-        );
-        if self.wait_for_commands(wait)? {
+        if self.wait_first_answer_window()? {
             return Ok(());
         }
         let mut first_poll = true;
@@ -466,22 +460,23 @@ impl Actor {
             if self.phase() == IncomingPhase::Joined {
                 if self.local_stop_requested()
                     || !self.worker.authorized()
-                    || self
-                        .joined_deadline
-                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    || self.worker.media_stop.load(Ordering::Acquire)
                 {
-                    return self.exit();
+                    return self.exit(false);
+                }
+                if self
+                    .joined_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return self.exit(true);
                 }
                 if let Err(error) = self.start_media() {
                     if error.is::<UnsupportedCallMedia>() {
-                        return self.exit();
+                        return self.exit(false);
                     }
                     return Err(error);
                 }
                 if self.media.is_some() {
-                    if self.worker.media_stop.load(Ordering::Acquire) {
-                        return self.exit();
-                    }
                     self.worker
                         .joined_commands_ready
                         .store(true, Ordering::Release);
@@ -531,11 +526,16 @@ impl Actor {
             } else {
                 self.poll()
             };
-            first_poll = false;
             match poll {
-                Ok(true) => return self.finish_remote(),
-                Ok(false) => {}
-                Err(error) if error.is::<CallLiveSyncInterrupted>() => continue,
+                Ok(PollOutcome::Terminal) => return self.finish_remote(),
+                Ok(PollOutcome::Submitted) => {
+                    first_poll = false;
+                }
+                Ok(PollOutcome::Unsent) => continue,
+                Err(error) if error.is::<CallLiveSyncInterrupted>() => {
+                    first_poll = false;
+                    continue;
+                }
                 Err(error) if error.is::<CallRpcNotSubmitted>() => {
                     if self.drain_commands()? {
                         return Ok(());
@@ -543,7 +543,7 @@ impl Actor {
                     if self.phase() == IncomingPhase::Joined
                         && (self.local_stop_requested() || !self.worker.authorized())
                     {
-                        return self.exit();
+                        return self.exit(false);
                     }
                     return Err(error);
                 }
@@ -551,13 +551,15 @@ impl Actor {
                     if error.is::<UnsupportedCallMedia>()
                         && self.phase() == IncomingPhase::Joined =>
                 {
-                    return self.exit()
+                    return self.exit(false)
                 }
                 Err(error) => return Err(error),
             }
             // A malformed peer must not turn a zero-timeout server into a busy
             // loop; this also bounds local command latency between polls.
-            thread::sleep(Duration::from_millis(10));
+            if !self.worker.duration_limit_due() {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
     fn phase(&self) -> IncomingPhase {
@@ -592,7 +594,8 @@ impl Actor {
             )?;
         Ok(())
     }
-    fn poll(&mut self) -> Result<bool> {
+    fn poll(&mut self) -> Result<PollOutcome> {
+        let was_acknowledged = self.phase() == IncomingPhase::Acknowledged;
         let ignored = self.ignored_cancellations;
         let result = self
             .session
@@ -609,10 +612,13 @@ impl Actor {
             .is_err_and(|error| error.is::<CallRpcNotSubmitted>())
         {
             if self.drain_commands()? {
-                return Ok(true);
+                return Ok(PollOutcome::Terminal);
+            }
+            if was_acknowledged && self.phase() == IncomingPhase::Joined {
+                return Ok(PollOutcome::Unsent);
             }
             if self.awaiting_reject() {
-                return Ok(false);
+                return Ok(PollOutcome::Unsent);
             }
             if self.ignored_cancellations != ignored
                 && self.worker.authorized()
@@ -621,10 +627,14 @@ impl Actor {
                 // A queued Cancel briefly fenced this unsent poll, then the
                 // source phase proved it inapplicable (for example after Join).
                 // Its task remains spent; the next normal poll gets a new task.
-                return Ok(false);
+                return Ok(PollOutcome::Unsent);
             }
             if let Some(terminal) = self.unanswered_after_unsent_poll()? {
-                return Ok(terminal);
+                return Ok(if terminal {
+                    PollOutcome::Terminal
+                } else {
+                    PollOutcome::Unsent
+                });
             }
         }
         let progress = result?;
@@ -655,7 +665,11 @@ impl Actor {
                 let _ = self.transport.runtime.block_on(sink.peer_camera(camera));
             }
         }
-        Ok(matches!(progress, SyncProgress::Terminal(_)))
+        Ok(if matches!(progress, SyncProgress::Terminal(_)) {
+            PollOutcome::Terminal
+        } else {
+            PollOutcome::Submitted
+        })
     }
     fn drain_commands(&mut self) -> Result<bool> {
         self.wait_for_commands(Duration::ZERO)
@@ -840,7 +854,7 @@ impl Actor {
                 if let Err(error) = result {
                     self.abort_preconnect();
                     if error.is::<UnsupportedCallMedia>() && self.phase() == IncomingPhase::Joined {
-                        self.exit()?;
+                        self.exit(false)?;
                         return Ok(BackendOutcome::Ended);
                     }
                     if error.is::<CallRpcNotSubmitted>() && self.drain_commands()? {
@@ -866,12 +880,14 @@ impl Actor {
                         // once instead of reviving it through the normal owner
                         // grace period. Established calls keep their own grace.
                         self.worker.media_stop.store(true, Ordering::Release);
-                        self.exit()?;
+                        self.exit(false)?;
                         return Ok(BackendOutcome::Ended);
                     }
                     return Err(error);
                 }
-                self.joined_deadline = Some(Instant::now() + self.inner.config.max_duration);
+                let deadline = Instant::now() + self.inner.config.max_duration;
+                self.joined_deadline = Some(deadline);
+                self.worker.arm_duration_deadline(deadline);
                 Ok(BackendOutcome::Admitted)
             }
             Operation::Reject => {
@@ -954,10 +970,12 @@ impl Actor {
                 return;
             }
         };
-        let guard = self.request.guard.clone();
+        let core = Arc::downgrade(&self.core);
+        let worker = self.worker.clone();
+        let mailbox = self.mailbox.clone();
         self.preconnect =
             PreconnectHandle::start(&self.worker, target, "incoming", move |answering| {
-                answering || guard.is_current()
+                answering || unanswered::preconnect_admitted(&core, &worker, &mailbox)
             });
     }
 
@@ -1139,12 +1157,17 @@ impl Actor {
         self.inner
             .invalidate_app_session_on_error(&self.worker.lease.authority().account_id, result)
     }
-    fn exit(&mut self) -> Result<()> {
+    fn exit(&mut self, duration_limit_reached: bool) -> Result<()> {
         let hangup = self
             .sink
             .as_ref()
             .is_some_and(BackendSink::has_accepted_end);
-        let success = self.stop_media() && hangup && self.worker.authorized();
+        let owner_current = self.sink.as_ref().is_some_and(BackendSink::is_current);
+        let normal_end = hangup
+            || (duration_limit_reached
+                && owner_current
+                && !self.worker.media_stop.load(Ordering::Acquire));
+        let success = self.stop_media() && normal_end && self.worker.authorized();
         let result = self
             .session
             .as_mut()
@@ -1178,6 +1201,12 @@ pub(super) enum Command {
         result: oneshot::Sender<std::result::Result<IncomingCancellation, CallServiceError>>,
     },
 }
+
+enum PollOutcome {
+    Submitted,
+    Unsent,
+    Terminal,
+}
 pub(super) struct Mailbox {
     send: SyncSender<Command>,
     answer_queued: Notify,
@@ -1186,6 +1215,7 @@ pub(super) struct Mailbox {
     room_key: u64,
     member: AtomicU32,
     delivery: Mutex<()>,
+    pub(in crate::calls::native) unready_grace: unanswered::UnreadyGrace,
 }
 impl Mailbox {
     pub(super) fn new(room: u64, room_key: u64, member: u32) -> (Arc<Self>, Receiver<Command>) {
@@ -1199,6 +1229,7 @@ impl Mailbox {
                 room_key,
                 member: AtomicU32::new(member),
                 delivery: Mutex::new(()),
+                unready_grace: unanswered::UnreadyGrace::default(),
             }),
             receive,
         )

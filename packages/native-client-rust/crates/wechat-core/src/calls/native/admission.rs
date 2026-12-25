@@ -53,15 +53,17 @@ impl ControlAdmission {
     }
 }
 
-/// Resolves when the worker stops, loses authority, or (once joined) has
-/// `pending` commands to send, checked every 20 ms. It yields once before
-/// resolving so a live-sync reply that is already ready still wins.
+/// Resolves when the worker stops, loses authority, reaches a joined call's
+/// duration deadline, or (once joined) has `pending` commands to send, checked
+/// every 20 ms. It yields once before resolving so a live-sync reply that is
+/// already ready still wins.
 pub(super) async fn live_sync_interrupt(worker: Arc<Worker>, pending: fn(&Worker) -> bool) {
     let mut stop_check = tokio::time::interval(Duration::from_millis(20));
     loop {
         stop_check.tick().await;
         if !worker.current()
             || worker.stop.load(Ordering::Acquire)
+            || worker.duration_limit_due()
             || (worker.joined_commands_ready.load(Ordering::Acquire) && pending(&worker))
         {
             tokio::task::yield_now().await;
@@ -119,6 +121,47 @@ impl AnyCallRoute {
             Self::Legacy(_) => false,
         }
     }
+}
+
+/// Fence a call host exchange against `call_sessions` and, for mutating routes,
+/// claim an immutable journal action before releasing the account writer lock.
+/// Read-only polls and keepalives check active session state without consuming
+/// the 4,096 permanent-action budget or growing `call_actions`.
+pub(super) fn begin_journaled_action(
+    core: &Core,
+    account: &str,
+    call_id: &str,
+    ordinal_counter: &AtomicU64,
+    route: AnyCallRoute,
+    request: &[u8],
+) -> Result<Option<String>> {
+    if route.is_read_only_poll() {
+        if !core.store.call_session_active(account, call_id)? {
+            bail!(wechat_error::codes::CALL_NEEDS_REVIEW);
+        }
+        return Ok(None);
+    }
+    let ordinal = ordinal_counter.fetch_add(1, Ordering::AcqRel);
+    ensure!(ordinal < 4096, "Call action budget exhausted");
+    let action = ordinal.to_string();
+    let digest = format!("{:x}", Sha256::digest(request));
+    let sealed_request = core.vault.seal(
+        account,
+        &format!("call-request:{call_id}:{action}"),
+        request,
+    )?;
+    ensure!(
+        core.store.begin_call_action(
+            account,
+            call_id,
+            &action,
+            route.command(),
+            &digest,
+            &sealed_request
+        )?,
+        "Call action already spent"
+    );
+    Ok(Some(action))
 }
 
 /// Persist operational call host reply/diagnostic evidence independently of
@@ -180,14 +223,6 @@ pub(super) fn retain_host_result(
             if local_stop {
                 core.store
                     .finish_call_action_not_submitted(account, call_id, action)?;
-                return Ok(());
-            }
-            if route.is_read_only_poll() {
-                // Missing a read-only poll/heartbeat reply cannot revoke the
-                // known room's separately fenced cleanup. Retain its
-                // uncertainty without acknowledging it or granting a retry.
-                core.store
-                    .finish_interrupted_live_sync(account, call_id, action)?;
                 return Ok(());
             }
             core.store

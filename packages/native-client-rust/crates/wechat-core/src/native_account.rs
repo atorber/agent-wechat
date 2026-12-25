@@ -437,6 +437,10 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(heartbeat(cursor: &[u8]) -> wechat_protocol::Heartbeat => heartbeat);
     forward!(group_mutation_raw(request: &wechat_protocol::GroupRpc) -> Vec<u8> => group_mutation_raw);
     forward!(group_detail_raw(room: &str) -> Vec<u8> => group_detail_raw);
+    forward!(group_pin_change_raw(
+        room: &str,
+        change: &wechat_protocol::GroupPinChange
+    ) -> Vec<u8> => group_pin_change_raw);
     forward!(group_qr_code_raw(room: &str) -> Vec<u8> => group_qr_code_raw);
     forward!(own_profile_raw() -> Vec<u8> => own_profile_raw);
     forward!(own_profile_oplog_raw(
@@ -544,6 +548,12 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(resolve_web_a8key(
         request: &wechat_protocol::webview_a8key::WebA8KeyRequest
     ) -> wechat_protocol::webview_a8key::WebA8KeyResponse => resolve_web_a8key);
+    forward!(mini_program_info(app_id: &str) -> wechat_protocol::miniprogram::MiniProgramInfo => mini_program_info);
+    forward!(mini_program_package_link(
+        app_id: &str,
+        version: u32,
+        md5: &str
+    ) -> wechat_protocol::miniprogram::MiniProgramPackageLink => mini_program_package_link);
     forward!(receive_red_packet(
         red_packet: &wechat_protocol::red_packets::RedPacketRef
     ) -> wechat_protocol::red_packets::RedPacketReceiveReply => receive_red_packet);
@@ -553,6 +563,30 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(query_red_packet_detail(
         request: &wechat_protocol::red_packets::RedPacketDetailRequest
     ) -> wechat_protocol::red_packets::RedPacketDetailReply => query_red_packet_detail);
+    forward!(create_message_reminder(
+        input: &wechat_protocol::message_reminders::MessageReminderInput
+    ) -> String => create_message_reminder);
+    forward!(remove_message_reminder(id: &str) -> () => remove_message_reminder);
+    forward!(message_reminders(
+    ) -> Vec<wechat_protocol::message_reminders::PendingMessageReminder> => message_reminders);
+    forward!(translate_texts(
+        items: &[wechat_protocol::msg_translate::TranslateTextInput],
+        target_lang: &str
+    ) -> wechat_protocol::msg_translate::TranslateReply => translate_texts);
+    forward!(detect_text_language(
+        text: &str
+    ) -> wechat_protocol::msg_translate::TextLangDetectReply => detect_text_language);
+    forward!(check_voice_trans(
+        input: &wechat_protocol::voice_trans::VoiceTransInput
+    ) -> wechat_protocol::voice_trans::CheckVoiceReply => check_voice_trans);
+    forward!(upload_voice_for_trans(
+        input: &wechat_protocol::voice_trans::VoiceTransInput,
+        start: u32,
+        len: u32
+    ) -> wechat_protocol::voice_trans::UploadVoiceTransReply => upload_voice_for_trans);
+    forward!(get_voice_trans_result(
+        voice_id: &str
+    ) -> wechat_protocol::voice_trans::VoiceTransResult => get_voice_trans_result);
     forward!(contact_rpc_raw(request: &wechat_protocol::ContactRpc) -> Vec<u8> => contact_rpc_raw);
     forward!(lookup_room_raw(room: &str, version: u32) -> Vec<u8> => lookup_room_raw);
     forward!(lookup_room_receipt(room: &str, version: u32) -> wechat_protocol::MetadataReply<wechat_protocol::RoomRoster> => lookup_room_receipt);
@@ -609,6 +643,7 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(favorites_bind_tags(bindings: &[wechat_protocol::favorites::FavoriteTagBinding]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_bind_tags);
     forward!(favorites_rename_tags(renames: &[wechat_protocol::favorites::FavoriteTagRename]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_rename_tags);
     forward!(favorites_delete_tags(ids: &[u32]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_delete_tags);
+    forward!(favorites_star(id: u32, starred: bool) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_star);
     forward!(favorites_add(request: &wechat_protocol::favorites::FavoriteAddRequest) -> wechat_protocol::favorites::FavoriteAddReply => favorites_add);
     forward!(favorites_touch(id: u32, update_time: u32) -> wechat_protocol::favorites::FavoriteTouchReply => favorites_touch);
     forward!(favorites_edit(id: u32, xml: &str) -> wechat_protocol::favorites::FavoriteEditReply => favorites_edit);
@@ -643,6 +678,7 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(download_app_attach(request: &wechat_protocol::AppAttachRequest) -> wechat_protocol::AppAttachChunk => download_app_attach_chunk);
     forward!(notify_read(request: &wechat_protocol::SessionReadNotification) -> wechat_protocol::SessionReadReply => notify_read_session);
     forward!(sync_typing_tickets(synckey: u64, scene: u32) -> wechat_protocol::typing::TypingTicketSyncReply => sync_typing_tickets);
+    forward!(notify_session_mark(request: &wechat_protocol::SessionMarkNotification) -> wechat_protocol::SessionReadReply => notify_session_mark);
     forward!(notify_moment_notices_read(request: &wechat_protocol::MomentNoticesReadNotification) -> wechat_protocol::SessionReadReply => notify_moment_notices_read);
     forward!(send_share(destination: &str, client_id: &str, created_at: u32, content: &str) -> wechat_protocol::media_send::MediaSendResult => send_share);
     forward!(send_quote(destination: &str, client_id: &str, created_at: u32, content: &str, source: Option<&str>) -> wechat_protocol::media_send::MediaSendResult => send_quote);
