@@ -4,7 +4,7 @@
  * stderr, and any configured secret must never appear in it.
  */
 
-export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type LogLevel = "debug" | "info" | "warn" | "error";
 
 const LEVEL_ORDER: Readonly<Record<LogLevel, number>> = {
   debug: 10,
@@ -25,15 +25,14 @@ export interface LoggerOptions {
 }
 
 export function createLogger(options: LoggerOptions = {}): Logger {
-  const min = LEVEL_ORDER[options.minLevel ?? 'info'];
-  const write =
-    options.write ?? ((line: string) => void process.stderr.write(`${line}\n`));
+  const min = LEVEL_ORDER[options.minLevel ?? "info"];
+  const write = options.write ?? ((line: string) => void process.stderr.write(`${line}\n`));
   return (level, message) => {
     if (LEVEL_ORDER[level] < min) return;
     let text = message;
     for (const secret of options.secrets ?? []) {
       // Very short strings would redact prose by accident; real tokens are long.
-      if (secret.length >= 8) text = text.split(secret).join('<redacted>');
+      if (secret.length >= 8) text = text.split(secret).join("<redacted>");
     }
     write(`[agent-wechat-mcp] ${new Date().toISOString()} ${level.toUpperCase()} ${text}`);
   };

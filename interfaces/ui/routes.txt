@@ -24,3 +24,5 @@ route /{server}/{account}/moments/notices | params server, account | Likes, comm
 route /{server}/{account}/moments/{postId} | params server, account, postId | One Moments post with its media, likes and comments.
 route /{server}/{account}/new-chat | params server, account | The dialog for starting a conversation or creating a group.
 route /{server}/{account}/settings | params server, account | Settings for the app, the hub and the account.
+route /{server}/{account}/workplace | params server, account | The Workplace home with installed apps for one account.
+route /{server}/{account}/workplace/{app} | params server, account, app | One Workplace app view for one account.

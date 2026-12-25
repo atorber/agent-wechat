@@ -8,28 +8,23 @@
  * the outcome can be looked up later via action `status`.
  */
 
-import { randomUUID } from 'node:crypto';
-import type { DaemonClient, SendIntent } from './daemon/client.ts';
-import { DaemonError } from './daemon/errors.ts';
+import { randomUUID } from "node:crypto";
+import type { DaemonClient, SendIntent } from "./daemon/client.ts";
+import { DaemonError } from "./daemon/errors.ts";
 
 /** States after which the outcome is final (or explicitly manual). */
-const TERMINAL_STATES: ReadonlySet<string> = new Set([
-  'accepted',
-  'failed',
-  'needs_review',
-  'cancelled',
-]);
+const TERMINAL_STATES: ReadonlySet<string> = new Set(["accepted", "failed", "needs_review", "cancelled"]);
 
 export function isTerminalState(state: string): boolean {
   return TERMINAL_STATES.has(state);
 }
 
 export class PushKeyError extends Error {
-  readonly code: 'invalid_key' | 'invalid_target' | 'invalid_text';
+  readonly code: "invalid_key" | "invalid_target" | "invalid_text";
 
-  constructor(code: 'invalid_key' | 'invalid_target' | 'invalid_text', message: string) {
+  constructor(code: "invalid_key" | "invalid_target" | "invalid_text", message: string) {
     super(message);
-    this.name = 'PushKeyError';
+    this.name = "PushKeyError";
     this.code = code;
   }
 }
@@ -41,7 +36,7 @@ export class PushKeyError extends Error {
  */
 export function validatePushKey(key: string): string {
   if (key.length === 0 || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key)) {
-    throw new PushKeyError('invalid_key', `idempotency key must be 1-200 characters without control characters, got ${key.length} chars`);
+    throw new PushKeyError("invalid_key", `idempotency key must be 1-200 characters without control characters, got ${key.length} chars`);
   }
   return key;
 }
@@ -52,18 +47,18 @@ export function generatePushKey(): string {
 
 /** Text rules mirrored from the shared client: non-empty, no NUL, <= 65536 UTF-8 bytes. */
 export function validatePushText(text: string): string {
-  if (text.length === 0 || text.includes('\0')) {
-    throw new PushKeyError('invalid_text', 'text must be a non-empty string without NUL characters');
+  if (text.length === 0 || text.includes("\0")) {
+    throw new PushKeyError("invalid_text", "text must be a non-empty string without NUL characters");
   }
   if (new TextEncoder().encode(text).length > 65_536) {
-    throw new PushKeyError('invalid_text', 'text exceeds 65536 UTF-8 bytes');
+    throw new PushKeyError("invalid_text", "text exceeds 65536 UTF-8 bytes");
   }
   return text;
 }
 
 export function validatePushTarget(target: string): string {
   if (target.length === 0 || /[\u0000-\u001f\u007f]/.test(target) || target.length > 256) {
-    throw new PushKeyError('invalid_target', 'target must be a chat id (1-256 characters, no control characters)');
+    throw new PushKeyError("invalid_target", "target must be a chat id (1-256 characters, no control characters)");
   }
   return target;
 }
@@ -97,10 +92,7 @@ export interface SendFlowResult {
 export function checkAllowlist(allows: readonly string[], target: string): void {
   if (allows.length === 0) return;
   if (!allows.includes(target)) {
-    throw new PushKeyError(
-      'invalid_target',
-      `target is not on the push allowlist (allowed: ${allows.join(', ')})`,
-    );
+    throw new PushKeyError("invalid_target", `target is not on the push allowlist (allowed: ${allows.join(", ")})`);
   }
 }
 
@@ -121,11 +113,8 @@ export async function runSendFlow(deps: SendFlowDeps, input: SendFlowInput): Pro
   } catch (error) {
     throw ambiguousSendError(key, error);
   }
-  if (typeof intent?.id !== 'string' || intent.id.length === 0) {
-    throw new DaemonError(
-      'unexpected_response',
-      `send POST did not return a send intent with an id; look up key ${key} with action status`,
-    );
+  if (typeof intent?.id !== "string" || intent.id.length === 0) {
+    throw new DaemonError("unexpected_response", `send POST did not return a send intent with an id; look up key ${key} with action status`);
   }
 
   const deadline = Date.now() + deps.readbackTimeoutMs;
@@ -142,9 +131,9 @@ export async function runSendFlow(deps: SendFlowDeps, input: SendFlowInput): Pro
   const pending = !isTerminalState(intent.state);
   const note = pending
     ? `Send is still ${intent.state} after the readback window. Look it up later with action "status" and key ${key}. Do NOT resend with a new key.`
-    : intent.state === 'accepted'
-      ? `Delivered to WeChat (serverId ${intent.serverId ?? 'unknown'}).`
-      : `Send ended in state ${intent.state}${intent.errorCode ? ` (${intent.errorCode})` : ''}.`;
+    : intent.state === "accepted"
+      ? `Delivered to WeChat (serverId ${intent.serverId ?? "unknown"}).`
+      : `Send ended in state ${intent.state}${intent.errorCode ? ` (${intent.errorCode})` : ""}.`;
   return {
     key,
     sendId: intent.id,
@@ -157,13 +146,9 @@ export async function runSendFlow(deps: SendFlowDeps, input: SendFlowInput): Pro
 }
 
 /** Look up one send by idempotency key or send id (read-only). */
-export async function lookupSend(
-  client: DaemonClient,
-  account: string,
-  ref: { key?: string | undefined; id?: string | undefined },
-): Promise<SendIntent> {
+export async function lookupSend(client: DaemonClient, account: string, ref: { key?: string | undefined; id?: string | undefined }): Promise<SendIntent> {
   if ((ref.key === undefined) === (ref.id === undefined)) {
-    throw new PushKeyError('invalid_key', 'provide exactly one of key or id');
+    throw new PushKeyError("invalid_key", "provide exactly one of key or id");
   }
   if (ref.key !== undefined) return client.sendByKey(account, validatePushKey(ref.key));
   return client.sendById(account, validatePushTarget(ref.id as string));
@@ -172,13 +157,9 @@ export async function lookupSend(
 /** Preserve DaemonError code/status but always surface the key for later lookup. */
 function ambiguousSendError(key: string, error: unknown): DaemonError {
   const detail = error instanceof Error ? error.message : String(error);
-  const code = error instanceof DaemonError ? error.code : 'unexpected_response';
+  const code = error instanceof DaemonError ? error.code : "unexpected_response";
   const status = error instanceof DaemonError ? error.status : undefined;
-  return new DaemonError(
-    code,
-    `send outcome uncertain; look up key ${key} with action status: ${detail}`,
-    status,
-  );
+  return new DaemonError(code, `send outcome uncertain; look up key ${key} with action status: ${detail}`, status);
 }
 
 function sleep(ms: number): Promise<void> {

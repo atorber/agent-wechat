@@ -4,10 +4,10 @@
  * closed), then serve MCP over stdio until stdin closes.
  */
 
-import { DaemonClient } from './daemon/client.ts';
-import { resolveConfig, VERSION, HelpRequest } from './config/resolve.ts';
-import { createLogger } from './log.ts';
-import { runWechatMcpServer } from './server.ts';
+import { DaemonClient } from "./daemon/client.ts";
+import { resolveConfig, VERSION, HelpRequest } from "./config/resolve.ts";
+import { createLogger } from "./log.ts";
+import { runWechatMcpServer } from "./server.ts";
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
@@ -16,9 +16,9 @@ async function main(): Promise<void> {
     const log = createLogger({ secrets: [config.token] });
     const client = new DaemonClient({ url: config.url, token: config.token });
     log(
-      'info',
-      `serving stdio MCP v${VERSION} against ${config.url} `
-        + `(account: ${config.account ?? 'any'}, push allowlist: ${config.allows.length > 0 ? config.allows.join(', ') : 'none — any target allowed'})`,
+      "info",
+      `serving stdio MCP v${VERSION} against ${config.url} ` +
+        `(account: ${config.account ?? "any"}, push allowlist: ${config.allows.length > 0 ? config.allows.join(", ") : "none — any target allowed"})`,
     );
     await runWechatMcpServer({
       version: VERSION,

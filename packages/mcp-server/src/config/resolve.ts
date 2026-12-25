@@ -6,12 +6,12 @@
  * or logs.
  */
 
-import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { ConfigError } from './errors.ts';
-import { clientTomlPath, readClientToml, type ClientToml, type ClientTomlServerEntry } from './client-toml.ts';
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { ConfigError } from "./errors.ts";
+import { clientTomlPath, readClientToml, type ClientToml, type ClientTomlServerEntry } from "./client-toml.ts";
 
-export const DEFAULT_DAEMON_URL = 'http://127.0.0.1:6174';
+export const DEFAULT_DAEMON_URL = "http://127.0.0.1:6174";
 export const DEFAULT_READBACK_TIMEOUT_MS = 20_000;
 export const MAX_READBACK_TIMEOUT_MS = 120_000;
 
@@ -69,30 +69,31 @@ Configuration file: \\$XDG_CONFIG_HOME/agent-wechat/client.toml`;
 export class HelpRequest extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'HelpRequest';
+    this.name = "HelpRequest";
   }
 }
 
 /** Kept in sync with package.json (isolation.test.ts asserts equality). */
-export const VERSION = '0.1.0';
+export const VERSION = "0.1.0";
 
 export async function resolveConfig(options: ResolveOptions): Promise<ResolvedConfig> {
   const args = parseArgs(options.argv);
   if (args.help) throw new HelpRequest(USAGE);
   if (args.version) throw new HelpRequest(`agent-wechat-mcp ${VERSION}`);
-  const readFileImpl = options.readFile ?? (async (path: string) => readFile(path, 'utf8'));
+  const readFileImpl = options.readFile ?? (async (path: string) => readFile(path, "utf8"));
   const home = options.homedir ?? homedir();
   const tomlPath = clientTomlPath(options.env, home);
   const toml = await readClientToml(tomlPath, readFileImpl);
   const entry = selectEntry(toml, args.server, options.env, tomlPath);
 
-  const url = firstDefined(args.url, options.env['AGENT_WECHAT_URL'], entry?.url) ?? DEFAULT_DAEMON_URL;
+  const url = firstDefined(args.url, options.env.AGENT_WECHAT_URL, entry?.url) ?? DEFAULT_DAEMON_URL;
   const token = await resolveToken(args.tokenFile, options.env, entry, readFileImpl);
-  const account = firstDefined(args.account, options.env['AGENT_WECHAT_ACCOUNT'], entry?.defaultAccountId);
-  const allows = collectAllows(args.allows, options.env['AGENT_WECHAT_MCP_ALLOW']);
-  const readbackTimeoutMs = args.readbackTimeoutMs
-    ?? readIntEnv(options.env['AGENT_WECHAT_MCP_READBACK_TIMEOUT_MS'], 'AGENT_WECHAT_MCP_READBACK_TIMEOUT_MS')
-    ?? DEFAULT_READBACK_TIMEOUT_MS;
+  const account = firstDefined(args.account, options.env.AGENT_WECHAT_ACCOUNT, entry?.defaultAccountId);
+  const allows = collectAllows(args.allows, options.env.AGENT_WECHAT_MCP_ALLOW);
+  const readbackTimeoutMs =
+    args.readbackTimeoutMs ??
+    readIntEnv(options.env.AGENT_WECHAT_MCP_READBACK_TIMEOUT_MS, "AGENT_WECHAT_MCP_READBACK_TIMEOUT_MS") ??
+    DEFAULT_READBACK_TIMEOUT_MS;
 
   return {
     url: validateUrl(url),
@@ -114,36 +115,33 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       return next;
     };
     switch (flag) {
-      case '--help':
-      case '-h':
+      case "--help":
+      case "-h":
         args.help = true;
         break;
-      case '--version':
+      case "--version":
         args.version = true;
         break;
-      case '--url':
+      case "--url":
         args.url = value();
         break;
-      case '--server':
+      case "--server":
         args.server = value();
         break;
-      case '--token-file':
+      case "--token-file":
         args.tokenFile = value();
         break;
-      case '--account':
+      case "--account":
         args.account = value();
         break;
-      case '--allow':
+      case "--allow":
         args.allows.push(value());
         break;
-      case '--readback-timeout': {
+      case "--readback-timeout": {
         const raw = value();
         const parsed = Number.parseInt(raw, 10);
         if (!Number.isInteger(parsed) || parsed <= 0 || `${parsed}` !== raw) {
-          throw new ConfigError(
-            `--readback-timeout must be a positive integer (milliseconds), got ${raw}`,
-            'readbackTimeoutMs',
-          );
+          throw new ConfigError(`--readback-timeout must be a positive integer (milliseconds), got ${raw}`, "readbackTimeoutMs");
         }
         args.readbackTimeoutMs = parsed;
         break;
@@ -161,17 +159,15 @@ function selectEntry(
   env: Readonly<Record<string, string | undefined>>,
   tomlPath: string,
 ): ClientTomlServerEntry | undefined {
-  const wanted = serverArg ?? env['AGENT_WECHAT_SERVER'] ?? toml?.activeServer;
+  const wanted = serverArg ?? env.AGENT_WECHAT_SERVER ?? toml?.activeServer;
   const servers = toml?.servers;
   if (wanted !== undefined) {
     const entry = servers?.[wanted];
     if (entry === undefined) {
       const known = servers === undefined ? [] : Object.keys(servers);
       throw new ConfigError(
-        `client.toml has no server named "${wanted}" (available: ${
-          known.length > 0 ? known.join(', ') : '(none)'
-        }) in ${tomlPath}`,
-        'server',
+        `client.toml has no server named "${wanted}" (available: ${known.length > 0 ? known.join(", ") : "(none)"}) in ${tomlPath}`,
+        "server",
       );
     }
     return entry;
@@ -180,10 +176,7 @@ function selectEntry(
     const names = Object.keys(servers);
     if (names.length === 1) return servers[names[0] as string];
     if (names.length > 1) {
-      throw new ConfigError(
-        `client.toml has ${names.length} servers (${names.join(', ')}); pick one with --server or AGENT_WECHAT_SERVER`,
-        'server',
-      );
+      throw new ConfigError(`client.toml has ${names.length} servers (${names.join(", ")}); pick one with --server or AGENT_WECHAT_SERVER`, "server");
     }
   }
   return toml?.legacy;
@@ -202,40 +195,31 @@ async function resolveToken(
   readFileImpl: (path: string) => Promise<string>,
 ): Promise<string> {
   if (tokenFileArg !== undefined) return readTokenFile(tokenFileArg, readFileImpl);
-  const direct = env['AGENT_WECHAT_TOKEN'];
-  if (typeof direct === 'string' && direct.trim().length > 0) return direct;
-  const file = firstDefined(env['AGENT_WECHAT_TOKEN_FILE'], entry?.tokenFile);
+  const direct = env.AGENT_WECHAT_TOKEN;
+  if (typeof direct === "string" && direct.trim().length > 0) return direct;
+  const file = firstDefined(env.AGENT_WECHAT_TOKEN_FILE, entry?.tokenFile);
   if (file === undefined) {
-    throw new ConfigError(
-      'no API token: set --token-file, AGENT_WECHAT_TOKEN_FILE, AGENT_WECHAT_TOKEN, or tokenFile in client.toml',
-      'token',
-    );
+    throw new ConfigError("no API token: set --token-file, AGENT_WECHAT_TOKEN_FILE, AGENT_WECHAT_TOKEN, or tokenFile in client.toml", "token");
   }
   return readTokenFile(file, readFileImpl);
 }
 
-async function readTokenFile(
-  file: string,
-  readFileImpl: (path: string) => Promise<string>,
-): Promise<string> {
+async function readTokenFile(file: string, readFileImpl: (path: string) => Promise<string>): Promise<string> {
   let bytes: string;
   try {
     bytes = await readFileImpl(file);
   } catch (error) {
-    throw new ConfigError(
-      `cannot read token file ${file}: ${error instanceof Error ? error.message : String(error)}`,
-      'token',
-    );
+    throw new ConfigError(`cannot read token file ${file}: ${error instanceof Error ? error.message : String(error)}`, "token");
   }
-  const token = bytes.replace(/[\r\n]+$/g, '').trim();
-  if (token.length === 0) throw new ConfigError(`token file ${file} is empty`, 'token');
+  const token = bytes.replace(/[\r\n]+$/g, "").trim();
+  if (token.length === 0) throw new ConfigError(`token file ${file} is empty`, "token");
   return token;
 }
 
 function collectAllows(cliAllows: readonly string[], envAllows: string | undefined): string[] {
   const items = [...cliAllows];
-  if (typeof envAllows === 'string') {
-    for (const item of envAllows.split(',')) {
+  if (typeof envAllows === "string") {
+    for (const item of envAllows.split(",")) {
       const trimmed = item.trim();
       if (trimmed.length > 0) items.push(trimmed);
     }
@@ -257,51 +241,45 @@ function validateUrl(raw: string): string {
   try {
     url = new URL(raw);
   } catch {
-    throw new ConfigError(`daemon URL is not a valid URL: ${raw}`, 'url');
+    throw new ConfigError(`daemon URL is not a valid URL: ${raw}`, "url");
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new ConfigError(`daemon URL must use http or https, got ${url.protocol}`, 'url');
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ConfigError(`daemon URL must use http or https, got ${url.protocol}`, "url");
   }
   if (url.username.length > 0 || url.password.length > 0) {
-    throw new ConfigError('daemon URL must not contain credentials', 'url');
+    throw new ConfigError("daemon URL must not contain credentials", "url");
   }
-  if (url.pathname !== '/' && url.pathname !== '') {
-    throw new ConfigError('daemon URL must be an origin (no path prefix)', 'url');
+  if (url.pathname !== "/" && url.pathname !== "") {
+    throw new ConfigError("daemon URL must be an origin (no path prefix)", "url");
   }
-  if (url.protocol === 'http:') {
+  if (url.protocol === "http:") {
     const host = url.hostname.toLowerCase();
-    const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
     if (!loopback) {
-      throw new ConfigError(
-        `plain HTTP is restricted to loopback hosts, got ${url.hostname} (use https via an authenticated tunnel)`,
-        'url',
-      );
+      throw new ConfigError(`plain HTTP is restricted to loopback hosts, got ${url.hostname} (use https via an authenticated tunnel)`, "url");
     }
   }
   return url.origin;
 }
 
 function validateToken(token: string): string {
-  if (token.length === 0) throw new ConfigError('API token is empty', 'token');
+  if (token.length === 0) throw new ConfigError("API token is empty", "token");
   if (/[\u0000-\u001f\u007f]/.test(token)) {
-    throw new ConfigError('API token contains control characters', 'token');
+    throw new ConfigError("API token contains control characters", "token");
   }
   return token;
 }
 
 function validateTimeout(ms: number): number {
   if (!Number.isInteger(ms) || ms <= 0 || ms > MAX_READBACK_TIMEOUT_MS) {
-    throw new ConfigError(
-      `readback timeout must be a positive integer <= ${MAX_READBACK_TIMEOUT_MS}, got ${ms}`,
-      'readbackTimeoutMs',
-    );
+    throw new ConfigError(`readback timeout must be a positive integer <= ${MAX_READBACK_TIMEOUT_MS}, got ${ms}`, "readbackTimeoutMs");
   }
   return ms;
 }
 
 function firstDefined<T>(...values: readonly (T | undefined)[]): T | undefined {
   for (const value of values) {
-    if (value !== undefined && (typeof value !== 'string' || value.trim().length > 0)) return value;
+    if (value !== undefined && (typeof value !== "string" || value.trim().length > 0)) return value;
   }
   return undefined;
 }

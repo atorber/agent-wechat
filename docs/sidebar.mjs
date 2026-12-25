@@ -39,20 +39,17 @@ export const sidebar = [
   {
     label: "OpenClaw agents",
     translations: { "zh-CN": "OpenClaw 智能体" },
-    items: [
-      "openclaw/tools",
-      "openclaw/access",
-      "openclaw/read-receipts",
-      "openclaw/media",
-      "openclaw/stickers",
-      "openclaw/calling",
-      "openclaw/call-memory",
-    ],
+    items: ["openclaw/tools", "openclaw/access", "openclaw/read-receipts", "openclaw/media", "openclaw/stickers", "openclaw/calling", "openclaw/call-memory"],
   },
   {
     label: "Build on the API",
     translations: { "zh-CN": "基于 API 开发" },
     items: ["api/overview", "api/tokens", "api/stickers", "api/calls", "api/call-media", "api/rust"],
+  },
+  {
+    label: "Apps",
+    translations: { "zh-CN": "应用" },
+    items: ["apps/architecture", "apps/develop"],
   },
   {
     label: "How it works",

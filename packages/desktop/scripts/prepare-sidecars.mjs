@@ -25,6 +25,10 @@ const binary = resolve(argument("--wx", join(root, `packages/native-client-rust/
 if (!(await stat(binary)).isFile()) throw new Error("Build the native wx executable before preparing desktop sidecars");
 await copyFile(binary, join(output, `wx-${target}${extension}`));
 await chmod(join(output, `wx-${target}${extension}`), 0o755);
+const appsServiceBinary = resolve(argument("--apps-service", join(root, `packages/apps-service/target/${target}/release/apps-service${extension}`)));
+if (!(await stat(appsServiceBinary)).isFile()) throw new Error("Build apps-service before preparing desktop sidecars");
+await copyFile(appsServiceBinary, join(output, `apps-service-${target}${extension}`));
+await chmod(join(output, `apps-service-${target}${extension}`), 0o755);
 const assets = JSON.parse(await readFile(join(root, "packages/desktop/media-assets.json")));
 for (const asset of assets.filter((asset) => asset.name.endsWith(platform) || asset.name.startsWith(`${platform}.`))) {
   const binaryName = asset.name.startsWith("ffmpeg-") ? "ffmpeg" : asset.name.startsWith("ffprobe-") ? "ffprobe" : null;
@@ -61,7 +65,7 @@ await writeFile(
 if (target.endsWith("unknown-linux-gnu")) {
   const linux = join(output, "linux");
   await mkdir(linux, { recursive: true });
-  for (const name of ["wx", "ffmpeg", "ffprobe"]) {
+  for (const name of ["wx", "apps-service", "ffmpeg", "ffprobe"]) {
     await copyFile(join(output, `${name}-${target}`), join(linux, name));
     await chmod(join(linux, name), 0o755);
   }
