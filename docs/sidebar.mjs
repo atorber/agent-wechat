@@ -29,6 +29,8 @@ export const sidebar = [
       "use/groups",
       "use/calls",
       "use/settings",
+      "use/skills",
+      "use/mcp",
       "use/maintain",
       "use/migrate",
       "use/troubleshooting",

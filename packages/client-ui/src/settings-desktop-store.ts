@@ -57,7 +57,8 @@ export function translateNotificationStatus(status?: string): string {
     case "Waiting for the hub":
       return t("desktopUi.waitingHub");
     case "Connect to a hub to receive notifications":
-      return t("desktopUi.connectHubReceiveNotifications");
+    case "Connect to a hub to receive messages":
+      return t("desktopUi.connectHubReceiveMessages");
     case "Notifications off":
       return t("desktopUi.notificationsOff");
     default:
@@ -256,6 +257,8 @@ function useDesktopAppActions({
   setAutostart,
   onConnection,
   onDisconnect,
+  webhookUrl,
+  webhookEnabled,
 }: {
   settingsActive?: string | null;
   refresh: () => Promise<DesktopSettings>;
@@ -264,6 +267,8 @@ function useDesktopAppActions({
   setAutostart: (value: boolean) => void;
   onConnection?: (connection: Connection) => void;
   onDisconnect?: () => void;
+  webhookUrl: string;
+  webhookEnabled: boolean;
 }) {
   const toggleNotifications = useCallback(
     (next: boolean) => {
@@ -295,6 +300,24 @@ function useDesktopAppActions({
     },
     [runAction, setAutostart],
   );
+
+  const toggleWebhook = useCallback(
+    (next: boolean) => {
+      void runAction(async () => {
+        await desktopInvoke("webhook_settings", { enabled: next, url: webhookUrl });
+        await refresh();
+      });
+    },
+    [refresh, runAction, webhookUrl],
+  );
+
+  const saveWebhook = useCallback(() => {
+    void runAction(async () => {
+      await desktopInvoke("webhook_settings", { enabled: webhookEnabled, url: webhookUrl });
+      await refresh();
+      setNotice(t("desktopUi.saved"));
+    });
+  }, [refresh, runAction, setNotice, webhookEnabled, webhookUrl]);
 
   const installCli = useCallback(() => {
     void runAction(async () => {
@@ -353,6 +376,8 @@ function useDesktopAppActions({
   return {
     toggleNotifications,
     toggleNotificationSound,
+    toggleWebhook,
+    saveWebhook,
     toggleAutostart,
     installCli,
     forgetHub,
@@ -385,6 +410,7 @@ export function useDesktopSettingsStore({
   const [network, setNetwork] = useState(false);
   const [showCertificate, setShowCertificate] = useState(false);
   const [autostart, setAutostart] = useState(false);
+  const [webhookUrl, setWebhookUrl] = useState("");
 
   const refresh = useCallback(async () => {
     const value = await desktopInvoke<DesktopSettings>("desktop_settings");
@@ -393,6 +419,7 @@ export function useDesktopSettingsStore({
     setLocalPort(value.localPort);
     setNetworkPort(value.networkPort);
     setNetwork(value.networkEnabled);
+    setWebhookUrl(value.webhookUrl ?? "");
     return value;
   }, []);
 
@@ -467,6 +494,8 @@ export function useDesktopSettingsStore({
     setAutostart,
     onConnection,
     onDisconnect,
+    webhookUrl,
+    webhookEnabled: settings?.webhookEnabled ?? false,
   });
 
   const hasLocal = Boolean(settings?.connections.some((connection) => connection.local));
@@ -500,6 +529,8 @@ export function useDesktopSettingsStore({
     showCertificate,
     setShowCertificate,
     autostart,
+    webhookUrl,
+    setWebhookUrl,
     refresh,
     clearFeedback,
     ...localActions,

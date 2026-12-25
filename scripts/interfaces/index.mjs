@@ -90,6 +90,13 @@ export const steps = [
       ["node", ["packages/openclaw-extension/scripts/interface-listing.mjs", ...(check ? ["--check"] : [])]],
     ],
   },
+
+  {
+    name: "mcp",
+    label: "MCP server",
+    sources: ["packages/mcp-server/", "interfaces/mcp/", "pnpm-lock.yaml"],
+    commands: (check) => [["node", ["--experimental-strip-types", "packages/mcp-server/scripts/interface-listing.mjs", ...(check ? ["--check"] : [])]]],
+  },
 ];
 // A change to the runner, the generators or the CI job that runs them can affect every listing.
 const everything = ["scripts/interfaces/", "package.json", ".github/workflows/interfaces.yml"];

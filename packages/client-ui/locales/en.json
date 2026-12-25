@@ -169,7 +169,7 @@
     "connect": "Connect",
     "connectAnotherHub": "Connect to another hub",
     "connectHub": "Connect to a hub",
-    "connectHubReceiveNotifications": "Connect to a hub to receive notifications",
+    
     "connecting": "Connecting…",
     "connectionName": "Connection name",
     "connectionPorts": "Connection ports",
@@ -235,7 +235,13 @@
     "useDevice": "Use this device",
     "useDeviceConnectExistingAgent": "Use this device, or connect to an existing agent-wechat hub.",
     "waitingHub": "Waiting for the hub",
-    "welcomeAgentwechat": "Welcome to AgentWechat"
+    "welcomeAgentwechat": "Welcome to AgentWechat",
+    "connectHubReceiveMessages": "Connect to a hub to receive messages",
+    "messageWebhook": "Message webhook",
+    "messageWebhookHelp": "When on, AgentWechat POSTs each new live incoming message to your HTTP address while the app is running. Failed deliveries retry a few times; the latest status appears below.",
+    "save": "Save",
+    "webhookUrl": "Webhook URL",
+    "webhookUrlHelp": "Save an http:// or https:// address first, then turn the webhook on. The app sends JSON with type message.committed and the message body. History replay and outgoing messages are not sent."
   },
   "desktopUpdates": {
     "appLocalHubWillRestart": "The app and local hub will restart. Profiles stay on this device.",
