@@ -288,14 +288,16 @@ export async function prepareCallScene(page, options = {}) {
 
 async function expectConsistentHeaderActionGaps(page, expect) {
   const buttons = page.locator(".chat-header .header-actions .icon-btn");
-  await expect(buttons).toHaveCount(4);
+  // Search, conversation details, assistant, the apps menu and the two call
+  // buttons (voice, video).
+  await expect(buttons).toHaveCount(6);
   const gaps = await buttons.evaluateAll((elements) => {
     const rects = elements.map((el) => el.getBoundingClientRect());
     return rects.slice(1).map((rect, index) => Math.round(rect.left - rects[index].right));
   });
-  expect(gaps).toHaveLength(3);
+  expect(gaps).toHaveLength(5);
   expect(gaps[0]).toBeGreaterThan(0);
-  expect(gaps).toEqual([gaps[2], gaps[2], gaps[2]]);
+  expect(gaps).toEqual(Array(5).fill(gaps[0]));
   await expectDirectHeaderLayout(page, expect);
 }
 
@@ -547,7 +549,9 @@ export const callScenes = [
         await backBtn.click();
       }
       await page.getByRole("button", { name: /Daniel Park/ }).click();
-      await expect(page.getByRole("heading", { name: "Daniel Park" })).toBeVisible();
+      const heading = page.getByRole("heading", { name: "Daniel Park" });
+      await expect(heading).toBeVisible();
+      expect(await heading.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(48);
       await expect(popout).toBeVisible();
       await expect.poll(() => popout.locator("canvas.call-video-canvas").evaluate((el) => el.width)).toBeGreaterThan(0);
       await expect(page.getByRole("button", { name: /Mei Chen ·/ })).toBeVisible();

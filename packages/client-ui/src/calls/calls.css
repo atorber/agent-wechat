@@ -1835,7 +1835,7 @@
   }
 
   .chat-header:has(.call-return-chip) .chat-heading {
-    min-width: 0;
+    min-width: 48px;
     overflow: hidden;
   }
 
@@ -1852,7 +1852,24 @@
 
   .chat-header:has(.call-return-chip) .header-actions {
     gap: 2px;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+
+  .chat-header:has(.call-return-chip) .header-actions > .icon-btn,
+  .chat-header:has(.call-return-chip) .header-actions > .side-panel-menu-anchor {
     flex-shrink: 0;
+  }
+
+  /* Let the return chip truncate when the header runs out of space. */
+  .chat-header:has(.call-return-chip) .call-header-actions {
+    flex-shrink: 1;
+  }
+
+  .chat-header:has(.call-return-chip) .call-header-actions,
+  .chat-header:has(.call-return-chip) .call-return-chip,
+  .chat-header:has(.call-return-chip) .call-return-chip span:last-child {
+    min-width: 0;
   }
 
   .call-return-chip {

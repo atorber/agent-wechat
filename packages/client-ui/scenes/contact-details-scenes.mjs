@@ -85,9 +85,11 @@ export const contactDetailsScenes = [
     target: () => ({ account: ACCOUNT.id }),
     prepare: prepareContactScenes,
     ready: async ({ page, expect }) => {
+      const labels = page.locator(".contact-labels-list-pane");
       await expect(page.getByRole("heading", { name: "Labels", exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: /Book Club/ })).toBeVisible();
-      await expect(page.getByRole("button", { name: /Work/ })).toBeVisible();
+      await expect(labels.getByRole("button", { name: /Book Club/ })).toBeVisible();
+      // Scoped to the labels list: the sidebar also has a Workplace button.
+      await expect(labels.getByRole("button", { name: /Work/ })).toBeVisible();
       await expect(page.locator(".contact-labels-detail-pane").getByText("Mei Chen", { exact: true })).toBeVisible();
     },
   },
