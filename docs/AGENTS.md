@@ -40,10 +40,10 @@ Find the page that owns the topic and add to it.
 | Backups, upgrades, sign out or remove a profile, tokens, data location | `use/maintain` |
 | Upgrading from the old container | `use/migrate` |
 | Something doesn't work | `use/troubleshooting` |
-| What the agent can do | `openclaw/tools` |
-| Which chats the agent answers, read receipts | `openclaw/access`, `openclaw/read-receipts` |
-| Attachments, transcription and voice notes for the agent | `openclaw/media` |
-| Agent stickers, calls, call memory | `openclaw/stickers`, `openclaw/calling`, `openclaw/call-memory` |
+| What the OpenClaw agent can do | `openclaw/tools` |
+| Which chats the OpenClaw agent answers, read receipts | `openclaw/access`, `openclaw/read-receipts` |
+| Attachments, transcription and voice notes for the OpenClaw agent | `openclaw/media` |
+| OpenClaw agent stickers, calls, call memory | `openclaw/stickers`, `openclaw/calling`, `openclaw/call-memory` |
 | First request, resources, events, idempotency for API clients | `api/overview` |
 | Tokens and scopes | `api/tokens` |
 | Stickers, call control and call media over the API | `api/stickers`, `api/calls`, `api/call-media` |
@@ -55,7 +55,7 @@ A new page needs a new **scenario**, not a new feature: sending a contact card i
 
 ## How much detail
 
-- **Use it and OpenClaw pages:** what to do and what the reader will see. One short example per interface. Edge cases go in a "Good to know" aside at the end, a few bullets at most.
+- **Use it and agent pages:** what to do and what the reader will see. One short example per interface. Edge cases go in a "Good to know" aside at the end, a few bullets at most.
 - **Don't hand-write lists of flags, routes, payload fields or config keys.** They come from the code. `docs/scripts/generate-reference.mjs` builds the reference pages from `interfaces/` before every docs build; they aren't committed or translated. To improve them, write the help text, doc comment or description in the code. To add an example or context above a generated page, add `docs/reference-notes/<page>.md` (for example `cli/messages.md` or `http/contacts.md`).
 - **How it works:** only mechanism that explains what a user sees or has to do. Leave out implementation history, PR and issue numbers, internal type names, test evidence and CI details. Those belong in `RELEASING.md`, `deploy/native/README.md` or the code.
 - Don't describe stubs, unverified or planned behavior as working.

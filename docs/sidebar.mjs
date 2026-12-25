@@ -29,6 +29,8 @@ export const sidebar = [
       "use/groups",
       "use/calls",
       "use/settings",
+      "use/skills",
+      "use/mcp",
       "use/maintain",
       "use/migrate",
       "use/troubleshooting",
@@ -37,7 +39,15 @@ export const sidebar = [
   {
     label: "OpenClaw agents",
     translations: { "zh-CN": "OpenClaw 智能体" },
-    items: ["openclaw/tools", "openclaw/access", "openclaw/read-receipts", "openclaw/media", "openclaw/stickers", "openclaw/calling", "openclaw/call-memory"],
+    items: [
+      "openclaw/tools",
+      "openclaw/access",
+      "openclaw/read-receipts",
+      "openclaw/media",
+      "openclaw/stickers",
+      "openclaw/calling",
+      "openclaw/call-memory",
+    ],
   },
   {
     label: "Build on the API",
