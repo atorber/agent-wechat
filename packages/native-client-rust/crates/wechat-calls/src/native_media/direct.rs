@@ -113,6 +113,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
         },
     )?;
     channel.set_prefer_live98_tx(host.prefer_live98_tx());
+    channel.set_allow_legacy_wrap(host.allow_legacy_wrap());
     let mut relay_qos = Live96::new_relay_qos(
         *selected.media_key,
         selected.room_key,
@@ -179,6 +180,9 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
         tx_audio_buf: TxAudioJitterBuffer::<H::Frame>::new(),
         pending: None,
         pending_gap_slots: 0,
+        missing_audio_slots: 0,
+        silence_half_slot: false,
+        silence_active: false,
         rtp_sequence: 0,
         rtp_timestamp: 0,
         rx_order: RtpOrder::new(),

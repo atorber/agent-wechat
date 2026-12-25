@@ -400,16 +400,16 @@
     "temporaryDataClearedDraftsPending": "Temporary data cleared. Drafts and pending sends kept."
   },
   "locationMessage": {
-    "coordinateSystemSuppliedWechatUnspecified": "The coordinate system supplied by WeChat is unspecified.",
-    "coordinatesShared": "Coordinates as shared",
     "copied": "Copied",
     "copyCoordinates": "Copy coordinates",
     "couldnTCopy": "Couldn’t copy",
     "location": "Location",
+    "positionConvertedWgs84": "WGS-84, the system GPS uses. WeChat’s own numbers differ in mainland China.",
     "searchPlace": "Search place",
     "sharedLocation": "Shared location",
     "viewPin": "View pin",
-    "viewPinGoogleMapsLatitude": "View pin in Google Maps at latitude {{latitude}}, longitude {{longitude}}"
+    "viewPinGoogleMapsLatitude": "View pin in Google Maps at latitude {{latitude}}, longitude {{longitude}}",
+    "wgs84Coordinates": "WGS-84 coordinates"
   },
   "main": {
     "accountBusyTryingAgain": "This account is still finishing other work. Trying again in a moment…",
@@ -577,6 +577,7 @@
     "wechatSignQrCode": "WeChat sign-in QR code",
     "wechatSignedOutSignAgain": "WeChat signed out. Sign in again.",
     "firstMediaCarriesReply": "Only the first item carries the reply.",
+    "writeTextPartialQuoteVoice": "Voice notes can’t carry a partial-text quote. Write text or clear the excerpt.",
     "writeTextQuotedReplyContactCard": "Write text for the reply. Contact cards send as separate messages.",
     "writeTextQuotedReplyFiles": "Write text for the quoted reply. Files send as separate messages.",
     "writeTextQuotedReplyNonMedia": "Write text for the reply. Files can’t carry a reply and send as separate messages.",
@@ -662,8 +663,10 @@
     "up": "Up to"
   },
   "mediaOutbox": {
+    "batchUploadsExpiredAttachAgain": "The uploaded files are no longer available. Attach them again.",
     "couldnTReadImageTry": "Couldn't read this image. Try exporting it as JPEG or PNG.",
     "imageTooLargeProcessResize": "Image is too large to process. Resize it or send it as a file.",
+    "uploadExpiredAttachAgain": "The uploaded file is no longer available. Attach it again.",
     "uploadInterruptedChooseFileAgain": "Upload interrupted. Choose the file again."
   },
   "mentionEditor": {
@@ -711,6 +714,7 @@
     "moreMessageActions": "More message actions",
     "openPhoto": "Open photo",
     "openVideo": "Open video",
+    "quoteSelection": "Quote",
     "recall": "Recall",
     "recallMessage": "Recall this message?",
     "recalling": "Recalling…",
@@ -723,7 +727,10 @@
   "messageRecall": {
     "messageCanTRecalled": "This message can’t be recalled.",
     "messageCouldnTRecalled": "This message couldn’t be recalled.",
-    "recallCouldnTConfirmedCheck": "Recall couldn’t be confirmed. Check the conversation."
+    "recallCouldnTConfirmedCheck": "Recall couldn’t be confirmed. Check the conversation.",
+    "recallFileWithinThreeHours": "Files can be recalled within 3 hours of sending.",
+    "recallStoppedUploadWithinFiveDays": "A file whose upload was stopped can be recalled within 5 days of sending.",
+    "recallWithinTwoMinutes": "Messages can be recalled within 2 minutes of sending."
   },
   "messageSummary": {
     "call": "Call",
@@ -855,9 +862,11 @@
     "voiceMessageUnavailable": "Voice message unavailable"
   },
   "quotedReply": {
+    "excerpt": "Excerpt",
     "findingMessage": "Finding message…",
     "goQuotedMessage": "Go to quoted message",
     "messageIsnTChatS": "Message isn’t in this chat’s history.",
+    "quotedExcerpt": "Quoted excerpt",
     "quotedMessage": "Quoted message",
     "you": "You"
   },
@@ -871,6 +880,10 @@
     "chooseDistinctContactsGroupCreation": "Choose distinct contacts; group creation needs at least two.",
     "chooseMentionedMembersAgain": "Choose the mentioned members again.",
     "contentMessageCannotQuoted": "The content of that message cannot be quoted.",
+    "invalidQuotePartialText": "Choose a shorter non-empty excerpt from the message to quote.",
+    "quotePartialTextAmbiguous": "That excerpt appears more than once in the message. Select it again.",
+    "quotePartialTextNotFound": "That excerpt isn’t in the quoted message. Select it again.",
+    "quotePartialTextUnsupported": "Partial-text quoting isn’t supported for that message type.",
     "conversationChangedRefreshTryAgain": "The conversation changed. Refresh it and try again.",
     "couldnTClearUnreadStatus": "Couldn’t clear unread status. {{name}}",
     "couldnTReachAgentWechat": "Couldn't reach the agent-wechat hub. Check the connection and try again.",
@@ -893,6 +906,7 @@
     "unsupportedQuoteSendKind": "This message kind cannot carry a reply.",
     "noLongerGroupCachedHistory": "You are no longer in this group. Cached history is still available.",
     "oneTheseContactsCannotAdded": "One of these contacts cannot be added to an ordinary group.",
+    "profileBusy": "This profile is busy right now. Try again in a moment.",
     "profileConfirmationDoesNotMatch": "The profile confirmation does not match.",
     "profileHasOperationProgressWait": "This profile has an operation in progress. Wait for it to finish, then try again.",
     "quotedMessageChangedSelectAgain": "The quoted message changed. Select it again.",
@@ -901,6 +915,8 @@
     "refreshGroupSMembersBefore": "Refresh the group’s members before sending mentions.",
     "selectMessageWantReplyAgain": "Select the message you want to reply to again.",
     "sendKeyAlreadyUse": "This send key is already in use.",
+    "sendNotReceivedTryAgain": "Not received by the hub. You can try again.",
+    "sendReceiptExpired": "This send’s status is no longer available on the hub.",
     "contactCardNotFound": "That contact couldn’t be found on WeChat.",
     "contactCardUnsupported": "That contact can’t be shared as a contact card.",
     "contactCardInvalid": "This contact card request isn’t valid.",
@@ -1573,8 +1589,8 @@
     "previewNotSentBadge": "Preview only · not sent until connected",
     "cancel": "Cancel",
     "cancelCall": "Cancel",
-    "capWarningDescription": "WeChat calls end automatically at 20 minutes. Save or wrap up within 90 seconds.",
-    "capWarningTitle": "Approaching the 20-minute call limit",
+    "capWarningDescription": "Calls end automatically at 24 hours. Wrap up within 5 minutes.",
+    "capWarningTitle": "Approaching the 24-hour call limit",
     "close": "Close",
     "closeChat": "Close chat",
     "decline": "Decline",
