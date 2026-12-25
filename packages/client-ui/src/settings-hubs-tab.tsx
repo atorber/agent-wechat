@@ -31,6 +31,25 @@ function hubStatusLabel({
   return t("main.connecting");
 }
 
+/** Badge for a local hub that is saved but not the selected connection. */
+function backgroundLocalHubLabel(localStatus: LocalHubStatus): string {
+  switch (localStatus.state) {
+    case "running":
+      return t("settings.runningInBackground");
+    case "starting":
+      return t("desktopUi.localHubStarting");
+    case "crashed":
+      return t("desktopUi.localHubCrashed");
+    case "failed":
+      return t("desktopUi.localHubFailed");
+    case "official_conflict":
+      return t("desktopUi.localHubPaused");
+    case "idle":
+    case "stopped":
+      return t("desktopUi.localHubStopped");
+  }
+}
+
 /** Hubs settings tab: hub switching, inline remote-hub connect form, and separated local daemon controls. */
 export function SettingsHubsTab({
   connection,
@@ -126,7 +145,7 @@ export function SettingsHubsTab({
                 ? statusLabel
                 : item.local
                   ? t("settings.localHubBadge", {
-                      status: localStatus.state === "running" ? t("settings.runningInBackground") : t("desktopUi.localHubStopped"),
+                      status: backgroundLocalHubLabel(localStatus),
                     })
                   : null;
               const okBadge = isActive && state.connected && (!item.local || localStatus.state === "running");

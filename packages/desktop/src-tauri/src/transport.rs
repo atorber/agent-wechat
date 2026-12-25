@@ -267,6 +267,26 @@ pub async fn http_ack(state: State<'_, Desktop>, id: String) -> Result<(), Strin
     }
     Ok(())
 }
+impl Desktop {
+    /// Drop transfers left behind by a previous page. A WebView reload starts
+    /// a new JavaScript context, so the uploads and response streams of the
+    /// old page can never be continued or acknowledged again. Without this
+    /// they would fill the upload and request tables for good.
+    pub async fn reset_transfers(&self) {
+        let controls: Vec<_> = self
+            .requests
+            .lock()
+            .await
+            .values()
+            .map(|control| control.cancel.clone())
+            .collect();
+        for cancel in controls {
+            cancel.cancel();
+        }
+        self.requests.lock().await.clear();
+        self.uploads.lock().await.clear();
+    }
+}
 #[tauri::command]
 pub async fn http_request(
     state: State<'_, Desktop>,
@@ -797,5 +817,43 @@ mod tests {
         ] {
             assert!(request_path(value).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_page_drops_its_uploads_and_cancels_response_streams() {
+        let directory = tempfile::tempdir().unwrap();
+        let desktop = crate::Desktop::new(
+            None,
+            crate::config::Config::default(),
+            directory.path().join("desktop.json"),
+            directory.path().join("hub"),
+            directory.path().to_owned(),
+        );
+        let temp = wechat_platform::private_tempfile_in(directory.path(), ".upload-").unwrap();
+        let upload_path = temp.path().to_path_buf();
+        let file = tokio::fs::File::from_std(temp.as_file().try_clone().unwrap());
+        desktop.uploads.lock().await.insert(
+            UPLOAD_ID.into(),
+            Upload {
+                temp,
+                file,
+                length: 0,
+            },
+        );
+        let cancel = CancellationToken::new();
+        desktop.requests.lock().await.insert(
+            UPLOAD_ID.into(),
+            Control {
+                cancel: cancel.clone(),
+                credits: Arc::new(tokio::sync::Semaphore::new(1)),
+            },
+        );
+
+        desktop.reset_transfers().await;
+
+        assert!(desktop.uploads.lock().await.is_empty());
+        assert!(desktop.requests.lock().await.is_empty());
+        assert!(cancel.is_cancelled());
+        assert!(!upload_path.exists());
     }
 }

@@ -652,3 +652,45 @@ async fn local_hub_resumes_without_changing_the_selected_remote_connection() {
     desktop.stop().await.unwrap();
     credentials::remove(&installation, "local").unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_config_reapplies_a_change_saved_while_it_was_writing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let desktop = fixture(temporary.path(), Config::default());
+    let other = desktop.clone();
+    let (saved, receiver) = std::sync::mpsc::channel();
+    let mut receiver = Some(receiver);
+    desktop
+        .change_config(|config| {
+            if let Some(receiver) = receiver.take() {
+                let other = other.clone();
+                let saved = saved.clone();
+                tokio::spawn(async move {
+                    let mut inner = other.inner.lock().await;
+                    inner.config.language = Some("zh-CN".into());
+                    inner.config.save(&other.config_file).unwrap();
+                    saved.send(()).unwrap();
+                });
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            config.webhook_url = Some("https://hooks.example/wechat".into());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let inner = desktop.inner.lock().await;
+    assert_eq!(inner.config.language.as_deref(), Some("zh-CN"));
+    assert_eq!(
+        inner.config.webhook_url.as_deref(),
+        Some("https://hooks.example/wechat")
+    );
+    drop(inner);
+    let loaded = Config::load(&desktop.config_file).unwrap();
+    assert_eq!(loaded.language.as_deref(), Some("zh-CN"));
+    assert_eq!(
+        loaded.webhook_url.as_deref(),
+        Some("https://hooks.example/wechat")
+    );
+}

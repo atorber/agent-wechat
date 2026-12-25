@@ -146,7 +146,6 @@ pub(crate) enum MacPayload {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
-    cursor: String,
     seen: VecDeque<String>,
 }
 impl Ledger {
@@ -165,7 +164,7 @@ impl Ledger {
         );
         Ok(ledger)
     }
-    fn claim(&mut self, path: &Path, id: &str, cursor: &str) -> Result<bool> {
+    fn claim(&mut self, path: &Path, id: &str) -> Result<bool> {
         if self.seen.iter().any(|prior| prior == id) {
             return Ok(false);
         }
@@ -174,7 +173,6 @@ impl Ledger {
         while self.seen.len() > 200 {
             self.seen.pop_front();
         }
-        self.cursor = cursor.into();
         // Claim before calling the OS: an uncertain result must not duplicate an
         // alert. Only IDs are saved here, never content or access keys.
         config::private_write(path, &serde_json::to_vec(self)?)?;
@@ -887,15 +885,18 @@ async fn alert(
         message_id: Some(id.into()),
     };
     let desktop = app.state::<Desktop>();
-    let inner = desktop.inner.lock().await;
-    if !inner.config.notifications_for(&target.server_id, account)
-        || inner
-            .active
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(active, current))
-    {
-        return Ok(());
-    }
+    let sound_enabled = {
+        let inner = desktop.inner.lock().await;
+        if !inner.config.notifications_for(&target.server_id, account)
+            || inner
+                .active
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(active, current))
+        {
+            return Ok(());
+        }
+        inner.config.notification_sound_enabled
+    };
     let window = app.get_webview_window("main");
     let reading = window.is_some_and(|window| {
         window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false)
@@ -908,7 +909,7 @@ async fn alert(
     ) {
         return Ok(());
     }
-    if !ledger.claim(path, id, field(event, "cursor")?)? {
+    if !ledger.claim(path, id)? {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -916,13 +917,11 @@ async fn alert(
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let enabled = inner.config.notification_sound_enabled;
     let sound = sound_due(
         &mut *desktop.notifications.last_sound.lock().await,
-        enabled,
+        sound_enabled,
         Instant::now(),
     );
-    drop(inner);
     let server_id = message["serverId"]
         .as_str()
         .filter(|id| !id.is_empty())

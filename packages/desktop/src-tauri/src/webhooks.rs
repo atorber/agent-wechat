@@ -354,26 +354,25 @@ pub async fn webhook_settings(
     enabled: Option<bool>,
     url: Option<String>,
 ) -> Result<Value, String> {
-    let mut inner = state.inner.lock().await;
     if enabled.is_some() || url.is_some() {
-        let mut config = inner.config.clone();
-        if let Some(enabled) = enabled {
-            config.webhook_enabled = enabled;
-        }
-        if let Some(url) = url {
-            let trimmed = url.trim().to_owned();
-            config.webhook_url = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-        }
-        config.validate().map_err(|error| error.to_string())?;
-        config
-            .save(&state.config_file)
-            .map_err(|_| "Cannot save webhook settings")?;
-        inner.config = config;
+        let url = url.map(|url| {
+            let trimmed = url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        state
+            .change_config(|config| {
+                if let Some(enabled) = enabled {
+                    config.webhook_enabled = enabled;
+                }
+                if let Some(url) = &url {
+                    config.webhook_url = url.clone();
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| error.to_string())?;
     }
+    let inner = state.inner.lock().await;
     Ok(json!({
         "enabled": inner.config.webhook_enabled,
         "url": inner.config.webhook_url,

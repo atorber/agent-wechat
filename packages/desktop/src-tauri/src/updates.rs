@@ -205,14 +205,14 @@ pub async fn updates_preferences(
         .gate
         .try_lock()
         .map_err(|_| "An update operation is already running")?;
-    let mut inner = desktop.inner.lock().await;
-    let mut config = inner.config.clone();
-    config.automatic_updates = preferences.automatic;
-    config.update_prereleases = Some(preferences.prereleases);
-    config
-        .save(&desktop.config_file)
+    desktop
+        .change_config(|config| {
+            config.automatic_updates = preferences.automatic;
+            config.update_prereleases = Some(preferences.prereleases);
+            Ok(())
+        })
+        .await
         .map_err(|e| e.to_string())?;
-    inner.config = config;
     *desktop.updates.pending.lock().await = None;
     publish(&app, Status::default());
     Ok(())

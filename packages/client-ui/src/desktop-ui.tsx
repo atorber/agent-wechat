@@ -30,6 +30,11 @@ export function DesktopWelcome({
     [endpoint, setEndpoint] = useState("http://127.0.0.1:6174"),
     [key, setKey] = useState("");
   const [certificate, setCertificate] = useState("");
+  function switchMode(next: "choose" | "remote" | "settings") {
+    // An error from the previous mode should not follow the user into the next.
+    setError("");
+    setMode(next);
+  }
   const https = endpoint.trim().toLowerCase().startsWith("https://");
   const leftover = mode === "choose" && !!settings?.leftoverHub;
   useEffect(() => {
@@ -84,7 +89,7 @@ export function DesktopWelcome({
   if (mode === "settings")
     return (
       <Welcome simulator={false}>
-        <button className="step-back" type="button" onClick={() => setMode("choose")}>
+        <button className="step-back" type="button" onClick={() => switchMode("choose")}>
           <Icon name="back" /> {t("desktopUi.back")}
         </button>
         <div className="welcome-heading">
@@ -104,7 +109,7 @@ export function DesktopWelcome({
           <button className="continue-button" disabled={busy} onClick={() => void open("desktop_local")}>
             {busy ? t("desktopUi.opening") : t("desktopUi.useDevice")}
           </button>
-          <button className="secondary" disabled={busy} onClick={() => setMode("remote")}>
+          <button className="secondary" disabled={busy} onClick={() => switchMode("remote")}>
             {t("desktopUi.connectAnotherHub")}
           </button>
           {settings?.connections
@@ -115,7 +120,7 @@ export function DesktopWelcome({
                 <small>{connection.endpoint}</small>
               </button>
             ))}
-          <button className="text-button" onClick={() => setMode("settings")}>
+          <button className="text-button" onClick={() => switchMode("settings")}>
             {t("desktopUi.desktopSettings")}
           </button>
         </div>
@@ -158,7 +163,7 @@ export function DesktopWelcome({
             onClick={() => {
               setKey("");
               setCertificate("");
-              setMode("choose");
+              switchMode("choose");
             }}
           >
             {t("desktopUi.back")}
@@ -318,7 +323,7 @@ export function DesktopPreferences({
           {store.revealed && (
             <>
               <input readOnly value={store.revealed} aria-label={t("desktopUi.accessKey")} autoComplete="off" />
-              <button type="button" className="secondary" onClick={() => store.copyKey(credentialId)}>
+              <button type="button" className="secondary" disabled={busy} onClick={() => store.copyKey(credentialId)}>
                 {t("desktopUi.copy")}
               </button>
             </>

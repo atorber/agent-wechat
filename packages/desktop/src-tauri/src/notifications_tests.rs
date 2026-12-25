@@ -231,10 +231,10 @@ fn durable_claims_never_repeat() {
     let temp = wechat_platform::private_tempdir("notifications-").unwrap();
     let path = temp.path().join("state.json");
     let mut ledger = Ledger::default();
-    assert!(ledger.claim(&path, "message", "7").unwrap());
+    assert!(ledger.claim(&path, "message").unwrap());
     assert!(!Ledger::load(&path)
         .unwrap()
-        .claim(&path, "message", "8")
+        .claim(&path, "message")
         .unwrap());
     assert!(wechat_platform::private_path(&path).unwrap());
 }

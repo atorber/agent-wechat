@@ -64,6 +64,10 @@ pub struct Config {
     /// Optional bearer token sent to the configured remote `apps-service`.
     #[serde(default)]
     pub apps_service_token: Option<String>,
+    /// Fields from another build are kept instead of dropped on the next save,
+    /// so opening the app with an older version does not erase newer settings.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 fn enabled() -> bool {
     true
@@ -95,6 +99,7 @@ impl Default for Config {
             keep_local_hub_running: false,
             apps_service_endpoint: None,
             apps_service_token: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -428,6 +433,37 @@ mod tests {
         assert_eq!(
             loaded.webhook_url.as_deref(),
             Some("https://hooks.example/wechat")
+        );
+    }
+    #[test]
+    fn fields_from_another_build_survive_a_load_and_save() {
+        let directory = wechat_platform::private_tempdir("desktop-settings-extra-").unwrap();
+        let path = directory.path().join("desktop.json");
+        Config::default().save(&path).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["futureSetting"] = serde_json::json!({"enabled": true, "level": 2});
+        private_write(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.extra.get("futureSetting"),
+            Some(&serde_json::json!({"enabled": true, "level": 2}))
+        );
+        assert!(!config.extra.contains_key("language"));
+        config.language = Some("zh-CN".into());
+        config.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["futureSetting"],
+            serde_json::json!({"enabled": true, "level": 2})
+        );
+        assert_eq!(saved["language"], "zh-CN");
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(reloaded.language.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            reloaded.extra.get("futureSetting"),
+            Some(&serde_json::json!({"enabled": true, "level": 2}))
         );
     }
 }

@@ -902,6 +902,14 @@ test("Guardrail: ProfileDialog is retired, CLI tool lives in General, settings a
   assert.doesNotMatch(accountSrc, /className="danger-text"/);
   assert.match(notificationsSrc, /<strong>\{t\("accountNotifications\.messageNotifications"\)\}<\/strong>/);
   assert.match(updatesSrc, /<strong>\{t\("desktopUpdates\.appUpdates"\)\}<\/strong>/);
+  assert.match(updatesSrc, /const \[pending, setPending\] = useState\(false\)/);
+  assert.match(updatesSrc, /const busy = pending \|\|/);
+  assert.match(updatesSrc, /if \(pending\) return;/);
+  assert.equal(
+    updatesSrc.match(/<button className="secondary" disabled=\{busy\} onClick=\{install\}>/g)?.length,
+    2,
+    "both update install buttons stay disabled until the command settles",
+  );
 
   for (const src of [generalSrc, hubsSrc, accountSrc]) {
     assert.doesNotMatch(src, /settings-group-scope/, "settings section headers must not render right-hand scope clutter");

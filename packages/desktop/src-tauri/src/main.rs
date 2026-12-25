@@ -1015,9 +1015,29 @@ impl Desktop {
         self.notifications.cancel.cancel();
         Ok(())
     }
+    /// Applies a change to a copy of the settings and saves it. The disk sync
+    /// runs outside `inner`, so a slow write cannot stall every desktop
+    /// command. If another command changed the settings in the meantime, the
+    /// change is applied again to the newer values.
+    async fn change_config(&self, mut change: impl FnMut(&mut Config) -> Result<()>) -> Result<()> {
+        loop {
+            let (mut next, unchanged) = {
+                let inner = self.inner.lock().await;
+                (inner.config.clone(), serde_json::to_vec(&inner.config)?)
+            };
+            change(&mut next)?;
+            next.save(&self.config_file)?;
+            let mut inner = self.inner.lock().await;
+            if serde_json::to_vec(&inner.config)? == unchanged {
+                inner.config = next;
+                return Ok(());
+            }
+        }
+    }
 }
 #[tauri::command]
 async fn desktop_bootstrap(state: State<'_, Desktop>) -> Result<Option<Session>, String> {
+    state.reset_transfers().await;
     state.bootstrap().await.map_err(|error| error.to_string())
 }
 #[tauri::command]
@@ -1337,30 +1357,31 @@ async fn desktop_forget(state: State<'_, Desktop>, id: String) -> Result<(), Str
     if id == "local" {
         return Err("The local hub cannot be removed here; its profiles are preserved".into());
     }
-    let installation_id = {
-        let inner = state.inner.lock().await;
-        inner.config.installation_id.clone()
+    let (installation_id, cleared_active) = {
+        let mut inner = state.inner.lock().await;
+        let mut next = inner.config.clone();
+        next.connections.retain(|value| value.id != id);
+        let cleared_active = next.active.as_ref() == Some(&id);
+        if cleared_active {
+            next.active = None;
+        }
+        // Save before removing the credential: a failed save then leaves the
+        // hub in place with its key, instead of a saved hub whose key is gone.
+        next.save(&state.config_file)
+            .map_err(|error| error.to_string())?;
+        let installation_id = next.installation_id.clone();
+        inner.config = next;
+        if cleared_active {
+            media_stream::MediaStreamState::replace_active(&mut inner.active, None);
+        }
+        (installation_id, cleared_active)
     };
-    // Touch the keyring outside the state lock: it can block on an OS prompt,
-    // which must not pause every other desktop operation.
-    credentials::remove(&installation_id, &id).map_err(|error| error.to_string())?;
-    let mut inner = state.inner.lock().await;
-    inner.config.connections.retain(|value| value.id != id);
-    let mut cleared_active = false;
-    if inner.config.active.as_ref() == Some(&id) {
-        inner.config.active = None;
-        media_stream::MediaStreamState::replace_active(&mut inner.active, None);
-        cleared_active = true;
-    }
-    let saved = inner
-        .config
-        .save(&state.config_file)
-        .map_err(|error| error.to_string());
-    drop(inner);
     if cleared_active {
         state.calls.shutdown_all().await;
     }
-    saved
+    // Touch the keyring outside the state lock: it can block on an OS prompt,
+    // which must not pause every other desktop operation.
+    credentials::remove(&installation_id, &id).map_err(|error| error.to_string())
 }
 #[tauri::command]
 fn desktop_quit(app: tauri::AppHandle) {

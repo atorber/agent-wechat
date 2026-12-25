@@ -611,3 +611,69 @@ fn test_port_allocator_wraps_skips_busy_and_never_repeats_ports() {
     allocator.next_offset = 0;
     assert_eq!(allocator.reserve_with(|_| true), TEST_PORT_START + 2);
 }
+
+#[test]
+fn incomplete_tls_pair_is_completed_from_the_saved_key() {
+    let directory = wechat_platform::private_tempdir("desktop-tls-").unwrap();
+    let data = directory.path();
+    let (cert, key) = tls_files(data).unwrap();
+    let certificate = std::fs::read(&cert).unwrap();
+    let private_key = std::fs::read(&key).unwrap();
+    assert!(certificate.starts_with(b"-----BEGIN CERTIFICATE-----"));
+    assert!(private_key.starts_with(b"-----BEGIN PRIVATE KEY-----"));
+    // A complete pair is reused byte for byte.
+    assert_eq!(tls_files(data).unwrap(), (cert.clone(), key.clone()));
+    assert_eq!(std::fs::read(&key).unwrap(), private_key);
+    assert_eq!(std::fs::read(&cert).unwrap(), certificate);
+
+    // A start that died after the key was written must not need manual cleanup:
+    // the next start issues the certificate from that same key.
+    std::fs::remove_file(&cert).unwrap();
+    let (completed_cert, completed_key) = tls_files(data).unwrap();
+    assert_eq!(completed_cert, cert);
+    assert_eq!(completed_key, key);
+    assert_eq!(std::fs::read(&key).unwrap(), private_key);
+    let completed = std::fs::read(&cert).unwrap();
+    assert!(!completed.is_empty());
+    assert_ne!(completed, certificate);
+
+    // The reverse half was never produced by this code: keep preserving it.
+    std::fs::remove_file(&key).unwrap();
+    let error = tls_files(data).unwrap_err().to_string();
+    assert!(error.contains("incomplete"), "{error}");
+    assert_eq!(std::fs::read(&cert).unwrap(), completed);
+    assert!(!key.exists());
+}
+
+#[test]
+fn a_pair_generated_by_one_start_is_the_pair_another_start_observes() {
+    let directory = wechat_platform::private_tempdir("desktop-tls-race-").unwrap();
+    let data = std::sync::Arc::new(directory.path().to_owned());
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let data = data.clone();
+            std::thread::spawn(move || tls_files(&data).unwrap())
+        })
+        .collect();
+    let pairs: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    for pair in &pairs {
+        assert_eq!(*pair, pairs[0]);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&pairs[0].0)
+            .unwrap()
+            .matches("BEGIN CERTIFICATE")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pairs[0].1)
+            .unwrap()
+            .matches("BEGIN PRIVATE KEY")
+            .count(),
+        1
+    );
+}

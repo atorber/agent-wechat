@@ -18,6 +18,7 @@ export function DesktopUpdates({ notice = false }: { notice?: boolean }) {
   const [settings, setSettings] = useState<UpdateSettings | null>(null);
   const [error, setError] = useState("");
   const [dismissed, setDismissed] = useState("");
+  const [pending, setPending] = useState(false);
   const refresh = async () => setSettings(await desktopInvoke<UpdateSettings>("updates_status"));
   useEffect(() => {
     void refresh().catch(() => {});
@@ -31,7 +32,9 @@ export function DesktopUpdates({ notice = false }: { notice?: boolean }) {
   }, [notice]);
   if (!settings) return null;
   const { status } = settings;
-  const busy = ["checking", "downloading", "installing"].includes(status.phase);
+  // A command is in flight before the next status poll reflects it; keep every
+  // control disabled until it settles so a second click cannot race the first.
+  const busy = pending || ["checking", "downloading", "installing"].includes(status.phase);
   const available = status.phase === "available";
   const description =
     status.phase === "checking"
@@ -46,6 +49,8 @@ export function DesktopUpdates({ notice = false }: { notice?: boolean }) {
               ? t("desktopUpdates.reUpDate")
               : t("desktopUpdates.version", { currentVersion: settings.currentVersion });
   async function action(command: string, args?: Record<string, unknown>) {
+    if (pending) return;
+    setPending(true);
     setError("");
     try {
       await desktopInvoke(command, args);
@@ -53,6 +58,7 @@ export function DesktopUpdates({ notice = false }: { notice?: boolean }) {
       setError(typeof e === "string" ? e : t("desktopUpdates.couldNotCompleteUpdate"));
     }
     await refresh().catch(() => {});
+    setPending(false);
   }
   const install = () => void action("updates_install");
   if (notice) {
@@ -125,7 +131,7 @@ export function DesktopUpdates({ notice = false }: { notice?: boolean }) {
           <span>
             <small>{t("desktopUpdates.appLocalHubWillRestart")}</small>
           </span>
-          <button className="secondary" onClick={install}>
+          <button className="secondary" disabled={busy} onClick={install}>
             {t("desktopUpdates.installRestart")}
           </button>
         </div>

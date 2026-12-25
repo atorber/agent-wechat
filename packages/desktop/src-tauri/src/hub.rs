@@ -703,21 +703,48 @@ pub fn fresh_key() -> Zeroizing<String> {
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     Zeroizing::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
-pub fn tls_files(data: &Path) -> Result<(PathBuf, PathBuf)> {
-    let cert = data.join("network/certificate.pem");
-    let key = data.join("network/private-key.pem");
-    if cert.exists() && key.exists() {
-        return Ok((cert, key));
-    }
-    if cert.exists() || key.exists() {
-        bail!("The network certificate is incomplete; existing files were preserved");
-    }
+
+/// Serializes certificate generation so two starts cannot write halves of
+/// different pairs.
+static TLS_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tls_names() -> Result<Vec<String>> {
     let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     names.extend(
         wechat_platform::local_ipv4_addresses()?
             .iter()
             .map(ToString::to_string),
     );
+    Ok(names)
+}
+
+pub fn tls_files(data: &Path) -> Result<(PathBuf, PathBuf)> {
+    let cert = data.join("network/certificate.pem");
+    let key = data.join("network/private-key.pem");
+    let _guard = TLS_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match (cert.exists(), key.exists()) {
+        (true, true) => return Ok((cert, key)),
+        (true, false) => {
+            bail!("The network certificate is incomplete; existing files were preserved")
+        }
+        (false, true) => {
+            // A start that stopped between the two writes left the key behind.
+            // Issue the certificate from that key so the next start can proceed.
+            let pem = std::fs::read_to_string(&key)
+                .context("Cannot read the saved network private key")?;
+            let signing_key = rcgen::KeyPair::from_pem(&pem).context(
+                "The saved network private key is unreadable; existing files were preserved",
+            )?;
+            let certificate =
+                rcgen::CertificateParams::new(tls_names()?)?.self_signed(&signing_key)?;
+            config::private_write(&cert, certificate.pem().as_bytes())?;
+            return Ok((cert, key));
+        }
+        (false, false) => {}
+    }
+    let names = tls_names()?;
     let rcgen::CertifiedKey {
         cert: certificate,
         signing_key,
