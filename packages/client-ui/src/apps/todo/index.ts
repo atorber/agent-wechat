@@ -7,8 +7,8 @@ import type { AppDefinition, WorkplaceAppProps } from "../types.ts";
 import { TodoPanel } from "./todo-panel.tsx";
 import { todoStore } from "./todo-store.ts";
 
-function TodoWorkplaceEntry({ serverId, accountId, client, resolveThreadName, onBack, onOpenChat }: WorkplaceAppProps) {
-  return createElement(WorkplaceTodoView, { serverId, accountId, client, resolveThreadName, onBack, onOpenChat });
+function TodoWorkplaceEntry({ serverId, accountId, client, resolveThreadName, onBack, onOpenChat, onJumpToMessage }: WorkplaceAppProps) {
+  return createElement(WorkplaceTodoView, { serverId, accountId, client, resolveThreadName, onBack, onOpenChat, onJumpToMessage });
 }
 
 export const todoApp: AppDefinition = {

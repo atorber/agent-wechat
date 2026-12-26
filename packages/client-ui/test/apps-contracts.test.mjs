@@ -51,14 +51,14 @@ test("getAppMessageActions merges legacy messageAction and messageActions", () =
   assert.deepEqual(getAppMessageActions({ ...fakeApp, messageAction: undefined, messageActions: undefined }), []);
 });
 
-test("APP_REGISTRY enables Workplace views via app definitions for todo, report, files and links", () => {
+test("APP_REGISTRY enables Workplace views via app definitions for every workplace app", () => {
   assert.equal(isWorkplaceAppEnabled(getApp("todo")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("report")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("files")), true);
-  assert.equal(isWorkplaceAppEnabled(getApp("assistant")), false);
   assert.equal(isWorkplaceAppEnabled(getApp("links")), true);
-  assert.equal(isWorkplaceAppEnabled(getApp("notes")), false);
-  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 4);
+  assert.equal(isWorkplaceAppEnabled(getApp("notes")), true);
+  assert.equal(isWorkplaceAppEnabled(getApp("assistant")), false);
+  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 5);
 });
 
 test("AppsClient supports PUT requests over browser fetch", async () => {

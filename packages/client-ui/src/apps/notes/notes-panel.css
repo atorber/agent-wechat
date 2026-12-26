@@ -1,0 +1,229 @@
+.notes-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+
+.notes-toolbar {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.notes-new-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.notes-new-btn:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.notes-new-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.notes-inline-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--danger, #d93025);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.notes-retry-btn {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.notes-retry-btn:hover:not(:disabled) {
+  background: var(--surface, #ffffff);
+  border-color: var(--muted);
+}
+
+.notes-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface, #ffffff);
+  flex-shrink: 0;
+}
+
+.notes-editor-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.notes-title-input,
+.notes-tags-input,
+.notes-body-input {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.notes-title-input:focus,
+.notes-tags-input:focus,
+.notes-body-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.notes-title-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  font-weight: 600;
+}
+
+.notes-tags-input {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.notes-body-input {
+  min-height: 96px;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.notes-jump-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.notes-jump-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.notes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.notes-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.notes-list-item:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.notes-list-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+}
+
+.notes-list-pin {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.notes-list-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-list-source {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.dark .notes-new-btn,
+.dark .notes-inline-error,
+.dark .notes-retry-btn,
+.dark .notes-list-item {
+  background: var(--canvas);
+  border-color: var(--line);
+}
+
+.dark .notes-editor {
+  background: var(--surface, #1e1e1e);
+}
+
+.dark .notes-title-input,
+.dark .notes-tags-input,
+.dark .notes-body-input {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notes-list-item {
+    transition: none;
+  }
+}

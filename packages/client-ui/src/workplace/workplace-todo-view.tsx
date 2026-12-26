@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Check, ListTodo, MessageCircleMore, Plus, RefreshCw, Trash2 } from "lucide-react";
 import type { AppsClient } from "../apps/client.ts";
-import type { TodoItem } from "../apps/todo/todo-store.ts";
+import { classifyTodo, type TodoItem } from "../apps/todo/todo-store.ts";
 import { emojiText } from "../emoji-text.ts";
 import { t } from "../i18n.ts";
 import { IconButton } from "../primitives/icon-button.tsx";
 import { Spinner } from "../primitives/spinner.tsx";
+import "./workplace-todo-view.css";
 
 const WORKPLACE_THREAD_ID = "__workplace__";
 
-type TodoFilter = "all" | "pending" | "completed";
+type TodoFilter = "today" | "upcoming" | "overdue" | "pending" | "completed";
+
+const FILTERS: TodoFilter[] = ["today", "upcoming", "overdue", "pending", "completed"];
 
 export type WorkplaceTodoViewProps = {
   serverId: string;
@@ -18,17 +21,49 @@ export type WorkplaceTodoViewProps = {
   resolveThreadName: (threadId: string) => string;
   onBack: () => void;
   onOpenChat: (threadId: string) => void;
+  onJumpToMessage: (threadId: string, messageId: string) => void;
 };
 
-/** Full-page Workplace Todo view listing todos across all chats plus standalone Workplace todos. */
-export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadName, onBack, onOpenChat }: WorkplaceTodoViewProps) {
+function filterLabel(filter: TodoFilter): string {
+  switch (filter) {
+    case "today":
+      return t("todos.bucketToday");
+    case "upcoming":
+      return t("todos.bucketUpcoming");
+    case "overdue":
+      return t("todos.bucketOverdue");
+    case "pending":
+      return t("todos.bucketPending");
+    case "completed":
+      return t("todos.bucketCompleted");
+  }
+}
+
+function dueText(ms: number, now: number): string {
+  const since = new Date(now);
+  const startOfToday = new Date(since.getFullYear(), since.getMonth(), since.getDate()).getTime();
+  const endOfToday = startOfToday + 86_400_000 - 1;
+  if (ms < startOfToday) return t("todos.bucketOverdue");
+  if (ms <= endOfToday) return t("todos.bucketToday");
+  return new Date(ms).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+}
+
+function priorityLabel(item: TodoItem): string | null {
+  if (item.priority === "high") return t("todos.priorityHigh");
+  if (item.priority === "low") return t("todos.priorityLow");
+  return null;
+}
+
+/** Full-page Workplace Todo view with smart due-date buckets and source jumps. */
+export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadName, onBack, onOpenChat, onJumpToMessage }: WorkplaceTodoViewProps) {
   const [items, setItems] = useState<TodoItem[]>([]);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<TodoFilter>("all");
+  const [filter, setFilter] = useState<TodoFilter>("today");
   const [draft, setDraft] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const now = Date.now();
 
   const load = useCallback(async () => {
     setStatus((prev) => (prev === "ready" ? prev : "loading"));
@@ -48,9 +83,12 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
     void load();
   }, [load]);
 
-  const pendingCount = items.filter((item) => !item.completed).length;
-  const completedCount = items.length - pendingCount;
-  const visibleItems = filter === "pending" ? items.filter((item) => !item.completed) : filter === "completed" ? items.filter((item) => item.completed) : items;
+  const countFor = (candidate: TodoFilter): number => {
+    if (candidate === "pending") return items.filter((item) => !item.completed).length;
+    return items.filter((item) => classifyTodo(item, now) === candidate).length;
+  };
+
+  const visibleItems = filter === "pending" ? items.filter((item) => !item.completed) : items.filter((item) => classifyTodo(item, now) === filter);
 
   const submitDraft = () => {
     const trimmed = draft.trim();
@@ -111,6 +149,14 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
     });
   };
 
+  const jumpToSource = (item: TodoItem) => {
+    if (item.sourceMessageId) {
+      onJumpToMessage(item.threadId, item.sourceMessageId);
+    } else {
+      onOpenChat(item.threadId);
+    }
+  };
+
   return (
     <section className="workplace-todo" aria-label={t("sidePanel.apps.todos.label")}>
       <div className="workplace-todo-header">
@@ -158,33 +204,18 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
       </form>
 
       <div className="workplace-todo-filters" role="tablist" aria-label={t("workplace.todoFiltersLabel")}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={filter === "all"}
-          className={`workplace-filter-pill${filter === "all" ? " active" : ""}`}
-          onClick={() => setFilter("all")}
-        >
-          {t("workplace.filterAll", { count: items.length })}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={filter === "pending"}
-          className={`workplace-filter-pill${filter === "pending" ? " active" : ""}`}
-          onClick={() => setFilter("pending")}
-        >
-          {t("todos.pendingCount", { count: pendingCount })}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={filter === "completed"}
-          className={`workplace-filter-pill${filter === "completed" ? " active" : ""}`}
-          onClick={() => setFilter("completed")}
-        >
-          {t("todos.completedCount", { count: completedCount })}
-        </button>
+        {FILTERS.map((candidate) => (
+          <button
+            key={candidate}
+            type="button"
+            role="tab"
+            aria-selected={filter === candidate}
+            className={`workplace-filter-pill${filter === candidate ? " active" : ""}`}
+            onClick={() => setFilter(candidate)}
+          >
+            {filterLabel(candidate)} ({countFor(candidate)})
+          </button>
+        ))}
       </div>
 
       {actionError && (
@@ -223,6 +254,7 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
           {visibleItems.map((item) => {
             const isStandalone = item.threadId === WORKPLACE_THREAD_ID;
             const threadLabel = isStandalone ? t("workplace.title") : resolveThreadName(item.threadId);
+            const badge = priorityLabel(item);
             return (
               <li key={item.id} className={`workplace-todo-row${item.completed ? " completed" : ""}`}>
                 <label className="todo-checkbox-wrap">
@@ -243,11 +275,15 @@ export function WorkplaceTodoView({ serverId, accountId, client, resolveThreadNa
                     {isStandalone ? (
                       <span className="workplace-origin-tag">{threadLabel}</span>
                     ) : (
-                      <button type="button" className="workplace-origin-link" onClick={() => onOpenChat(item.threadId)}>
+                      <button type="button" className="workplace-origin-link" onClick={() => jumpToSource(item)}>
                         <MessageCircleMore size={12} strokeWidth={1.8} aria-hidden="true" />
                         <span>{emojiText(threadLabel)}</span>
                       </button>
                     )}
+                    {!item.completed && item.dueAt != null && (
+                      <span className={`workplace-todo-due${classifyTodo(item, now) === "overdue" ? " overdue" : ""}`}>{dueText(item.dueAt, now)}</span>
+                    )}
+                    {badge && <span className={`workplace-todo-priority p-${item.priority}`}>{badge}</span>}
                     {item.sourceSenderName && (
                       <span className="workplace-sender-meta">{t("todos.fromSender", { name: emojiText(item.sourceSenderName) })}</span>
                     )}
