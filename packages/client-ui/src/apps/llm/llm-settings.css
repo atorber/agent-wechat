@@ -1,0 +1,762 @@
+/* AI Models settings tab: provider presets, saved BYOK cards, default selectors, and the advanced DSH switch. */
+.llm-settings {
+  --llm-green: #2f9e64;
+  --llm-green-ink: #217a4b;
+  --llm-red: #b34132;
+  --llm-red-ink: #b34132;
+}
+
+.dark .llm-settings {
+  --llm-green: #5fc68b;
+  --llm-green-ink: #8fe0af;
+  --llm-red: #e06554;
+  --llm-red-ink: #e58c7c;
+}
+
+.llm-settings .settings-pane-head p {
+  max-width: 54ch;
+}
+
+.llm-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 160px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.llm-group-hint {
+  margin: -2px 2px 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.llm-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.llm-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 11px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  text-align: left;
+  color: var(--ink);
+  transition:
+    border-color 0.12s,
+    background 0.12s,
+    box-shadow 0.12s;
+}
+
+.llm-preset-card:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 38%, var(--surface));
+}
+
+.llm-preset-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.llm-preset-card.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.dark .llm-preset-card:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
+}
+
+.dark .llm-preset-card.is-selected {
+  background: color-mix(in srgb, var(--accent-soft) 76%, var(--surface));
+}
+
+.llm-preset-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.llm-preset-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  width: 100%;
+}
+
+.llm-preset-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
+.llm-preset-title strong {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-preset-title svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.llm-preset-card:hover:not(:disabled) .llm-preset-title svg,
+.llm-preset-card.is-selected .llm-preset-title svg {
+  color: var(--accent-ink);
+}
+
+.llm-preset-meta {
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-preset-models {
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-form-panel {
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  border-radius: 14px;
+  padding: 16px;
+  background: color-mix(in srgb, var(--accent-soft) 22%, var(--surface));
+}
+
+.dark .llm-form-panel {
+  background: color-mix(in srgb, var(--accent-soft) 34%, var(--surface));
+}
+
+.llm-provider-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.llm-provider-form-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.llm-provider-form-head > div {
+  min-width: 0;
+}
+
+.llm-provider-form-head h4 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.llm-provider-form-head p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.llm-provider-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.llm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--ink);
+}
+
+.llm-field--wide {
+  grid-column: 1 / -1;
+}
+
+.llm-field > span {
+  line-height: 1.3;
+}
+
+.llm-field small {
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.llm-settings .llm-input,
+.llm-settings .llm-select {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.llm-settings .llm-input::placeholder {
+  color: color-mix(in srgb, var(--muted) 78%, transparent);
+}
+
+.llm-settings .llm-input:focus,
+.llm-settings .llm-select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.llm-settings .llm-input:disabled,
+.llm-settings .llm-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  background: var(--canvas);
+}
+
+.dark .llm-settings .llm-input,
+.dark .llm-settings .llm-select {
+  background: var(--canvas);
+}
+
+.llm-key-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.llm-key-input-wrap > svg {
+  position: absolute;
+  left: 10px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.llm-key-input-wrap .llm-key-input {
+  padding-left: 31px;
+  padding-right: 40px;
+}
+
+.llm-settings .llm-icon-btn {
+  position: absolute;
+  right: 3px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted);
+}
+
+.llm-settings .llm-icon-btn:hover:not(:disabled) {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.llm-disclosure-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 4px 6px;
+  margin-left: -6px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--accent-ink);
+}
+
+.llm-disclosure-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.llm-advanced-config {
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.llm-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  background: var(--canvas);
+}
+
+.llm-notice--ok {
+  border-color: color-mix(in srgb, var(--llm-green) 36%, var(--line));
+  background: color-mix(in srgb, var(--llm-green) 11%, var(--surface));
+  color: var(--llm-green-ink);
+}
+
+.llm-notice--error {
+  border-color: color-mix(in srgb, var(--llm-red) 34%, var(--line));
+  background: color-mix(in srgb, var(--llm-red) 8%, var(--surface));
+  color: var(--llm-red-ink);
+}
+
+.dark .llm-notice--ok {
+  background: color-mix(in srgb, var(--llm-green) 15%, var(--surface));
+  color: var(--llm-green-ink);
+}
+
+.dark .llm-notice--error {
+  background: color-mix(in srgb, var(--llm-red) 15%, var(--surface));
+  color: var(--llm-red-ink);
+}
+
+.llm-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.llm-empty-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+}
+
+.llm-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  flex-shrink: 0;
+}
+
+.llm-empty-card strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.llm-empty-card p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.llm-empty-note {
+  margin: 0;
+  padding: 14px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.llm-provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.llm-provider-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  min-width: 0;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease;
+}
+
+.llm-provider-card:hover {
+  border-color: color-mix(in srgb, var(--ink) 16%, var(--line));
+}
+
+.dark .llm-provider-card:hover {
+  border-color: color-mix(in srgb, var(--ink) 22%, var(--line));
+}
+
+.llm-provider-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.llm-provider-card-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.llm-provider-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.llm-provider-card-title {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.llm-provider-card-title strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-provider-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.llm-provider-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.llm-settings .llm-danger-link {
+  color: var(--llm-red-ink);
+}
+
+.llm-settings .llm-danger-link:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--llm-red) 10%, transparent);
+  color: var(--llm-red-ink);
+}
+
+.llm-provider-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 14px;
+  margin: 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+
+.llm-provider-meta > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.llm-provider-meta dt {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.llm-provider-meta dd {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-defaults-card {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 16px;
+}
+
+.llm-default-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.llm-default-row:last-child {
+  border-bottom: 0;
+}
+
+.llm-default-row label {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.llm-settings .llm-default-row .llm-select,
+.llm-settings .llm-default-row .llm-input {
+  flex: 0 1 240px;
+  width: 240px;
+  max-width: 100%;
+  height: 32px;
+}
+
+.llm-advanced-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 2px;
+  text-align: left;
+}
+
+.llm-advanced-toggle:hover:not(:disabled) {
+  color: var(--accent-ink);
+}
+
+.llm-advanced-toggle > svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.llm-advanced-summary {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.llm-advanced-card {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 16px;
+}
+
+.llm-agent-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.llm-agent-switch-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.llm-agent-switch-copy strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.llm-agent-switch-copy small {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.llm-dsh-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 0;
+}
+
+.llm-dsh-status-icon {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.llm-dsh-status.is-detected .llm-dsh-status-icon {
+  background: color-mix(in srgb, var(--llm-green) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--llm-green) 30%, var(--line));
+  color: var(--llm-green-ink);
+}
+
+.llm-dsh-status-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.llm-dsh-status-copy strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.llm-dsh-status-copy small {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.llm-dsh-path {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.llm-dsh-path code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+/* Settings dialog button geometry overrides: feature CSS is imported before style/onboarding. */
+.settings-dialog .llm-settings .llm-icon-btn {
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+}
+
+.settings-dialog .llm-settings .llm-disclosure-btn {
+  height: auto;
+  padding: 4px 6px;
+  border-radius: 7px;
+}
+
+.settings-dialog .llm-settings .llm-advanced-toggle {
+  height: auto;
+  padding: 3px 2px;
+}
+
+.settings-dialog .llm-settings .llm-preset-card {
+  height: auto;
+  color: var(--ink);
+  white-space: normal;
+}
+
+.settings-dialog .llm-settings .primary:hover:not(:disabled),
+.settings-dialog .llm-settings .primary:focus-visible {
+  background: var(--accent-hover);
+  color: #fff;
+}
+
+.settings-dialog .llm-settings .secondary:hover:not(:disabled) {
+  background: var(--canvas);
+}
+
+.dark .settings-dialog .llm-settings .secondary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 8%, var(--canvas));
+}
+
+.dark .settings-dialog .llm-settings .primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+@media (max-width: 720px) {
+  .llm-preset-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .llm-provider-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .llm-provider-meta {
+    grid-template-columns: 1fr;
+  }
+
+  .llm-default-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .llm-settings .llm-default-row .llm-select,
+  .llm-settings .llm-default-row .llm-input {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .llm-preset-card,
+  .llm-provider-card {
+    transition: none;
+  }
+}

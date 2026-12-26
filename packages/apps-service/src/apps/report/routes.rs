@@ -12,9 +12,14 @@ use super::{
 };
 use crate::{
     apps::assistant::{
-        config::resolve_runtime_config, protocol::AssistantAvailability, store as assistant_store,
+        config::{has_usable_dsh, resolve_dsh_home},
+        protocol::AssistantAvailability,
+        store as assistant_store,
     },
-    core::error::ApiError,
+    core::{
+        error::ApiError,
+        llm::{service::engine_status, store as llm_store, ActiveEngine},
+    },
 };
 use axum::{
     body::Bytes,
@@ -92,10 +97,38 @@ impl Drop for RunningGuard {
     }
 }
 
-/// `GET /status`: whether the DSH runtime a report needs is available.
+/// `GET /status`: whether the effective engine can generate a report.
+///
+/// With BYOK active and no usable provider the answer is `unconfigured`. DSH
+/// mode reports `ready` or `dsh_missing`, which existing clients understand.
+/// Routers without the `llm` module keep the legacy DSH answer.
 pub(super) async fn status(State(state): State<ReportState>) -> Result<Json<Value>, ApiError> {
+    let has_llm = llm_store::tables_exist(&state.ctx.db).await?;
+    if !has_llm {
+        return legacy_status(&state).await;
+    }
     let settings = assistant_store::load_settings(&state.ctx.db).await?;
-    let cfg = resolve_runtime_config(
+    let dsh_home = resolve_dsh_home(&state.supervisor.options);
+    let dsh_available = has_usable_dsh(
+        &state.supervisor.options,
+        settings.dsh_path.as_deref(),
+        &dsh_home,
+    );
+    let resolved = engine_status(&state.ctx.db, dsh_available).await?;
+    let availability = match (resolved.engine, resolved.availability) {
+        (_, "ready") => AssistantAvailability::Ready,
+        (ActiveEngine::Dsh, _) => AssistantAvailability::DshMissing,
+        (ActiveEngine::Byok, _) => AssistantAvailability::Unconfigured,
+    };
+    Ok(Json(json!({
+        "availability": availability,
+        "engine": resolved.engine,
+    })))
+}
+
+async fn legacy_status(state: &ReportState) -> Result<Json<Value>, ApiError> {
+    let settings = assistant_store::load_settings(&state.ctx.db).await?;
+    let cfg = crate::apps::assistant::config::resolve_runtime_config(
         &state.ctx.data_dir,
         &state.supervisor.options,
         settings.dsh_path.as_deref(),

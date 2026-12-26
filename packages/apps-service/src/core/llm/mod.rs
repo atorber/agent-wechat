@@ -1,13 +1,28 @@
 //! Shared LLM service contract for all apps (assistant, report, links, etc.).
 //!
-//! Track A implements the live BYOK + optional DSH router behind [`LlmService`].
-//! Until then, [`UnconfiguredLlmService`] fails cleanly with `unavailable`, and
-//! [`StubLlmService`] lets downstream apps run unit tests in parallel.
+//! [`LiveLlmService`] resolves the active engine (BYOK by default, `dsh` as an
+//! advanced mode), picks the provider and model of one request and calls it
+//! through the driver of its wire protocol. [`UnconfiguredLlmService`] fails
+//! cleanly with `unavailable`, and [`StubLlmService`] lets apps run unit tests
+//! without a provider.
 
 use crate::core::error::ApiError;
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
 use tokio::sync::mpsc;
+
+pub mod anthropic;
+pub mod catalog;
+pub mod driver;
+pub mod openai_compat;
+pub mod service;
+pub mod store;
+
+pub use driver::{LlmError, LlmErrorCode};
+pub use service::{
+    resolve_engine, EngineInputs, EngineStatus, LiveLlmService, UNCONFIGURED_MESSAGE,
+};
+pub use store::{LlmSettings, ProviderRecord};
 
 /// Boxed `Send` future used for object-safe async trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

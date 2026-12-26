@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { appsClient, type AppsClient } from "./apps/client.ts";
+import { LLMSettingsSection } from "./apps/llm/llm-settings-section.tsx";
 import type { Connection } from "./connection.ts";
 import { desktop, type LocalHubStatus } from "./desktop.ts";
 import { t } from "./i18n.ts";
@@ -16,13 +18,14 @@ import "./settings-dialog.css";
 import "./settings-sections.css";
 import "./settings-access-keys.css";
 
-export type SettingsSection = "general" | "message-push" | "accounts" | "access-keys" | "hubs";
+export type SettingsSection = "general" | "message-push" | "llm" | "accounts" | "access-keys" | "hubs";
 
 const SECTIONS: readonly { id: SettingsSection; icon: IconName; desktopOnly?: boolean }[] = [
   { id: "general", icon: "sliders" },
   { id: "message-push", icon: "send", desktopOnly: true },
   { id: "accounts", icon: "people" },
   { id: "access-keys", icon: "key" },
+  { id: "llm", icon: "sliders" },
   { id: "hubs", icon: "server" },
 ];
 
@@ -36,12 +39,14 @@ function sectionLabel(section: SettingsSection): string {
       return t("main.accounts");
     case "access-keys":
       return t("settings.tabAccessKeys");
+    case "llm":
+      return t("llm.tabLabel");
     case "hubs":
       return t("settings.tabHubs");
   }
 }
 
-/** Unified Settings modal organized into scope-aligned tabs: General, Message push (desktop only), Accounts, Access keys, and Hubs. */
+/** Unified Settings modal organized into scope-aligned tabs: General, Message push (desktop only), Accounts, Access keys, AI Models, and Hubs. */
 export function SettingsDialog({
   connection,
   session,
@@ -65,6 +70,7 @@ export function SettingsDialog({
   initialAccountId,
   supportIssueUrl,
   canPeekChat = false,
+  llmClient,
 }: {
   connection: Connection;
   session: HubSession;
@@ -88,6 +94,7 @@ export function SettingsDialog({
   initialAccountId?: string | null;
   supportIssueUrl: string;
   canPeekChat?: boolean;
+  llmClient?: AppsClient;
 }) {
   const titleId = useId();
   const tabIdPrefix = useId();
@@ -320,6 +327,7 @@ export function SettingsDialog({
               onSecretDismissed={handleSecretDismissed}
             />
           )}
+          {section === "llm" && <LLMSettingsSection client={llmClient ?? appsClient} />}
           {section === "hubs" && (
             <SettingsHubsTab
               connection={connection}

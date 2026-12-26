@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use apps_service::{
     apps::registered_apps,
     build_router_with_runtime,
-    core::{crypto::MasterCipher, db::DbPool, llm::UnconfiguredLlmService},
+    core::{crypto::MasterCipher, db::DbPool, llm::LiveLlmService},
     ServiceRuntimeOptions,
 };
 use clap::Parser;
@@ -140,6 +140,7 @@ async fn main() -> Result<()> {
 
     let db_path = args.data_dir.join("apps.db");
     let db = DbPool::open(&db_path)?;
+    let llm = Arc::new(LiveLlmService::new(db.clone(), cipher.clone()));
     let router = build_router_with_runtime(
         registered_apps(),
         db,
@@ -148,7 +149,7 @@ async fn main() -> Result<()> {
             token,
             cors_origin: args.cors_origin,
             cipher,
-            llm: Arc::new(UnconfiguredLlmService),
+            llm,
         },
     )?;
 

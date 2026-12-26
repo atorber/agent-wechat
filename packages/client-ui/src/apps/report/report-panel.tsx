@@ -42,16 +42,18 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
   const shownReport = selectedDay === today ? todayReport : (threadReports.find((report) => report.day === selectedDay) ?? null);
   const generating = account.generating.includes(reportGenerationKey(threadId, today));
   const busy = collecting || generating;
+  const unconfigured = account.availability === "unconfigured";
   const historyDays = threadReports.filter((report) => report.day !== today).map((report) => report.day);
   const error = actionError ?? account.error;
   const openWorkplace = () => router.push({ name: "workplace-app", server: serverId, account: accountId, app: "report" });
+  const openSettings = () => router.push({ name: "settings", server: serverId, account: accountId });
 
   const generateReport = async () => {
     if (!chatBridge?.collectReportDigest) {
       setActionError(t("report.noBridge"));
       return;
     }
-    if (busy) return;
+    if (busy || unconfigured) return;
     setCollecting(true);
     setActionError(null);
     setStats(null);
@@ -120,7 +122,7 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
             type="button"
             className="report-generate-btn"
             onClick={() => void generateReport()}
-            disabled={busy || (account.status === "error" && account.reports.length === 0)}
+            disabled={busy || unconfigured || (account.status === "error" && account.reports.length === 0)}
           >
             {busy ? (
               <Spinner size="sm" />
@@ -144,6 +146,21 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
           <span className="report-meta">{t("report.pastDay")}</span>
           <button type="button" className="report-link-btn" onClick={() => setSelectedDay(today)}>
             {t("report.backToToday")}
+          </button>
+        </div>
+      )}
+
+      {unconfigured && (
+        <div className="report-setup-notice" role="status">
+          <span className="report-setup-notice-icon" aria-hidden="true">
+            <Sparkles size={15} strokeWidth={1.8} />
+          </span>
+          <span className="report-setup-notice-body">
+            <strong>{t("llm.reportUnconfiguredTitle")}</strong>
+            <small>{t("llm.reportUnconfiguredHint")}</small>
+          </span>
+          <button type="button" className="report-link-btn report-setup-cta" onClick={openSettings}>
+            {t("llm.openSettings")}
           </button>
         </div>
       )}

@@ -1,20 +1,35 @@
 use crate::{
-    apps::assistant::{
-        config::{parse_cordis_patch_yaml, select_default_route, AssistantRuntimeOptions},
-        AssistantApp,
+    apps::{
+        assistant::{
+            config::{parse_cordis_patch_yaml, select_default_route, AssistantRuntimeOptions},
+            runtime::SharedSupervisor,
+            AssistantApp,
+        },
+        llm::LlmApp,
+        report::ReportApp,
     },
-    build_router_with_modules,
-    core::db::DbPool,
+    build_router_with_modules, build_router_with_runtime,
+    core::{
+        crypto::MasterCipher,
+        db::DbPool,
+        llm::{service::UNCONFIGURED_MESSAGE, LiveLlmService},
+    },
+    ServiceRuntimeOptions,
 };
 use axum::{
     body::Body,
+    extract::State,
     http::{header, Method, Request, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Json, Router,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
@@ -523,4 +538,332 @@ async fn stop_terminates_turn_and_next_message_triggers_session_resume() {
         log_text.contains("\"session/resume\""),
         "expected session/resume in log: {log_text}"
     );
+}
+
+const MASTER_KEY: &str = "9f2c4a7be1d30586c74e2ab90d16f3b85a7ce4d20b691f38e5c07a4d2b68e131";
+
+/// Records the chat-completion bodies a mock BYOK provider receives.
+#[derive(Clone, Default)]
+struct MockByok {
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn mock_completion(
+    State(state): State<MockByok>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    state.bodies.lock().unwrap().push(body.clone());
+    if body["stream"] == json!(true) {
+        let prompt = body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or_default();
+        if prompt.contains("SLOW") {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        let frames = [
+            r#"data: {"choices":[{"delta":{"content":"He"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"llo"}}]}"#,
+            "data: [DONE]",
+        ];
+        let body = format!("{}\n\n", frames.join("\n\n"));
+        return ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response();
+    }
+    Json(json!({
+        "model": "mock-model-2026",
+        "choices": [{ "message": { "role": "assistant", "content": "## 日报\n\n今日总结" } }]
+    }))
+    .into_response()
+}
+
+/// A full app router (assistant + report + llm) with encryption enabled and a
+/// mock BYOK provider available at `/v1/chat/completions`.
+async fn byok_app(dir: &TempDir, db: &DbPool, mock: MockByok) -> Router {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(
+        dir.path().join("provider-url"),
+        format!("http://127.0.0.1:{port}/v1"),
+    )
+    .unwrap();
+    let provider = Router::new()
+        .route("/v1/chat/completions", post(mock_completion))
+        .with_state(mock);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, provider).await;
+    });
+    let options = AssistantRuntimeOptions {
+        dsh_bin: Some(dir.path().join("nonexistent-dsh")),
+        dsh_home: Some(dir.path().join("dsh-home")),
+        default_provider: None,
+        default_model: None,
+    };
+    let supervisor = SharedSupervisor::new(options.clone());
+    let cipher = Arc::new(MasterCipher::from_hex(MASTER_KEY).unwrap());
+    let llm = Arc::new(LiveLlmService::new(db.clone(), cipher.clone()));
+    let app = build_router_with_runtime(
+        vec![
+            Box::new(AssistantApp::with_shared_supervisor(supervisor.clone())),
+            Box::new(ReportApp::with_shared_supervisor(supervisor)),
+            Box::new(LlmApp::with_dsh_options(options)),
+        ],
+        db.clone(),
+        ServiceRuntimeOptions {
+            data_dir: dir.path().join("data"),
+            token: None,
+            cors_origin: None,
+            cipher,
+            llm,
+        },
+    )
+    .unwrap();
+    app
+}
+
+#[tokio::test]
+async fn byok_status_unconfigured_cta_and_provider_flow() {
+    let dir = TempDir::new().unwrap();
+    let db = DbPool::open_in_memory().unwrap();
+    let mock = MockByok::default();
+    let app = byok_app(&dir, &db, mock.clone()).await;
+    let provider_url = fs::read_to_string(dir.path().join("provider-url")).unwrap();
+
+    let (status, initial) = send(&app, Method::GET, "/v1/apps/assistant/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["engine"], "byok");
+    assert_eq!(initial["availability"], "unconfigured");
+    assert_eq!(initial["providers"], json!([]));
+    assert_eq!(initial["reason"], UNCONFIGURED_MESSAGE);
+
+    let (status, report_status) = send(&app, Method::GET, "/v1/apps/report/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report_status["engine"], "byok");
+    assert_eq!(report_status["availability"], "unconfigured");
+
+    let (status, created) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/assistant/sessions",
+        Some(json!({ "serverId": "srv-1", "accountId": "acc-1", "threadId": "chat-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let sid = created["session"]["id"].as_str().unwrap().to_string();
+
+    let (status, err) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1", "accountId": "acc-1", "threadId": "chat-1",
+            "text": "Hello"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["error"]["message"], UNCONFIGURED_MESSAGE);
+
+    let (status, unconfigured_report) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/report/reports/2026-12-25/generate",
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "chats": [{ "name": "张三", "messages": [{ "senderName": "张三", "text": "今天完成 M1", "at": 0 }] }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unconfigured_report["error"]["message"],
+        UNCONFIGURED_MESSAGE
+    );
+
+    // Save a provider; the assistant turns ready without restarting.
+    let (status, saved) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/llm/providers",
+        Some(json!({
+            "presetId": "custom",
+            "displayName": "Mock BYOK",
+            "baseUrl": provider_url,
+            "apiKey": "sk-test-secret-123456",
+            "defaultModel": "mock-model"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {saved}");
+    let provider_id = saved["provider"]["id"].as_str().unwrap().to_string();
+
+    let (_, ready) = send(&app, Method::GET, "/v1/apps/assistant/status", None).await;
+    assert_eq!(ready["engine"], "byok");
+    assert_eq!(ready["availability"], "ready");
+    assert_eq!(ready["providers"][0]["id"], provider_id);
+    assert_eq!(ready["providers"][0]["models"][0], "mock-model");
+
+    let (status, queued) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1", "accountId": "acc-1", "threadId": "chat-1",
+            "text": "Hello"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {queued}");
+    assert_eq!(queued["session"]["provider"], provider_id);
+    assert_eq!(queued["session"]["model"], "mock-model");
+    assert_eq!(queued["event"]["kind"], "user_message");
+    let mut after_seq = queued["event"]["seq"].as_i64().unwrap();
+
+    let mut assistant_text = None;
+    for _ in 0..20 {
+        let (status, polled) = send(
+            &app,
+            Method::GET,
+            &format!(
+                "/v1/apps/assistant/sessions/{sid}/events?serverId=srv-1&accountId=acc-1&threadId=chat-1&afterSeq={after_seq}&waitMs=2000"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        after_seq = polled["latestSeq"].as_i64().unwrap();
+        for event in polled["events"].as_array().unwrap() {
+            if event["kind"] == "assistant_message" {
+                assistant_text = event["payload"]["text"].as_str().map(str::to_string);
+            }
+        }
+        if polled["session"]["status"] == "idle" && assistant_text.is_some() {
+            break;
+        }
+    }
+    assert_eq!(assistant_text.as_deref(), Some("Hello"));
+    let bodies = mock.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.last().unwrap()["model"], "mock-model");
+    assert!(bodies.last().unwrap()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Hello"));
+
+    // The report app now generates through the BYOK provider.
+    let (status, generated) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/report/reports/2026-12-25/generate",
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "chats": [{ "name": "张三", "messages": [{ "senderName": "张三", "text": "今天完成 M1", "at": 0 }] }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {generated}");
+    assert_eq!(generated["report"]["content"], "## 日报\n\n今日总结");
+
+    // Assistant model dropdown updates the shared default, not report overrides.
+    let (status, patched) = send(
+        &app,
+        Method::PATCH,
+        "/v1/apps/assistant/settings",
+        Some(json!({ "provider": provider_id, "model": "mock-model-alt" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(patched["model"], "mock-model-alt");
+    let (_, llm_settings) = send(&app, Method::GET, "/v1/apps/llm/settings", None).await;
+    assert_eq!(llm_settings["defaultProviderId"], provider_id);
+    assert_eq!(llm_settings["defaultModel"], "mock-model-alt");
+
+    // Explicit dsh keeps the Advanced mode switch and reports dsh_missing.
+    let (status, switched) = send(
+        &app,
+        Method::PATCH,
+        "/v1/apps/llm/settings",
+        Some(json!({ "activeEngine": "dsh" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {switched}");
+    let (_, dsh_status) = send(&app, Method::GET, "/v1/apps/assistant/status", None).await;
+    assert_eq!(dsh_status["engine"], "dsh");
+    assert_eq!(dsh_status["availability"], "dsh_missing");
+    let (_, dsh_report) = send(&app, Method::GET, "/v1/apps/report/status", None).await;
+    assert_eq!(dsh_report["engine"], "dsh");
+    assert_eq!(dsh_report["availability"], "dsh_missing");
+}
+
+#[tokio::test]
+async fn byok_turn_can_be_stopped_and_settles_idle() {
+    let dir = TempDir::new().unwrap();
+    let db = DbPool::open_in_memory().unwrap();
+    let mock = MockByok::default();
+    let app = byok_app(&dir, &db, mock).await;
+    let provider_url = fs::read_to_string(dir.path().join("provider-url")).unwrap();
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/llm/providers",
+        Some(json!({
+            "presetId": "custom",
+            "baseUrl": provider_url,
+            "apiKey": "sk-test-secret-123456",
+            "defaultModel": "mock-model"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, created) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/assistant/sessions",
+        Some(json!({ "serverId": "srv-1", "accountId": "acc-1", "threadId": "chat-1" })),
+    )
+    .await;
+    let sid = created["session"]["id"].as_str().unwrap().to_string();
+    let (status, queued) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+        Some(json!({
+            "serverId": "srv-1", "accountId": "acc-1", "threadId": "chat-1",
+            "text": "SLOW please"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {queued}");
+    assert_eq!(queued["session"]["status"], "running");
+
+    let (status, stopped) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/apps/assistant/sessions/{sid}/stop"),
+        Some(json!({ "serverId": "srv-1", "accountId": "acc-1", "threadId": "chat-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {stopped}");
+    assert_eq!(stopped["session"]["status"], "idle");
+
+    let (status, polled) = send(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/apps/assistant/sessions/{sid}/events?serverId=srv-1&accountId=acc-1&threadId=chat-1&afterSeq=0&waitMs=0"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let kinds: Vec<&str> = polled["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"status"), "events: {kinds:?}");
+    assert!(!kinds.contains(&"assistant_message"), "events: {kinds:?}");
 }

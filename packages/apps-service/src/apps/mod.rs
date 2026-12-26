@@ -2,6 +2,7 @@ use crate::core::app::AppModule;
 use assistant::runtime::SharedSupervisor;
 
 pub mod assistant;
+pub mod llm;
 pub mod report;
 pub mod todo;
 
@@ -20,5 +21,6 @@ pub fn registered_apps() -> Vec<Box<dyn AppModule>> {
             supervisor.clone(),
         )),
         Box::new(report::ReportApp::with_shared_supervisor(supervisor)),
+        Box::new(llm::LlmApp::default()),
     ]
 }

@@ -7,6 +7,7 @@ import { reportGenerationKey, reportPreview, reportStore, type ReportDocument } 
 import { t } from "../i18n.ts";
 import { IconButton } from "../primitives/icon-button.tsx";
 import { Spinner } from "../primitives/spinner.tsx";
+import { router } from "../router.ts";
 
 export type WorkplaceReportViewProps = {
   serverId: string;
@@ -69,10 +70,11 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
   const todayAll = reports.find((report) => report.day === today && (report.threadId ?? "") === "") ?? null;
   const generating = account.generating.includes(reportGenerationKey("", today));
   const busy = collecting || generating;
+  const unconfigured = account.availability === "unconfigured";
   const selectedReport = selected ? (reports.find((report) => report.day === selected.day && (report.threadId ?? "") === selected.threadId) ?? null) : null;
 
   const generateAll = async () => {
-    if (busy) return;
+    if (busy || unconfigured) return;
     setCollecting(true);
     setActionError(null);
     setStats(null);
@@ -95,6 +97,8 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
       setCollecting(false);
     }
   };
+
+  const openSettings = () => router.push({ name: "settings", server: serverId, account: accountId });
 
   return (
     <section className="workplace-report" aria-label={t("report.title")}>
@@ -156,7 +160,7 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
                     : t("report.todayAllHint")}
               </p>
             </div>
-            <button type="button" className="workplace-todo-submit" onClick={() => void generateAll()} disabled={busy}>
+            <button type="button" className="workplace-todo-submit" onClick={() => void generateAll()} disabled={busy || unconfigured}>
               {busy ? (
                 <Spinner size="sm" />
               ) : todayAll ? (
@@ -175,6 +179,21 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
               </span>
             </button>
           </div>
+
+          {unconfigured && (
+            <div className="report-setup-notice" role="status">
+              <span className="report-setup-notice-icon" aria-hidden="true">
+                <Sparkles size={15} strokeWidth={1.8} />
+              </span>
+              <span className="report-setup-notice-body">
+                <strong>{t("llm.reportUnconfiguredTitle")}</strong>
+                <small>{t("llm.reportUnconfiguredHint")}</small>
+              </span>
+              <button type="button" className="report-link-btn report-setup-cta" onClick={openSettings}>
+                {t("llm.openSettings")}
+              </button>
+            </div>
+          )}
 
           {actionError && (
             <div className="todo-inline-error" role="alert">

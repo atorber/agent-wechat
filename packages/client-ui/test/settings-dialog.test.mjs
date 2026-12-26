@@ -427,7 +427,7 @@ function makeSettingsProps(overrides = {}) {
   };
 }
 
-test("SettingsDialog renders a single 4-tab tablist, defaults to General with Calls preview switch, and supports arrow navigation", async () => {
+test("SettingsDialog renders a single 5-tab tablist, defaults to General with Calls preview switch, and supports arrow navigation", async () => {
   const harness = createSettingsHarness();
   try {
     await harness.render(createElement(SettingsDialog, makeSettingsProps().props));
@@ -441,11 +441,12 @@ test("SettingsDialog renders a single 4-tab tablist, defaults to General with Ca
     assert.equal(tablists.length, 1, "SettingsDialog must render exactly one role=tablist");
 
     const tabs = findNodes(tablists[0], (node) => node.getAttribute("role") === "tab");
-    assert.equal(tabs.length, 4);
+    assert.equal(tabs.length, 5);
     assert.equal(tabs[0].getAttribute("aria-selected"), "true");
     assert.equal(tabs[1].getAttribute("aria-selected"), "false");
     assert.equal(tabs[2].getAttribute("aria-selected"), "false");
     assert.equal(tabs[3].getAttribute("aria-selected"), "false");
+    assert.equal(tabs[4].getAttribute("aria-selected"), "false");
 
     // Calls preview switch defaults to ON (skipVideoPreview === false) and toggles localStorage.
     const previewSwitch = findNodes(
@@ -481,8 +482,8 @@ test("SettingsDialog renders a single 4-tab tablist, defaults to General with Ca
     await act(async () => {
       harness.dispatch(tabs[1], "keydown", { key: "End" });
     });
-    assert.equal(tabs[3].getAttribute("aria-selected"), "true");
-    assert.equal(harness.doc.activeElement, tabs[3]);
+    assert.equal(tabs[4].getAttribute("aria-selected"), "true");
+    assert.equal(harness.doc.activeElement, tabs[4]);
     // Web Hubs tab always exposes Switch hub and a valid Connect hub form without nested buttons inside labels.
     assert.ok(dialog.textContent.includes("Switch hub"));
     const connectBtn = findNodes(dialog, (node) => node.tagName === "BUTTON" && node.textContent.includes("Connect hub"))[0];
@@ -494,6 +495,114 @@ test("SettingsDialog renders a single 4-tab tablist, defaults to General with Ca
     for (const label of labels) {
       assert.equal(findNodes(label, (child) => child.tagName === "BUTTON").length, 0, "ConnectHubForm must never nest a <button> inside a <label>");
     }
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test("SettingsDialog mounts AI Models with saved providers, masked key hints, and default model controls", async () => {
+  const harness = createSettingsHarness();
+  const calls = [];
+  const llmClient = {
+    async request(method, path, body) {
+      calls.push({ method, path, body });
+      if (method === "GET" && path === "/v1/apps/llm/catalog") {
+        return {
+          presets: [
+            {
+              id: "deepseek",
+              displayName: "DeepSeek",
+              kind: "openai_compat",
+              baseUrl: "https://api.deepseek.com/v1",
+              requiresApiKey: true,
+              models: ["deepseek-chat", "deepseek-reasoner"],
+            },
+            { id: "ollama", displayName: "Ollama", kind: "ollama", baseUrl: "http://127.0.0.1:11434/v1", requiresApiKey: false, models: ["qwen2.5"] },
+            {
+              id: "anthropic",
+              displayName: "Claude / Anthropic",
+              kind: "anthropic",
+              baseUrl: "https://api.anthropic.com",
+              requiresApiKey: true,
+              models: ["claude-sonnet-4-5"],
+            },
+          ],
+        };
+      }
+      if (method === "GET" && path === "/v1/apps/llm/providers") {
+        return {
+          providers: [
+            {
+              id: "p1",
+              kind: "openai_compat",
+              presetId: "deepseek",
+              displayName: "DeepSeek work",
+              baseUrl: "https://api.deepseek.com/v1",
+              hasApiKey: true,
+              apiKeyHint: "sk-…abcd",
+              defaultModel: "deepseek-chat",
+              models: ["deepseek-chat", "deepseek-reasoner"],
+              enabled: true,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        };
+      }
+      if (method === "GET" && path === "/v1/apps/llm/settings") {
+        return {
+          activeEngine: "byok",
+          effectiveEngine: "byok",
+          availability: "ready",
+          defaultProviderId: "p1",
+          defaultModel: "deepseek-chat",
+          dsh: { detected: false },
+        };
+      }
+      if (method === "PATCH" && path === "/v1/apps/llm/settings") {
+        return {
+          activeEngine: body.activeEngine ?? "byok",
+          effectiveEngine: body.activeEngine ?? "byok",
+          availability: "ready",
+          defaultProviderId: "p1",
+          defaultModel: "deepseek-chat",
+          dsh: { detected: false },
+        };
+      }
+      throw new Error(`unexpected LLM request: ${method} ${path}`);
+    },
+  };
+  const { props } = makeSettingsProps({ initialSection: "llm", llmClient });
+  try {
+    await harness.render(createElement(SettingsDialog, props));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const dialog = harness.findDialog();
+    const tabs = findNodes(dialog, (node) => node.getAttribute("role") === "tab");
+    assert.equal(tabs[3].getAttribute("aria-selected"), "true");
+    assert.equal(tabs[3].textContent.includes("AI Models"), true);
+    assert.ok(dialog.textContent.includes("Use your own API keys"));
+    assert.ok(dialog.textContent.includes("DeepSeek"));
+    assert.ok(dialog.textContent.includes("Ollama"));
+    assert.ok(dialog.textContent.includes("DeepSeek work"));
+    assert.ok(dialog.textContent.includes("Configured (sk-…abcd)"));
+    assert.ok(dialog.textContent.includes("Default model"));
+    const advancedToggle = findNodes(dialog, (node) => node.tagName === "BUTTON" && node.getAttribute("class")?.includes("llm-advanced-toggle"))[0];
+    assert.ok(advancedToggle, "Advanced section toggle must exist");
+    await act(async () => {
+      harness.dispatch(advancedToggle, "click");
+    });
+    assert.ok(dialog.textContent.includes("Advanced Agent mode (dsh)"));
+    assert.ok(dialog.textContent.includes("No local dsh detected"));
+    assert.equal(dialog.textContent.includes("sk-secret-plaintext"), false);
+    assert.deepEqual(
+      calls
+        .filter((call) => call.method === "GET")
+        .map((call) => call.path)
+        .sort(),
+      ["/v1/apps/llm/catalog", "/v1/apps/llm/providers", "/v1/apps/llm/settings"],
+    );
   } finally {
     await harness.unmount();
   }
@@ -553,7 +662,8 @@ test("SettingsDialog focusTroubleshoot opens directly on Hubs tab", async () => 
 
     const dialog = harness.findDialog();
     const tabs = findNodes(dialog, (node) => node.getAttribute("role") === "tab");
-    assert.equal(tabs[3].getAttribute("aria-selected"), "true");
+    assert.equal(tabs[4].getAttribute("aria-selected"), "true");
+    assert.equal(tabs[4].textContent.includes("Hubs"), true);
   } finally {
     await harness.unmount();
   }

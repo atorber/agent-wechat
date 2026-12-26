@@ -1,4 +1,4 @@
-export type AssistantAvailability = "ready" | "dsh_missing" | "error";
+export type AssistantAvailability = "ready" | "dsh_missing" | "unconfigured" | "error";
 
 export type AssistantSessionStatus = "idle" | "running";
 
@@ -18,6 +18,8 @@ export type AssistantSettings = {
 
 export type AssistantRuntimeStatus = {
   availability: AssistantAvailability;
+  /** Which engine resolved for this account: BYOK (`byok`) or the local DSH runtime (`dsh`). */
+  engine?: "byok" | "dsh";
   reason?: string;
   dshPath?: string;
   dshHome: string;

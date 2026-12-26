@@ -6,7 +6,9 @@ pub mod store;
 
 use crate::{
     apps::assistant::{
-        config::AssistantRuntimeOptions, routes::AssistantState, runtime::SharedSupervisor,
+        config::AssistantRuntimeOptions,
+        routes::{ActiveTurns, AssistantState},
+        runtime::SharedSupervisor,
     },
     core::app::{AppContext, AppManifest, AppModule, Migration},
 };
@@ -14,6 +16,15 @@ use axum::{
     routing::{delete, get, patch, post},
     Router,
 };
+use std::sync::Arc;
+
+/// Alias so callers can name the shared in-flight turn table.
+pub type SharedActiveTurns =
+    Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>>;
+
+pub fn new_active_turns() -> ActiveTurns {
+    SharedActiveTurns::default()
+}
 
 const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -95,7 +106,11 @@ impl AppModule for AssistantApp {
 
     fn router(&self, ctx: AppContext) -> Router {
         let supervisor = self.supervisor.get_or_init(ctx.db.clone());
-        let state = AssistantState { ctx, supervisor };
+        let state = AssistantState {
+            ctx,
+            supervisor,
+            active_turns: new_active_turns(),
+        };
         Router::new()
             .route("/status", get(routes::get_status))
             .route("/settings", patch(routes::update_settings))
