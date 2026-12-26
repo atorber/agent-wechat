@@ -191,6 +191,7 @@ impl Core {
     pub(super) fn send_voice_notes(
         &self,
         job: SendUpload<'_>,
+        mut permit: Option<&mut MediaAccountPermit>,
         plan: &mut SendPlan,
         state: &mut wechat_protocol::AccountState,
     ) -> Result<()> {
@@ -223,12 +224,20 @@ impl Core {
             }
             self.save_send_plan(account, id, plan)?;
         }
+        let mut clawbot_cdn: Option<Box<dyn crate::upstream::media::MediaTransport>> = None;
         for index in 0..plan.voice.len() {
             if plan.voice[index].status == "accepted" {
                 continue;
             }
             self.progress_media(account, id, index as u64, Some(plan.voice.len() as u64))?;
-            let uploaded = self.upload_clawbot_voice(account, id, plan, index, state)?;
+            let uploaded = self.upload_clawbot_voice(
+                job,
+                permit.as_deref_mut(),
+                plan,
+                index,
+                &mut clawbot_cdn,
+                state,
+            )?;
             self.phase_media(account, id, "submitting")?;
             plan.voice[index].status = "submitting".into();
             self.save_send_plan(account, id, plan)?;
@@ -300,28 +309,43 @@ impl Core {
     /// takes a file ID. Other chats take the voice in the send itself.
     fn upload_clawbot_voice(
         &self,
-        account: &str,
-        id: &str,
+        job: SendUpload<'_>,
+        permit: Option<&mut MediaAccountPermit>,
         plan: &SendPlan,
         index: usize,
+        clawbot_cdn: &mut Option<Box<dyn crate::upstream::media::MediaTransport>>,
         state: &mut wechat_protocol::AccountState,
     ) -> Result<Option<UploadedMedia>> {
-        if !wechat_protocol::byp_sync::is_clawbot_chat(&plan.request.thread_id) {
+        if !wechat_protocol::clawbot::is_clawbot_chat(&plan.request.thread_id) {
             return Ok(None);
         }
+        let SendUpload { account, id, .. } = job;
         self.phase_media(account, id, "uploading")?;
-        let cdn = self
-            .account_upstream(account)?
-            .media_transport_route(state, None)?;
-        self.save_state(account, state)?;
+        if clawbot_cdn.is_none() {
+            let route = self
+                .account_upstream(account)?
+                .media_transport_route(state, None)?;
+            self.save_state(account, state)?;
+            *clawbot_cdn = Some(route);
+        }
+        let cdn = clawbot_cdn.as_deref().unwrap();
         let prepared = wechat_protocol::media::PreparedUpload::prepare(
             &plan.voice[index].encoded,
             MediaQuality::Voice,
             "voice.silk",
             &plan.request.thread_id,
         )?;
-        // One small request; the job's own progress counts voice notes.
-        cdn.upload(&prepared, &|_, _| Ok(())).map(Some)
+        let fence = self.media_authorization_fence(account)?;
+        let total = Some(plan.voice.len() as u64);
+        // One small request; the job's own progress counts voice notes, while
+        // the callback still checks cancellation and pause during the upload.
+        let uploaded = cdn_transfer(permit, self, account, || {
+            cdn.upload(&prepared, &|_, _| {
+                self.progress_media(account, id, index as u64, total)
+            })
+        })?;
+        *state = self.resume_media_state(account, id, &fence)?;
+        Ok(Some(uploaded))
     }
 
     /// Upload a file to the CDN, unless an earlier run completed the upload.

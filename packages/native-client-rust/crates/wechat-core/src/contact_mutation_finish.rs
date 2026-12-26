@@ -1,7 +1,7 @@
 //! Finishing a contact mutation: reading WeChat's sealed reply, saving the
 //! result, and settling operations that wait for contact sync.
 use super::*;
-use wechat_protocol::byp_sync::is_clawbot_chat;
+use wechat_protocol::clawbot::is_clawbot_chat;
 
 /// The `profileProjection` (and `relationship`) an operation reports while it
 /// waits for a contact record to show its outcome.

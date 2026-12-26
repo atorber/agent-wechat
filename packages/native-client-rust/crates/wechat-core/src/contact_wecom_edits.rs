@@ -5,7 +5,7 @@
 //! unpins it with a second request (`contact_wecom_fold.rs`). Labels aren't
 //! offered for WeCom contacts: Linux has no way to set them and stores none.
 use super::*;
-use wechat_protocol::byp_sync::is_clawbot_chat;
+use wechat_protocol::clawbot::is_clawbot_chat;
 use wechat_protocol::openim::{self, OpenImContactRecord, OpenImOplog};
 
 /// A contact setting kept as one `contact.flag` bit. A WeCom contact's is

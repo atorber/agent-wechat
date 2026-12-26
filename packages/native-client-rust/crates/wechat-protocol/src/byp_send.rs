@@ -1,16 +1,16 @@
 //! `bypsend` (CGI 3862), the send service of WeChat ClawBot (`@weclaw`)
 //! chats. Images, videos, files and voice notes are uploaded to the CDN first,
 //! as for an ordinary chat; the message then carries the file ID and key.
-use crate::byp_sync::CLAWBOT_SELECTOR;
+use crate::clawbot::sync::{is_clawbot_chat, CLAWBOT_SELECTOR};
 use crate::media::{MediaQuality, UploadedImage, UploadedMedia, UploadedVideo};
 use crate::media_send::{file_xml, MediaSendResult, SendStatus};
 use crate::{protobuf as p, wire, AccountState};
 use anyhow::{ensure, Context, Result};
 
 /// The command number of `bypsend`.
-pub const CGI: u16 = 3862;
+pub(crate) const CGI: u16 = 3862;
 /// The short-link path of `bypsend`.
-pub const PATH: &str = "/cgi-bin/micromsg-bin/bypsend";
+pub(crate) const PATH: &str = "/cgi-bin/micromsg-bin/bypsend";
 /// SILK, the only voice format this build encodes.
 const VOICE_FORMAT_SILK: u64 = 4;
 
@@ -19,6 +19,7 @@ const STATUS_MESSAGE: u64 = 51;
 
 /// What to send to a ClawBot chat.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum ClawBotMessage {
     /// Plain text, which must not be empty.
     Text(String),
@@ -43,7 +44,7 @@ pub enum ClawBotMessage {
 }
 
 /// The request that sends one message to `destination`.
-pub fn request(
+pub(crate) fn request(
     state: &AccountState,
     destination: &str,
     client_id: &str,
@@ -83,7 +84,7 @@ fn pack(
     (kind, subtype, body): Body,
 ) -> Result<Vec<u8>> {
     ensure!(
-        crate::byp_sync::is_clawbot_chat(destination) && !client_id.is_empty(),
+        is_clawbot_chat(destination) && !client_id.is_empty(),
         "Invalid ClawBot send"
     );
     let mut pack = vec![
@@ -161,6 +162,10 @@ fn image_body(image: &UploadedImage) -> Result<Vec<u8>> {
 
 fn video_body(video: &UploadedVideo, play_seconds: u32) -> Result<Vec<u8>> {
     ensure!(play_seconds > 0, "Invalid video play duration");
+    ensure!(
+        video.original.is_none(),
+        "ClawBot video cannot include an original copy"
+    );
     let (main, thumbnail) = (&video.video, &video.thumbnail);
     let (width, height) = dimensions(thumbnail)?;
     p::message(&[
@@ -210,7 +215,7 @@ fn dimensions(thumbnail: &UploadedMedia) -> Result<(u32, u32)> {
 /// Read a reply: a result code and the server's ID for the message. It repeats
 /// neither the chat nor the client ID, so the exchange itself ties it to its
 /// request.
-pub fn response(raw: &[u8]) -> Result<MediaSendResult> {
+pub(crate) fn response(raw: &[u8]) -> Result<MediaSendResult> {
     let fields = p::decode(raw)?;
     let code = p::base_code(&fields)?;
     if code != 0 {

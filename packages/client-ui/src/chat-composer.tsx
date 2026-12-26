@@ -165,6 +165,7 @@ export function ChatComposer({
               focusMessage();
             }}
             quality={(original) => connection.attachmentDrafts.quality(state.account!, state.selected!, original ? "original" : "normal")}
+            allowOriginalVideo={!clawBot}
             asSet={
               clawBot
                 ? undefined

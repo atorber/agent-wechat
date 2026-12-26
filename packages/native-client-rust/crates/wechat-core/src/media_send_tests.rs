@@ -47,6 +47,8 @@ pub(in crate::media) struct HeldCdn {
     /// The bytes every upload reads back as and every download returns.
     stored: Vec<u8>,
     pub(in crate::media) uploads: AtomicUsize,
+    /// Total calls to `media_transport_route`.
+    pub(in crate::media) routes: AtomicUsize,
     /// How many sends still find the CDN unreachable before they upload anything.
     pub(in crate::media) unreachable: AtomicUsize,
     /// How many CDN readback downloads still fail with `transport_unavailable`.
@@ -279,6 +281,7 @@ impl Upstream for Arc<HeldCdn> {
         _: &mut wechat_protocol::AccountState,
         _: Option<LargeCdnRoute>,
     ) -> Result<Box<dyn MediaTransport>> {
+        self.routes.fetch_add(1, Ordering::SeqCst);
         let reached = self
             .unreachable
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -352,6 +355,7 @@ pub(in crate::media) fn connected(
         released: (Mutex::new(false), Condvar::new()),
         stored,
         uploads: AtomicUsize::new(0),
+        routes: AtomicUsize::new(0),
         unreachable: AtomicUsize::new(0),
         failing_downloads: AtomicUsize::new(0),
         failing_uploads: AtomicUsize::new(0),
@@ -732,4 +736,95 @@ fn only_a_clawbot_voice_note_is_uploaded_first() {
         assert_eq!(cdn.uploads.load(Ordering::SeqCst), uploads, "{thread}");
         assert_eq!(cdn.sent.lock().unwrap().len(), 1, "{thread}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clawbot_voice_upload_releases_account_lock_reuses_route_and_checks_fence() {
+    // 1. Two voice notes to a ClawBot chat release the account lock during upload
+    //    and resolve the CDN route only once across both chunks.
+    let (_dir, core, cdn, starts, id) = media_send(MediaKind::File, Some(Hold::Upload));
+    let mut plan = saved_plan(&core, &id);
+    plan.request.kind = MediaKind::Voice;
+    plan.request.thread_id = "bot@weclaw".into();
+    for idx in 0..2 {
+        plan.voice.push(VoicePart {
+            client_id: format!("note-{idx}"),
+            encoded: b"\x02#!SILK_V3 synthetic".to_vec(),
+            duration_ms: 1000,
+            status: send::VOICE_NOTE_PREPARED.into(),
+            server_id: None,
+        });
+    }
+    core.save_send_plan("one", &id, &plan).unwrap();
+    let worker = start_held(&core, &id, starts).await;
+    let writer = tokio::time::timeout(Duration::from_secs(5), core.lock_account("one"))
+        .await
+        .expect("clawbot voice upload must release the account lock")
+        .unwrap();
+    drop(writer);
+    cdn.release();
+    worker.await.unwrap().unwrap();
+    assert!(cdn.lock_held.lock().unwrap().is_empty());
+    assert_eq!(cdn.routes.load(Ordering::SeqCst), 1);
+    assert_eq!(cdn.uploads.load(Ordering::SeqCst), 2);
+    assert_eq!(cdn.sent.lock().unwrap().len(), 2);
+    assert_eq!(core.store.media_job("one", &id).unwrap().state, "accepted");
+
+    // 2. An authorization change during a ClawBot voice upload stops before submit.
+    let (_dir, core, cdn, starts, id) = media_send(MediaKind::File, Some(Hold::Upload));
+    let mut plan = saved_plan(&core, &id);
+    plan.request.kind = MediaKind::Voice;
+    plan.request.thread_id = "bot@weclaw".into();
+    plan.voice.push(VoicePart {
+        client_id: "note-fenced".into(),
+        encoded: b"\x02#!SILK_V3 synthetic".to_vec(),
+        duration_ms: 1000,
+        status: send::VOICE_NOTE_PREPARED.into(),
+        server_id: None,
+    });
+    core.save_send_plan("one", &id, &plan).unwrap();
+    let worker = start_held(&core, &id, starts).await;
+    change_account(&core, Change::Epoch);
+    cdn.release();
+    worker.await.unwrap().unwrap();
+    let row = core.store.media_job("one", &id).unwrap();
+    assert_eq!(row.state, "needs_review");
+    assert_eq!(
+        row.error_code.as_deref(),
+        Some("media_authorization_changed")
+    );
+    assert!(cdn.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn original_quality_video_to_clawbot_is_refused_before_queueing() {
+    let (_dir, core, _cdn, _starts) = connected(None, png(2));
+    let video = core
+        .upload_source(
+            "one",
+            "clip.mp4",
+            "video/mp4",
+            b"\0\0\0\x18ftypisomsynthetic",
+        )
+        .unwrap();
+    let request = |video_quality| MediaSendRequest {
+        thread_id: "bot@weclaw".into(),
+        kind: MediaKind::Video,
+        source_id: video.id.clone(),
+        standard_source_id: None,
+        thumbnail_source_id: None,
+        play_seconds: Some(3),
+        duration_ms: None,
+        video_quality: Some(video_quality),
+        image_quality: None,
+        quote: None,
+    };
+    let error = core
+        .check_media_send("one", request(VideoSendQuality::Original))
+        .err()
+        .expect("original video to ClawBot must be refused");
+    assert!(codes::CLAWBOT_SEND_UNSUPPORTED.is_in(&error), "{error:#}");
+    assert!(core
+        .check_media_send("one", request(VideoSendQuality::Normal))
+        .is_ok());
 }

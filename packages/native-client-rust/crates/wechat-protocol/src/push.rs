@@ -53,10 +53,10 @@ const RELIABLE_NOTIFY_ACTION: u64 = 11;
 const BYP_NOTIFY_ACTION: u64 = 2;
 /// The `command` reported for an action-2 notice that names the ClawBot
 /// selector. It is not a wire command number.
-const CLAWBOT_NOTICE: u32 = 356_002;
+pub const CLAWBOT_NOTICE: u32 = 356_002;
 /// The `command` reported for a ReliableNotify whose biz bitmask has bit 30: a
 /// ClawBot contact record changed. It is not a wire command number.
-const CLAWBOT_CONTACT_NOTICE: u32 = 356_030;
+pub const CLAWBOT_CONTACT_NOTICE: u32 = 356_030;
 /// ReliableNotify biz 30, ClawBot contacts, as a bit of the action-11 mask.
 const CLAWBOT_CONTACT_RELIABLE_BIZ: u64 = 1 << 30;
 /// ReliableNotify biz 7, per-contact typing ticket sync, as a bit of the action-11 mask.
@@ -148,14 +148,14 @@ fn reliable_notices(packet: &Longlink) -> Result<Vec<Notification>> {
         let wanted = match p::optional_data(&fields, 3)? {
             Some(raw) => p::decode(raw)?.iter().any(|field| {
                 field.number == 1
-                    && matches!(field.value, p::Value::Varint(selector) if selector == u64::from(crate::byp_sync::CLAWBOT_SELECTOR))
+                    && matches!(field.value, p::Value::Varint(selector) if selector == u64::from(crate::clawbot::sync::CLAWBOT_SELECTOR))
             }),
             None => false,
         };
         return Ok(wanted
             .then_some(Notification {
                 command: CLAWBOT_NOTICE,
-                selector: crate::byp_sync::CLAWBOT_SELECTOR,
+                selector: crate::clawbot::sync::CLAWBOT_SELECTOR,
             })
             .into_iter()
             .collect());

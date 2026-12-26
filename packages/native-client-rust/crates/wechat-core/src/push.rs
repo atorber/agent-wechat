@@ -172,8 +172,7 @@ impl Core {
             )
             .await;
         self.openim_outcome(account, login)?;
-        let run = self.refresh_clawbot_contacts(account, &fence, false).await;
-        self.sync_outcome(crate::SyncWork::ClawBotSyncFailed, run)?;
+        self.clawbot_sync_on_connect(account, &fence).await?;
         // A sign-out during the drains must not be announced as connected.
         self.check_not_signed_out(account, &fence)?;
         ready.store(true, Ordering::Release);

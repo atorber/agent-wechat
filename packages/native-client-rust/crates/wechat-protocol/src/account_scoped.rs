@@ -534,7 +534,7 @@ impl AsyncAccountRequest {
         sync_typing_tickets(synckey: u64, scene: u32) -> crate::typing::TypingTicketSyncReply);
     scoped!(
         /// Read the ClawBot page after `position` (CGI 3673, `bypsync`).
-        clawbot_sync(position: &[u8]) -> crate::byp_sync::BypSyncPage);
+        clawbot_sync(position: &[u8]) -> crate::clawbot::ClawBotSyncPage);
     scoped!(
         /// Tell the account's other devices a ClawBot chat was read, once.
         notify_clawbot_read(notification: &crate::SessionReadNotification) -> crate::SessionReadReply);
@@ -689,18 +689,18 @@ impl AsyncAccountRequest {
 
     /// Send one message to a ClawBot chat with a final check right before
     /// transport handoff.
-    pub async fn send_clawbot<F>(
+    pub async fn send_clawbot_guarded<F>(
         &mut self,
         destination: &str,
         client_id: &str,
-        message: crate::byp_send::ClawBotMessage,
+        message: crate::clawbot::ClawBotMessage,
         before_submit: F,
     ) -> Result<crate::media_send::MediaSendResult>
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
         self.client
-            .send_clawbot(destination, client_id, message, before_submit)
+            .send_clawbot_guarded(destination, client_id, message, before_submit)
             .await
     }
 

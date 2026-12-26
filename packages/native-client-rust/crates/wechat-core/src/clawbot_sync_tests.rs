@@ -17,7 +17,7 @@ const REFUSED: u32 = u32::MAX;
 /// Answers ClawBot pages in order, keeping the positions it was sent, and
 /// accepts texts and read notices. Every other request fails, as `Upstream` does by default.
 struct Bot {
-    pages: StdMutex<VecDeque<Result<BypSyncPage>>>,
+    pages: StdMutex<VecDeque<Result<ClawBotSyncPage>>>,
     sent: StdMutex<Vec<Vec<u8>>>,
     texts: StdMutex<Vec<String>>,
     reads: StdMutex<Vec<(String, String, u32)>>,
@@ -30,7 +30,7 @@ impl crate::upstream::Upstream for Bot {
     fn kind(&self) -> crate::upstream::UpstreamKind {
         crate::upstream::UpstreamKind::Native
     }
-    fn clawbot_sync(&self, _: &mut AccountState, position: &[u8]) -> Result<BypSyncPage> {
+    fn clawbot_sync(&self, _: &mut AccountState, position: &[u8]) -> Result<ClawBotSyncPage> {
         self.sent.lock().unwrap().push(position.to_vec());
         self.pages
             .lock()
@@ -49,7 +49,7 @@ impl crate::upstream::Upstream for Bot {
             return Ok(p::bytes(1, &p::int32(1, -1)));
         }
         let ok = p::bytes(1, &p::uint(1, 0));
-        if request.cgi != wechat_protocol::byp_contact::CONTACT_CGI {
+        if request.path != "/cgi-bin/micromsg-bin/bypgetcontact" {
             return Ok(ok);
         }
         let record = p::message(&[
@@ -107,7 +107,7 @@ struct Fixture {
     fence: SessionFence,
 }
 
-fn fixture(own: &str, pages: Vec<Result<BypSyncPage>>) -> Fixture {
+fn fixture(own: &str, pages: Vec<Result<ClawBotSyncPage>>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(&dir.path().join("data")).unwrap());
     store.create_account("one").unwrap();
@@ -169,8 +169,8 @@ fn message(kind: u64, from: &str, to: &str, body: &str, sid: u64, time: u64) -> 
     .unwrap()
 }
 
-fn page(position: u8, more: bool, messages: Vec<Vec<u8>>) -> Result<BypSyncPage> {
-    Ok(BypSyncPage {
+fn page(position: u8, more: bool, messages: Vec<Vec<u8>>) -> Result<ClawBotSyncPage> {
+    Ok(ClawBotSyncPage {
         position: vec![position],
         more,
         messages,
@@ -288,14 +288,80 @@ async fn a_long_reply_is_kept_whole() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nothing_is_asked_before_the_first_message_sync() {
-    let f = fixture(OWN, Vec::new());
-    let empty = f.core.vault.seal("one", "received-cursor", b"").unwrap();
-    f.store
-        .put_runtime("one", "received-cursor", &empty)
-        .unwrap();
+async fn a_clawbot_page_leaves_main_cursor_and_checkpoint_marker_untouched() {
+    let f = fixture(OWN, vec![page(1, false, vec![question()])]);
+    let sealed_before = f.store.runtime("one", "received-cursor").unwrap();
+    assert!(!f.store.pending_cursor_projection("one").unwrap());
     f.core.run_clawbot_sync("one", &f.fence).await.unwrap();
-    assert!(f.bot.sent.lock().unwrap().is_empty());
+    assert_eq!(
+        f.store.runtime("one", "received-cursor").unwrap(),
+        sealed_before
+    );
+    assert!(!f.store.pending_cursor_projection("one").unwrap());
+    assert_eq!(texts(&f.core).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_advancing_position_stops_after_one_request() {
+    let f = fixture(
+        OWN,
+        vec![
+            page(7, false, vec![question()]),
+            page(7, true, vec![answer()]),
+        ],
+    );
+    assert!(!f.core.run_clawbot_sync("one", &f.fence).await.unwrap());
+    assert!(!f.core.run_clawbot_sync("one", &f.fence).await.unwrap());
+    assert_eq!(*f.bot.sent.lock().unwrap(), [vec![], vec![7]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_ephemeral_account_caches_drops_pending_clawbot_retries() {
+    let f = fixture(OWN, vec![Err(anyhow::anyhow!("refused"))]);
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    assert!(f.core.clawbot_retries.lock().unwrap().contains_key("one"));
+    f.core.clear_ephemeral_account_caches("one");
+    assert!(!f.core.clawbot_retries.lock().unwrap().contains_key("one"));
+    f.core
+        .retry_clawbot_sync("one", &f.fence, None)
+        .await
+        .unwrap();
+    assert_eq!(f.bot.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_sync_catches_up_and_restores_live_alerts_after_restart() {
+    let live = message(1, BOT, OWN, "live reply", 14, 1_700_000_010);
+    let f = fixture(
+        OWN,
+        vec![
+            page(1, false, vec![question()]),
+            page(2, false, vec![answer()]),
+            page(3, false, vec![live]),
+        ],
+    );
+    f.core
+        .clawbot_sync_on_connect("one", &f.fence)
+        .await
+        .unwrap();
+    assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_some());
+    // Simulate restart clearing CAUGHT_UP, then push reconnect catching up.
+    f.store.clear_runtime("one", CAUGHT_UP).unwrap();
+    f.core
+        .clawbot_sync_on_connect("one", &f.fence)
+        .await
+        .unwrap();
+    assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_some());
+    assert_eq!(origins(&f.store), ["catchup", "catchup"]);
+    // Next message arriving over live push emits as "live".
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    assert_eq!(origins(&f.store), ["catchup", "catchup", "live"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -563,8 +629,9 @@ async fn a_chat_gets_its_name_pin_and_mute_from_its_contact_record() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clawbot_chat_is_pinned_and_muted_through_its_own_service() {
-    use wechat_protocol::byp_contact::{CONTACT_CGI, OPLOG_CGI};
     use wechat_protocol::GroupMutation;
+    const CONTACT_CGI: u16 = 15915;
+    const OPLOG_CGI: u16 = 12607;
     for flag in [0, 1] {
         let f = fixture(OWN, vec![page(1, false, vec![question()])]);
         f.bot.flag.store(flag, Ordering::Relaxed);

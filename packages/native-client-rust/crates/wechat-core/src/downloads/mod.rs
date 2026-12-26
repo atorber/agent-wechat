@@ -212,5 +212,6 @@ impl Core {
         if let Ok(mut waiting) = self.waiting_message_security.lock() {
             waiting.clear_account(account);
         }
+        self.forget_clawbot(account);
     }
 }

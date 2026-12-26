@@ -119,7 +119,9 @@ impl Core {
         clawbot_send::ensure_supported(
             &request.thread_id,
             request.quote.is_none()
-                && (request.kind != MediaKind::File || clawbot_send::file_fits(source.byte_length)),
+                && (request.kind != MediaKind::File || clawbot_send::file_fits(source.byte_length))
+                && (request.kind != MediaKind::Video
+                    || request.video_quality != Some(VideoSendQuality::Original)),
         )?;
         let hash = media_request_hash(
             &request,

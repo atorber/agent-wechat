@@ -286,7 +286,8 @@ impl Core {
         ) || matches!(
             // An ordinary star or block copies the whole flag word too.
             action,
-            ContactMutation::SetContactFlag { username, .. } if !is_wecom(username)
+            ContactMutation::SetContactFlag { username, .. }
+                if !is_wecom(username) && !wechat_protocol::clawbot::is_clawbot_chat(username)
         ) || matches!(action, ContactMutation::SetOfficialAccountStar { .. })
         {
             ensure!(
@@ -324,7 +325,10 @@ impl Core {
                 ContactMutation::UpdatePrivacy { username, .. }
                 | ContactMutation::UpdateRemark { username, .. } => Some(username.as_str()),
                 // An ordinary star or block also copies the whole flag word.
-                ContactMutation::SetContactFlag { username, .. } if !is_wecom(username) => {
+                ContactMutation::SetContactFlag { username, .. }
+                    if !is_wecom(username)
+                        && !wechat_protocol::clawbot::is_clawbot_chat(username) =>
+                {
                     Some(username.as_str())
                 }
                 ContactMutation::SetOfficialAccountStar { username, .. } => Some(username.as_str()),

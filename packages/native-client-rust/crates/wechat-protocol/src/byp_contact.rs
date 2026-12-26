@@ -2,14 +2,14 @@
 //! (CGI 15915), and the settings kept in them, `bypoplog` (CGI 12607). A
 //! record is an ordinary contact record: the chat's name, and its pin and mute
 //! as bits of the contact flag.
-use crate::byp_sync::{is_clawbot_chat, CLAWBOT_SELECTOR};
+use crate::clawbot::sync::{is_clawbot_chat, CLAWBOT_SELECTOR};
 use crate::{protobuf as p, wire, AccountState, ContactRpc, Service, ServiceRejected};
 use anyhow::{ensure, Result};
 
 /// The command number of `bypgetcontact`.
-pub const CONTACT_CGI: u16 = 15915;
+pub(crate) const CONTACT_CGI: u16 = 15915;
 /// The command number of `bypoplog`.
-pub const OPLOG_CGI: u16 = 12607;
+pub(crate) const OPLOG_CGI: u16 = 12607;
 /// Most chats one `bypgetcontact` asks for.
 pub const CONTACT_LIMIT: usize = 20;
 /// The kind of a reply entry that holds a contact record.
@@ -17,7 +17,8 @@ const CONTACT_ENTRY: u64 = 1;
 
 /// A ClawBot chat's setting that `bypoplog` changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChatSetting {
+#[non_exhaustive]
+pub enum ClawBotChatSetting {
     /// Pin the chat.
     Pin,
     /// Mute the chat's notifications.
@@ -50,8 +51,8 @@ pub fn contacts_request(state: &AccountState, chats: &[String]) -> Result<Contac
     rpc(CONTACT_CGI, "bypgetcontact", &fields)
 }
 
-/// The records in a reply. A refusal is an error.
-pub fn contacts_response(raw: &[u8]) -> Result<Vec<wire::ContactRecord>> {
+/// Decode the contact records in a `bypgetcontact` reply. A refusal is an error.
+pub fn decode_contacts_response(raw: &[u8]) -> Result<Vec<wire::ContactRecord>> {
     let fields = p::decode(raw)?;
     ServiceRejected::check(Service::ClawBot, p::base_code(&fields)?)?;
     let mut records = Vec::new();
@@ -71,13 +72,13 @@ pub fn contacts_response(raw: &[u8]) -> Result<Vec<wire::ContactRecord>> {
 pub fn setting_request(
     state: &AccountState,
     chat: &str,
-    setting: ChatSetting,
+    setting: ClawBotChatSetting,
     on: bool,
 ) -> Result<ContactRpc> {
     ensure!(is_clawbot_chat(chat), "Invalid ClawBot setting");
     let command = match setting {
-        ChatSetting::Pin => 4,
-        ChatSetting::Mute => 5,
+        ClawBotChatSetting::Pin => 4,
+        ClawBotChatSetting::Mute => 5,
     };
     let change = p::message(&[p::bytes(1, chat.as_bytes()), p::uint(2, on.into())])?;
     let fields = [
@@ -97,7 +98,7 @@ mod tests {
 
     #[test]
     fn a_contact_request_names_each_chat_once() {
-        let state = crate::byp_send::tests::state();
+        let state = crate::clawbot::send::tests::state();
         let request = contacts_request(&state, &[BOT.into(), "b@weclaw".into()]).unwrap();
         assert_eq!(
             (request.cgi, request.path.as_str()),
@@ -123,19 +124,22 @@ mod tests {
              12030a0142",
         )
         .unwrap();
-        let records = contacts_response(&reply).unwrap();
+        let records = decode_contacts_response(&reply).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].username, "b@weclaw");
         assert_eq!(records[0].nickname.as_deref(), Some("B"));
         let refused = p::bytes(1, &p::int32(1, -13));
-        let error = contacts_response(&refused).err().unwrap();
+        let error = decode_contacts_response(&refused).err().unwrap();
         assert!(crate::is_session_rejected(&error));
     }
 
     #[test]
     fn a_setting_names_its_command_the_chat_and_its_state() {
-        let state = crate::byp_send::tests::state();
-        for (setting, on, command) in [(ChatSetting::Pin, true, 4), (ChatSetting::Mute, false, 5)] {
+        let state = crate::clawbot::send::tests::state();
+        for (setting, on, command) in [
+            (ClawBotChatSetting::Pin, true, 4),
+            (ClawBotChatSetting::Mute, false, 5),
+        ] {
             let request = setting_request(&state, BOT, setting, on).unwrap();
             assert_eq!(
                 (request.cgi, request.path.as_str()),
@@ -148,6 +152,6 @@ mod tests {
             assert_eq!(p::data(&change, 1).unwrap(), BOT.as_bytes());
             assert_eq!(p::scalar(&change, 2).unwrap(), u64::from(on));
         }
-        assert!(setting_request(&state, "friend", ChatSetting::Pin, true).is_err());
+        assert!(setting_request(&state, "friend", ClawBotChatSetting::Pin, true).is_err());
     }
 }

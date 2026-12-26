@@ -2,7 +2,7 @@
 //! out as text, an image, a video or a file its send service takes.
 use super::*;
 use crate::runtime::clawbot_send::{ensure_supported, file_fits};
-use wechat_protocol::byp_sync::is_clawbot_chat;
+use wechat_protocol::clawbot::is_clawbot_chat;
 
 /// Refuse a planned forward the ClawBot chat would not take whole, before any
 /// of it is sent.

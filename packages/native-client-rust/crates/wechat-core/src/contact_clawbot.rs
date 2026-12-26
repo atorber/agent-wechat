@@ -2,7 +2,7 @@
 //! contact record keeps both, as for a friend; this saves them once WeChat
 //! accepts the change. No other contact setting is offered for these chats.
 use super::*;
-use wechat_protocol::byp_contact::{self, ChatSetting};
+use wechat_protocol::clawbot::{self, ClawBotChatSetting};
 
 impl Core {
     /// The request that pins or mutes a ClawBot chat, or `None` when the saved
@@ -15,8 +15,8 @@ impl Core {
         on: bool,
     ) -> Result<Option<ContactRpc>> {
         let setting = match flag {
-            ContactFlag::Pin => ChatSetting::Pin,
-            ContactFlag::Mute => ChatSetting::Mute,
+            ContactFlag::Pin => ClawBotChatSetting::Pin,
+            ContactFlag::Mute => ClawBotChatSetting::Mute,
             _ => bail!(codes::ORDINARY_THREAD_REQUIRED),
         };
         let reader = self.profile_reader_owned(account)?;
@@ -30,7 +30,7 @@ impl Core {
             return Ok(None);
         }
         let request =
-            byp_contact::setting_request(&self.account_state(account)?, username, setting, on)?;
+            clawbot::setting_request(&self.account_state(account)?, username, setting, on)?;
         Ok(Some(request))
     }
 

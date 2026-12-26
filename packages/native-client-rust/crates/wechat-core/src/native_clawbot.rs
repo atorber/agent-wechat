@@ -1,7 +1,7 @@
 //! Sends to WeChat ClawBot chats, which go through their own service.
 use super::*;
 use crate::upstream::media::{MediaBody, MediaSubmission};
-use wechat_protocol::byp_send::ClawBotMessage;
+use wechat_protocol::clawbot::ClawBotMessage;
 use wechat_protocol::media_send::{MediaSendResult, SendStatus};
 use wechat_protocol::TextSendResult;
 
@@ -30,7 +30,7 @@ impl BoundUpstream {
     ) -> Result<MediaSendResult> {
         mirror(&self.client, state, async |request| {
             request
-                .send_clawbot(destination, client_id, message, before_submit)
+                .send_clawbot_guarded(destination, client_id, message, before_submit)
                 .await
         })
     }
@@ -50,10 +50,16 @@ impl BoundUpstream {
                 reservation: None,
             } => ClawBotMessage::File(Box::new(upload.clone())),
             MediaBody::Image(upload) => ClawBotMessage::Image(Box::new(upload.clone())),
-            MediaBody::Video { upload, seconds } => ClawBotMessage::Video {
-                upload: Box::new(upload.clone()),
-                play_seconds: seconds,
-            },
+            MediaBody::Video { upload, seconds } => {
+                anyhow::ensure!(
+                    upload.original.is_none(),
+                    wechat_error::codes::CLAWBOT_SEND_UNSUPPORTED
+                );
+                ClawBotMessage::Video {
+                    upload: Box::new(upload.clone()),
+                    play_seconds: seconds,
+                }
+            }
             MediaBody::UploadedVoice {
                 upload,
                 duration_ms,

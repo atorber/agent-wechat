@@ -2,7 +2,7 @@
 use super::*;
 use crate::async_bridge::block_on;
 use wechat_error::codes;
-use wechat_protocol::byp_sync::is_clawbot_chat;
+use wechat_protocol::clawbot::is_clawbot_chat;
 use wechat_protocol::{AccountPersistence, AsyncAccountRequest, NativeClient};
 
 #[path = "native_clawbot.rs"]
@@ -720,7 +720,7 @@ impl crate::upstream::Upstream for BoundUpstream {
         })
     }
     forward!(sync_typing_tickets(synckey: u64, scene: u32) -> wechat_protocol::typing::TypingTicketSyncReply => sync_typing_tickets);
-    forward!(clawbot_sync(position: &[u8]) -> wechat_protocol::byp_sync::BypSyncPage => clawbot_sync);
+    forward!(clawbot_sync(position: &[u8]) -> wechat_protocol::clawbot::ClawBotSyncPage => clawbot_sync);
     fn notify_session_mark(
         &self,
         state: &mut AccountState,
@@ -801,7 +801,7 @@ impl crate::upstream::Upstream for BoundUpstream {
     ) -> Result<wechat_protocol::TextSendResult> {
         if is_clawbot_chat(destination) {
             let id = client_message_id.to_string();
-            let message = wechat_protocol::byp_send::ClawBotMessage::Text(content.into());
+            let message = wechat_protocol::clawbot::ClawBotMessage::Text(content.into());
             let sent = self.send_clawbot(state, destination, &id, message, before_submit)?;
             return Ok(clawbot::text_result(sent));
         }

@@ -5,11 +5,13 @@ use crate::{protobuf as p, wire, AccountState, Service, ServiceRejected};
 use anyhow::{ensure, Context, Result};
 
 /// The command number of `bypsync`.
-pub const CGI: u16 = 3673;
+pub(crate) const CGI: u16 = 3673;
 /// The short-link path of `bypsync`.
-pub const PATH: &str = "/cgi-bin/micromsg-bin/bypsync";
+pub(crate) const PATH: &str = "/cgi-bin/micromsg-bin/bypsync";
 /// The selector that carries ClawBot chats.
-pub const CLAWBOT_SELECTOR: u32 = 24;
+pub(crate) const CLAWBOT_SELECTOR: u32 = 24;
+/// Largest sync position sent or accepted for the ClawBot stream (64 KiB).
+const MAX_POSITION_BYTES: usize = 64 * 1024;
 /// The scene of a sync started by a notice.
 const SCENE_NOTIFIED: u64 = 3;
 /// The item command that adds a message.
@@ -20,9 +22,9 @@ pub fn is_clawbot_chat(id: &str) -> bool {
     id.ends_with("@weclaw")
 }
 
-/// One accepted page.
+/// One accepted page of the ClawBot sync stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BypSyncPage {
+pub struct ClawBotSyncPage {
     /// The position to send with the next request.
     pub position: Vec<u8>,
     /// Whether the server has more for this selector.
@@ -35,7 +37,11 @@ pub struct BypSyncPage {
 }
 
 /// The request for the page after `position`, which is empty the first time.
-pub fn request(state: &AccountState, position: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn request(state: &AccountState, position: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        position.len() <= MAX_POSITION_BYTES,
+        "ClawBot sync position is too large"
+    );
     p::message(&[
         p::bytes(1, &wire::base_request(&state.device, state.uin, 0)?),
         p::uint(2, u64::from(CLAWBOT_SELECTOR)),
@@ -46,17 +52,22 @@ pub fn request(state: &AccountState, position: &[u8]) -> Result<Vec<u8>> {
 
 /// Read a reply. A refusal, or a reply without a position, is an error and
 /// leaves the position unchanged.
-pub fn response(raw: &[u8]) -> Result<BypSyncPage> {
+pub(crate) fn response(raw: &[u8]) -> Result<ClawBotSyncPage> {
+    ensure!(
+        raw.len() <= crate::MAX_MESSAGE_BYTES,
+        "ClawBot sync reply is too large"
+    );
     let fields = p::decode(raw)?;
-    let base = p::decode(p::data(&fields, 1)?)?;
-    if let Some(p::Value::Varint(code)) = p::optional(&base, 1)? {
-        ServiceRejected::check(Service::ClawBot, *code as u32 as i32)?;
-    }
+    ServiceRejected::check(Service::ClawBot, p::base_code(&fields)?)?;
     let position = p::optional_data(&fields, 3)?
         .filter(|position| !position.is_empty())
         .context("ClawBot sync reply has no position")?
         .to_vec();
-    let mut page = BypSyncPage {
+    ensure!(
+        position.len() <= MAX_POSITION_BYTES,
+        "ClawBot sync position is too large"
+    );
+    let mut page = ClawBotSyncPage {
         position,
         more: false,
         messages: Vec::new(),
@@ -154,5 +165,26 @@ mod tests {
         let refused = p::message(&[p::bytes(1, &p::int32(1, -13)), p::bytes(3, &[10, 0])]).unwrap();
         assert!(crate::is_session_rejected(&response(&refused).unwrap_err()));
         assert!(response(&p::bytes(1, &p::uint(1, 0))).is_err());
+    }
+
+    #[test]
+    fn missing_or_wrong_typed_base_code_is_an_error() {
+        let missing_code = p::message(&[p::bytes(1, &[]), p::bytes(3, &[10, 0])]).unwrap();
+        assert!(response(&missing_code).is_err());
+        let wrong_type =
+            p::message(&[p::bytes(1, &p::bytes(1, b"bad")), p::bytes(3, &[10, 0])]).unwrap();
+        assert!(response(&wrong_type).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_position_or_reply() {
+        let state = crate::clawbot::send::tests::state();
+        let oversized_pos = vec![1u8; MAX_POSITION_BYTES + 1];
+        assert!(request(&state, &oversized_pos).is_err());
+        let reply_big_pos =
+            p::message(&[p::bytes(1, &p::uint(1, 0)), p::bytes(3, &oversized_pos)]).unwrap();
+        assert!(response(&reply_big_pos).is_err());
+        let reply_too_large = vec![0u8; crate::MAX_MESSAGE_BYTES + 1];
+        assert!(response(&reply_too_large).is_err());
     }
 }

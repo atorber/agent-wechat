@@ -919,7 +919,7 @@ pub trait Upstream: Send + Sync {
         &self,
         _state: &mut AccountState,
         _position: &[u8],
-    ) -> Result<wechat_protocol::byp_sync::BypSyncPage> {
+    ) -> Result<wechat_protocol::clawbot::ClawBotSyncPage> {
         bail!(unavailable(self.kind()))
     }
     /// Direct typing delivery used by the local simulator without polling a long-link mailbox.

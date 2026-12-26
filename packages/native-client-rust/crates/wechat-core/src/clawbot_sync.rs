@@ -7,7 +7,7 @@
 //! the profile are not added twice. What else a page holds is staged with it and
 //! kept like any other sync command this build cannot apply.
 use super::*;
-use wechat_protocol::byp_sync::BypSyncPage;
+use wechat_protocol::clawbot::ClawBotSyncPage;
 use wechat_protocol::wire::{SyncBatch, SyncCommand};
 
 const POSITION: &str = "clawbot-received-position";
@@ -18,7 +18,7 @@ pub(super) const CAUGHT_UP: &str = "clawbot-caught-up";
 const ADD_MESSAGE: i32 = 5;
 /// The command that marks an item of this stream that is no message. NewSync
 /// has no such command, so it is kept and skipped as unknown.
-const OTHER_ITEM: i32 = wechat_protocol::byp_sync::CGI as i32;
+const OTHER_ITEM: i32 = 3673;
 /// Most pages read at once; the next heartbeat goes on from there.
 const PAGE_LIMIT: usize = 8;
 
@@ -46,6 +46,29 @@ impl Core {
         fence: &SessionFence,
         retry: Retry,
     ) -> Result<()> {
+        self.clawbot_sync_and_refresh(account, fence, retry, true)
+            .await
+    }
+
+    /// Catch up on ClawBot messages when the push session connects, marking
+    /// the stream caught up so subsequent live replies alert, and refresh all
+    /// saved ClawBot contact records once.
+    pub(super) async fn clawbot_sync_on_connect(
+        self: &Arc<Self>,
+        account: &str,
+        fence: &SessionFence,
+    ) -> Result<()> {
+        self.clawbot_sync_and_refresh(account, fence, Retry::Heartbeat, false)
+            .await
+    }
+
+    async fn clawbot_sync_and_refresh(
+        self: &Arc<Self>,
+        account: &str,
+        fence: &SessionFence,
+        retry: Retry,
+        missing_contacts_only: bool,
+    ) -> Result<()> {
         let run = self.run_clawbot_sync(account, fence).await;
         {
             let mut retries = self.clawbot_retries.lock().unwrap();
@@ -57,9 +80,18 @@ impl Core {
         }
         let mut run = run.map(drop);
         if run.is_ok() {
-            run = self.refresh_clawbot_contacts(account, fence, true).await;
+            run = self
+                .refresh_clawbot_contacts(account, fence, missing_contacts_only)
+                .await;
         }
         self.sync_outcome(crate::SyncWork::ClawBotSyncFailed, run)
+    }
+
+    /// Drop any scheduled ClawBot retry for `account` (e.g. on logout or reset).
+    pub(crate) fn forget_clawbot(&self, account: &str) {
+        if let Ok(mut retries) = self.clawbot_retries.lock() {
+            retries.remove(account);
+        }
     }
 
     /// Make up for a failed sync, if there is one: at `now` when its time has
@@ -106,11 +138,6 @@ impl Core {
                     runtime: tokio::runtime::Handle::current(),
                 };
                 let mut state = core.push_state(&owned, &active)?;
-                if core.cursor(&owned)?.is_empty() {
-                    // The message sync runs first: its journal, which these
-                    // messages share, has no SyncKey to keep yet.
-                    return Ok(false);
-                }
                 let expected = core
                     .store
                     .runtime(&owned, "account-state")?
@@ -142,7 +169,7 @@ impl Core {
     }
 
     /// Stage what a page holds, save its position, then apply what is pending.
-    fn commit_clawbot_page(&self, account: &str, page: BypSyncPage, more: bool) -> Result<()> {
+    fn commit_clawbot_page(&self, account: &str, page: ClawBotSyncPage, more: bool) -> Result<()> {
         let command = |id| move |payload| SyncCommand { id, payload };
         let commands: Vec<_> = page
             .messages
@@ -155,18 +182,17 @@ impl Core {
             let batch = SyncBatch {
                 code: 0,
                 flags: 0,
-                cursor: self.cursor(account)?,
+                cursor: Vec::new(),
                 commands,
                 continuation: false,
             };
             let raw = zeroize::Zeroizing::new(serde_json::to_vec(&batch)?);
             let id = format!("clawbot:{:x}", Sha256::digest(raw.as_slice()));
             let origin = if caught_up { "live" } else { "catchup" };
-            self.store.stage_sync_if_new(
+            self.store.stage_sync_without_cursor_if_new(
                 account,
                 &id,
                 &self.vault.seal(account, &format!("apply:{id}"), &raw)?,
-                &self.vault.seal(account, "received-cursor", &batch.cursor)?,
                 origin,
             )?;
         }

@@ -1,29 +1,29 @@
 //! Account-owned requests of WeChat ClawBot chats, which have their own sync
 //! and send services.
 use super::*;
-use crate::byp_send::ClawBotMessage;
+use crate::clawbot::{send, sync, ClawBotMessage, ClawBotSyncPage};
 use crate::transport::MaybeSend;
 
 impl NativeClient {
     /// Read the ClawBot page after `position` (CGI 3673, `bypsync`).
-    pub async fn clawbot_sync(&self, position: &[u8]) -> Result<crate::byp_sync::BypSyncPage> {
+    pub async fn clawbot_sync(&self, position: &[u8]) -> Result<ClawBotSyncPage> {
         let position = position.to_vec();
         self.account_single_rpc(
             move |state| {
                 Ok((
-                    crate::byp_sync::CGI,
-                    Cow::Borrowed(crate::byp_sync::PATH),
-                    crate::byp_sync::request(state, &position)?,
+                    sync::CGI,
+                    Cow::Borrowed(sync::PATH),
+                    sync::request(state, &position)?,
                 ))
             },
-            |_, raw| crate::byp_sync::response(&raw),
+            |_, raw| sync::response(&raw),
         )
         .await
     }
 
     /// Send one message to a ClawBot chat (CGI 3862, `bypsend`), checking
     /// `before_submit` right before transport handoff. No retry is performed.
-    pub async fn send_clawbot<F>(
+    pub async fn send_clawbot_guarded<F>(
         &self,
         destination: &str,
         client_id: &str,
@@ -37,12 +37,12 @@ impl NativeClient {
         self.account_single_rpc_guarded(
             move |state| {
                 Ok((
-                    crate::byp_send::CGI,
-                    Cow::Borrowed(crate::byp_send::PATH),
-                    crate::byp_send::request(state, &destination, &client_id, &message)?,
+                    send::CGI,
+                    Cow::Borrowed(send::PATH),
+                    send::request(state, &destination, &client_id, &message)?,
                 ))
             },
-            |_, raw| crate::byp_send::response(&raw),
+            |_, raw| send::response(&raw),
             before_submit,
         )
         .await
@@ -54,7 +54,7 @@ impl NativeClient {
         notification: &crate::SessionReadNotification,
     ) -> Result<crate::SessionReadReply> {
         let notification = notification.clone();
-        self.clawbot_status(move |state| crate::byp_send::read_request(state, &notification))
+        self.clawbot_status(move |state| send::read_request(state, &notification))
             .await
     }
 
@@ -65,7 +65,7 @@ impl NativeClient {
         notification: &crate::SessionMarkNotification,
     ) -> Result<crate::SessionReadReply> {
         let notification = notification.clone();
-        self.clawbot_status(move |state| crate::byp_send::mark_request(state, &notification))
+        self.clawbot_status(move |state| send::mark_request(state, &notification))
             .await
     }
 
@@ -74,13 +74,7 @@ impl NativeClient {
         F: FnOnce(&AccountState) -> Result<Vec<u8>> + MaybeSend + 'static,
     {
         self.account_single_rpc(
-            move |state| {
-                Ok((
-                    crate::byp_send::CGI,
-                    Cow::Borrowed(crate::byp_send::PATH),
-                    request(state)?,
-                ))
-            },
+            move |state| Ok((send::CGI, Cow::Borrowed(send::PATH), request(state)?)),
             |_, raw| crate::client::status_notify::response(&raw),
         )
         .await

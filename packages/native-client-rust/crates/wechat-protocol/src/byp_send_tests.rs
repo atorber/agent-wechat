@@ -142,6 +142,16 @@ fn video_file_and_voice_use_their_own_fields() {
     let voice = inner(&voice, 109);
     assert_eq!(numbers(&voice, &[1, 2, 3]), [4, 1500, 300]);
     assert_eq!(p::data(&voice, 6).unwrap(), b"file");
+
+    let original_video = ClawBotMessage::Video {
+        upload: Box::new(UploadedVideo {
+            video: uploaded(MediaQuality::Video, 700),
+            thumbnail: uploaded(MediaQuality::Thumbnail, 50),
+            original: Some(uploaded(MediaQuality::Video, 900)),
+        }),
+        play_seconds: 6,
+    };
+    assert!(request(&state(), BOT, "client", &original_video).is_err());
 }
 
 #[test]

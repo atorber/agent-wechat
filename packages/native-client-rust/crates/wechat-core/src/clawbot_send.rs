@@ -9,7 +9,7 @@ use wechat_error::codes;
 /// always pass.
 pub(crate) fn ensure_supported(thread: &str, supported: bool) -> Result<()> {
     ensure!(
-        supported || !wechat_protocol::byp_sync::is_clawbot_chat(thread),
+        supported || !wechat_protocol::clawbot::is_clawbot_chat(thread),
         codes::CLAWBOT_SEND_UNSUPPORTED
     );
     Ok(())

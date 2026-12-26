@@ -26,6 +26,7 @@ export function nativeTriggerEligible(message: NativeMessage): boolean {
     message.direction === "incoming" &&
     !!message.senderId &&
     !isClawBotChat(message.threadId) &&
+    !isClawBotChat(message.senderId) &&
     [1, 3, 34, 42, 43, 47, 48, 49, 66, 67].includes(message.type) &&
     !(message.type === WECHAT_MESSAGE_TYPE.APP && NON_TRIGGER_APP_SUBTYPES.has(message.appMessageType ?? 0)) &&
     !(message.summary && ["transfer", "red_packet", "split_bill", "file_upload"].includes(message.summary.kind)) &&

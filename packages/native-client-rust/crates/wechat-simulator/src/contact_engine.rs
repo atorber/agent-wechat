@@ -7,12 +7,33 @@
 use super::*;
 use wechat_protocol::ContactRpc;
 
+#[path = "clawbot_engine.rs"]
+pub(super) mod clawbot;
 #[path = "label_engine.rs"]
 pub(super) mod labels;
 #[path = "contact_notes_engine.rs"]
 pub(super) mod notes;
 #[path = "openim_engine.rs"]
 pub(super) mod openim;
+
+/// Whether `peer` is a seeded WeCom, ClawBot or Official Account fixture peer.
+pub(super) fn is_seeded_peer(db: &Connection, account: &str, peer: &str) -> Result<bool> {
+    Ok(openim::is_contact(db, account, peer)?
+        || clawbot::is_known(peer)
+        || super::official_accounts::is_known(peer))
+}
+
+/// Dispatch one of the simulator's opt-in contact fixture seeds.
+pub(super) fn seed_fixture(db: &mut Connection, control: Control) -> Result<Value> {
+    match control {
+        Control::SeedWecom { account } => openim::seed_contact(db, &account),
+        Control::SeedOfficialAccounts { account } => {
+            super::official_accounts::seed_official_accounts(db, &account)
+        }
+        Control::SeedClawbot { account } => clawbot::seed_clawbot(db, &account),
+        _ => bail!("unsupported_simulator_fixture"),
+    }
+}
 
 /// Chats Only, Hide My Posts and Hide Their Posts, as contact flag bits.
 pub(super) const PRIVACY_MASKS: u64 = 0x800000 | 0x100 | 0x10000;
@@ -93,6 +114,7 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &ContactRpc) -
         810 => openim::sync(&tx, &session.account, &fields)?,
         3990 => privacy(&tx, &session.account, &fields)?,
         635..=639 => labels::mutate(&tx, &session.account, rpc.cgi, &fields)?,
+        12607 => clawbot::oplog(&fields)?,
         _ => bail!("unsupported_simulator_contact_operation"),
     };
     tx.commit()?;

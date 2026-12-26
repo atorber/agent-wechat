@@ -2,7 +2,7 @@
 //! and mute. They are read again when the push session starts, when a notice
 //! says one changed, and once a chat without a record gets a message.
 use super::*;
-use wechat_protocol::byp_contact;
+use wechat_protocol::clawbot;
 use wechat_protocol::ContactLookup;
 
 impl Core {
@@ -35,13 +35,13 @@ impl Core {
                 .store
                 .runtime(&account, "account-state")?
                 .context(codes::AUTH_REQUIRED)?;
-            let request = byp_contact::contacts_request(&state, &chats)?;
+            let request = clawbot::contacts_request(&state, &chats)?;
             let upstream = core.account_upstream(&account)?;
             let raw = permit.transfer(&core, &account, || {
                 upstream.contact_rpc_raw(&mut state, &request)
             })?;
             core.save_push_state(&account, &state, &expected, &fence)?;
-            let contacts = byp_contact::contacts_response(&raw)?;
+            let contacts = clawbot::decode_contacts_response(&raw)?;
             let lookup = ContactLookup {
                 contacts,
                 results: Vec::new(),
@@ -58,7 +58,7 @@ impl Core {
         let reader = self.profile_reader_owned(account)?;
         let query = wechat_profile::ListQuery {
             search: Some("@weclaw".into()),
-            limit: Some(byp_contact::CONTACT_LIMIT),
+            limit: Some(clawbot::CONTACT_LIMIT),
             ..Default::default()
         };
         let mut chats: Vec<String> = reader
@@ -66,7 +66,7 @@ impl Core {
             .items
             .into_iter()
             .map(|chat| chat.username)
-            .filter(|id| wechat_protocol::byp_sync::is_clawbot_chat(id))
+            .filter(|id| clawbot::is_clawbot_chat(id))
             .collect();
         if missing {
             let muted = reader.thread_muted(&chats)?;

@@ -22,7 +22,7 @@ impl Core {
         on: bool,
         expected_version: Option<&str>,
     ) -> Result<Option<ContactRpc>> {
-        if wechat_protocol::byp_sync::is_clawbot_chat(username) {
+        if wechat_protocol::clawbot::is_clawbot_chat(username) {
             return self.clawbot_flag_rpc(account, username, flag, on);
         }
         match flag {
