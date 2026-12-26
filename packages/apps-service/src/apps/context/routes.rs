@@ -447,14 +447,19 @@ pub(super) async fn upsert_soul(
         my_role: store::clean_text(&body.my_role, MAX_SOUL_FIELD_CHARS),
         ai_guidance: store::clean_text(&body.ai_guidance, MAX_SOUL_FIELD_CHARS),
     };
-    let profile = ctx
+    let (server_id, account_id, thread_id) = (
+        input.server_id.clone(),
+        input.account_id.clone(),
+        input.thread_id.clone(),
+    );
+    let bundle = ctx
         .db
-        .run(move |conn| store::upsert_profile(conn, &input))
+        .run(move |conn| {
+            let _ = store::upsert_profile(conn, &input)?;
+            store::soul_bundle(conn, &server_id, &account_id, &thread_id)
+        })
         .await?;
-    Ok(Json(SoulResponse {
-        profile: Some(profile),
-        group_members: Vec::new(),
-    }))
+    Ok(Json(soul_response(bundle)))
 }
 
 pub(super) async fn upsert_member(

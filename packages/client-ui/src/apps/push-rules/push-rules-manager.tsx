@@ -399,10 +399,15 @@ function PushRuleForm({
     }
     setTest({ status: "sending" });
     try {
+      const trimmedUrl = form.webhookUrl.trim();
       const result = await testPushRule({
         serverId,
         accountId,
-        ...(rule ? { ruleId: rule.id } : { targetKind: form.targetKind, webhookUrl: form.webhookUrl, ruleName: form.name }),
+        ...(trimmedUrl
+          ? { targetKind: form.targetKind, webhookUrl: trimmedUrl, ruleName: form.name }
+          : rule
+            ? { ruleId: rule.id, targetKind: form.targetKind, ruleName: form.name }
+            : { targetKind: form.targetKind, webhookUrl: form.webhookUrl, ruleName: form.name }),
       });
       setTest({ status: "done", result });
     } catch (error) {

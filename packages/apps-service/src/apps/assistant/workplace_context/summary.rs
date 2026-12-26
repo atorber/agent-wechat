@@ -101,10 +101,13 @@ fn parse_tz_offset(raw: Option<&str>) -> Result<i64, ApiError> {
 
 fn valid_day(raw: &str, field: &str) -> Result<i64, ApiError> {
     if raw.len() != 10
-        || !raw
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| [4, 7].contains(&index) || byte.is_ascii_digit())
+        || !raw.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
     {
         return Err(ApiError::bad_request(format!("{field} must be YYYY-MM-DD")));
     }

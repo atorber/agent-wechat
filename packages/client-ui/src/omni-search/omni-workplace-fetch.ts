@@ -5,9 +5,9 @@ import type { LocalHit } from "./omni-search-types.ts";
 /** Minimal shapes for the apps-service Workplace items the Workplace section reads. */
 type WorkCircleListItem = { threadId?: string; displayName?: string; company?: string; stage?: string };
 type TodoListItem = { id?: string; threadId?: string; text?: string };
-type FileListItem = { threadId?: string; messageId?: string; fileName?: string };
-type LinkListItem = { threadId?: string; messageId?: string; title?: string; url?: string };
-type NoteListItem = { threadId?: string; title?: string; contentMd?: string };
+type FileListItem = { id?: string; threadId?: string; messageId?: string; fileName?: string };
+type LinkListItem = { id?: string; threadId?: string; messageId?: string; title?: string; url?: string };
+type NoteListItem = { id?: string; threadId?: string; title?: string; contentMd?: string };
 
 const WORKPLACE_SECTION_CAP = 12;
 
@@ -75,7 +75,7 @@ export async function fetchWorkplaceHits(client: AppsClient, serverId: string, a
       const name = item.fileName?.trim() || "";
       if (folded && !name.toLowerCase().includes(folded)) continue;
       push({
-        id: `file:${item.messageId ?? item.threadId ?? ""}`,
+        id: `file:${item.id ?? item.messageId ?? item.threadId ?? ""}`,
         thread: item.threadId,
         name: name || t("omniSearch.workplaceFile"),
         subtitle: t("omniSearch.workplaceFile"),
@@ -90,7 +90,7 @@ export async function fetchWorkplaceHits(client: AppsClient, serverId: string, a
       const name = item.title?.trim() || item.url?.trim() || "";
       if (folded && !`${name} ${item.url ?? ""}`.toLowerCase().includes(folded)) continue;
       push({
-        id: `link:${item.messageId ?? item.threadId ?? ""}`,
+        id: `link:${item.id ?? item.messageId ?? item.threadId ?? ""}`,
         thread: item.threadId,
         name: name || t("omniSearch.workplaceLink"),
         subtitle: item.url?.trim() || t("omniSearch.workplaceLink"),
@@ -105,7 +105,7 @@ export async function fetchWorkplaceHits(client: AppsClient, serverId: string, a
       const name = item.title?.trim() || "";
       if (folded && !`${name} ${item.contentMd ?? ""}`.toLowerCase().includes(folded)) continue;
       push({
-        id: `note:${item.threadId ?? ""}`,
+        id: `note:${item.id ?? item.threadId ?? ""}`,
         thread: item.threadId,
         name: name || t("omniSearch.workplaceNote"),
         subtitle: item.contentMd?.trim()?.slice(0, 120) || t("omniSearch.workplaceNote"),

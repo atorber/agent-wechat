@@ -80,11 +80,16 @@ export function SoulEditor({ scope, client, chatBridge, isGroup, kind, profile, 
     setAiGuidance(draft.aiGuidance);
     const next: Record<string, MemberDraft> = {};
     for (const member of draft.suggestedMembers) {
-      const id = member.memberId?.trim() || member.displayName.trim();
+      const displayName = member.displayName.trim();
+      const memberId = member.memberId?.trim() ?? "";
+      const matched =
+        (memberId ? participants.find((p) => p.id === memberId) : undefined) ??
+        (displayName ? participants.find((p) => p.name.trim().toLowerCase() === displayName.toLowerCase()) : undefined);
+      const id = matched?.id || memberId || displayName;
       if (!id) continue;
       next[id] = {
         memberId: id,
-        displayName: member.displayName,
+        displayName: member.displayName || matched?.name || id,
         roleTag: member.roleTag,
         personaNote: member.personaNote,
       };
@@ -200,12 +205,15 @@ function MemberTagger({
   onError: (message: string | null) => void;
 }) {
   const savedById = new Map(groupMembers.map((member) => [member.memberId, member]));
-  // Active speakers first, then saved members that are no longer speaking.
+  // Active speakers first, then saved members, then AI-drafted members not yet matched.
   const rows = [
     ...participants.map((participant) => ({ id: participant.id, name: participant.name })),
     ...groupMembers
       .map((member) => ({ id: member.memberId, name: member.displayName }))
       .filter((row) => !participants.some((participant) => participant.id === row.id)),
+    ...Object.values(memberDrafts)
+      .map((member) => ({ id: member.memberId, name: member.displayName }))
+      .filter((row) => !participants.some((participant) => participant.id === row.id) && !groupMembers.some((member) => member.memberId === row.id)),
   ].filter((row, index, all) => all.findIndex((other) => other.id === row.id) === index);
 
   const valueFor = (id: string, name: string): MemberDraft => {

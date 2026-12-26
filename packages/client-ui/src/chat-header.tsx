@@ -98,21 +98,23 @@ export function ChatHeader({
   // Keep the header's Work Circle membership in step with the active chat.
   useEffect(() => {
     if (!selectedId || !accountId) return;
-    void contextStore.loadWorkCircle(client, here.server, accountId);
+    void contextStore.loadWorkCircle(client, here.server, accountId).catch(() => {});
   }, [client, here.server, accountId, selectedId]);
 
   const toggleWorkCircle = () => {
     if (!contextScope) return;
     if (inWorkCircle) {
-      void contextStore.removeWorkCircle(client, contextScope);
+      void contextStore.removeWorkCircle(client, contextScope).catch(() => {});
     } else {
-      void contextStore.saveWorkCircle(client, contextScope, {
-        kind: isGroup ? "group" : "direct",
-        displayName: selectedName || contextScope.threadId,
-        company: "",
-        stage: "contacting",
-        pinnedNote: "",
-      });
+      void contextStore
+        .saveWorkCircle(client, contextScope, {
+          kind: isGroup ? "group" : "direct",
+          displayName: selectedName || contextScope.threadId,
+          company: "",
+          stage: "contacting",
+          pinnedNote: "",
+        })
+        .catch(() => {});
     }
   };
 

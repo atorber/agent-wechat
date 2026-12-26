@@ -235,7 +235,7 @@ export function OmniLocalResultRow({
             requestAction(hit.request)
           ) : hit.kind === "messages" ? (
             t("contactsUi.view")
-          ) : hit.kind === "favorites" || hit.kind === "moments" ? (
+          ) : hit.kind === "favorites" || hit.kind === "moments" || hit.kind === "workplace" ? (
             t("omniSearch.open")
           ) : (
             <>

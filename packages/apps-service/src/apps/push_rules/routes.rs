@@ -238,7 +238,15 @@ async fn handle_test_rule(
             };
             let url = decrypt_url(&state.ctx.cipher, &rule.webhook_url_enc)?;
             let url = validate_webhook_url_with_policy(&url, state.allow_loopback)?;
-            (rule.name, rule.target_kind, url)
+            let rule_name = body
+                .rule_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rule.name)
+                .to_string();
+            let target_kind = body.target_kind.unwrap_or(rule.target_kind);
+            (rule_name, target_kind, url)
         }
         None => {
             let url = match body.webhook_url {

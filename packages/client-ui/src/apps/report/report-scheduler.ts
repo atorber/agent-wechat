@@ -184,6 +184,7 @@ export function useReportScheduler({ client, serverId, accountId, connection, ac
         }
       },
       async hasReportForDay(day) {
+        if (emptyYesterdayChecked.has(day)) return true;
         const res = await client.request<{ report: { threadId?: string } | null }>("GET", `/v1/apps/report/reports/${day}?${query}`);
         return res.report != null && (res.report.threadId ?? "") === "";
       },
@@ -196,12 +197,16 @@ export function useReportScheduler({ client, serverId, accountId, connection, ac
           until,
           threadIds ? { threadIds, resolveName: resolve } : { kind: "all", resolveName: resolve },
         );
-        if (digest.messages.length === 0) return false;
+        if (digest.messages.length === 0) {
+          if (day < localDayString(new Date())) emptyYesterdayChecked.add(day);
+          return false;
+        }
         await reportStore.generate(client, { ...scope, threadId: "" }, day, digest, timezone);
         return true;
       },
     };
 
+    const emptyYesterdayChecked = new Set<string>();
     let cancelled = false;
     let running = false;
     let timer: number | undefined;

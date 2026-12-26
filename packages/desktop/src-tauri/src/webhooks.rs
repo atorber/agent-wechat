@@ -314,27 +314,33 @@ pub async fn enqueue(
         return;
     };
 
-    // Best-effort forward to the apps-service push-rules engine. This is
-    // independent of the legacy single-URL webhook and runs detached so it can
-    // never delay or fail the notification listen loop.
+    // Best-effort forward to the apps-service push-rules engine with a bounded
+    // concurrency cap so bursts cannot flood apps-service or stall the listen loop.
     {
-        let forward_app = app.clone();
-        let forward_server = server_id.clone();
-        let forward_account = account.to_string();
-        let forward_message_id = message_id.to_string();
-        let forward_cursor = cursor.to_string();
-        let forward_message = message.clone();
-        tauri::async_runtime::spawn(async move {
-            forward_to_push_rules(
-                &forward_app,
-                &forward_server,
-                &forward_account,
-                &forward_message_id,
-                &forward_cursor,
-                &forward_message,
-            )
-            .await;
-        });
+        static PUSH_RULES_IN_FLIGHT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let sem = PUSH_RULES_IN_FLIGHT
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)));
+        if let Ok(permit) = sem.clone().try_acquire_owned() {
+            let forward_app = app.clone();
+            let forward_server = server_id.clone();
+            let forward_account = account.to_string();
+            let forward_message_id = message_id.to_string();
+            let forward_cursor = cursor.to_string();
+            let forward_message = message.clone();
+            tauri::async_runtime::spawn(async move {
+                let _permit = permit;
+                forward_to_push_rules(
+                    &forward_app,
+                    &forward_server,
+                    &forward_account,
+                    &forward_message_id,
+                    &forward_cursor,
+                    &forward_message,
+                )
+                .await;
+            });
+        }
     }
 
     // The legacy single-URL webhook stays gated on its own setting.
