@@ -1,7 +1,8 @@
-import { Link2, NotebookPen } from "lucide-react";
+import { FileText, Link2, NotebookPen } from "lucide-react";
 import { t } from "../i18n.ts";
 import { assistantApp } from "./assistant/index.ts";
 import { filesApp } from "./files/index.ts";
+import { linksApp } from "./links/index.ts";
 import { reportApp } from "./report/index.ts";
 import { todoApp } from "./todo/index.ts";
 import type { AppDefinition, AppId } from "./types.ts";
@@ -15,12 +16,7 @@ export const APP_REGISTRY: readonly AppDefinition[] = [
   reportApp,
   todoApp,
   filesApp,
-  {
-    id: "links",
-    icon: Link2,
-    label: () => t("sidePanel.apps.links.label"),
-    description: (name) => t("sidePanel.apps.links.description", { name }),
-  },
+  linksApp,
   {
     id: "notes",
     icon: NotebookPen,
