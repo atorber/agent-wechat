@@ -1394,6 +1394,7 @@
     "fileNotSaved": "文件未能保存，请重新下载。"
   },
   "desktopShell": {
+    "clawBot": "微信 ClawBot",
     "previewServiceNotification": "新通知",
     "reminderNotification": "提醒",
     "serviceNotification": "服务通知",
@@ -1818,6 +1819,7 @@
     "positionConvertedWgs84": "WGS-84，即 GPS 使用的坐标系。微信自身的坐标在中国大陆与之不同。"
   },
   "main": {
+    "textUnavailable": "此文本无法在此处显示，可能是因为内容太长。请在手机上的微信中打开。",
     "officialAccounts": "公众号",
     "refreshing": "正在刷新",
     "favorites": "收藏",
@@ -2341,6 +2343,7 @@
     "uncertain": "转发状态不确定。再次尝试前，请先查看目标聊天。"
   },
   "session": {
+    "clawBotSendUnsupported": "ClawBot 聊天只支持文本、图片、普通画质视频、不超过 25 MB 的文件和语音消息，不支持引用。",
     "invalidReminderId": "该提醒 ID 无效。",
     "invalidReminderTime": "提醒时间须晚于当前时间 5 分钟以上。",
     "reminderMessageUnsupported": "微信不支持为这类消息设置提醒。",
@@ -2602,6 +2605,7 @@
   },
   "threadPreview": {
     "attachment": "附件",
+    "clawBot": "微信 ClawBot",
     "call": "通话",
     "channelsVideo": "视频号视频",
     "fileTransfer": "文件传输助手",
