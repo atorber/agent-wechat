@@ -5,6 +5,7 @@ export type ReportChatKind = "direct" | "group";
 
 /** One chat message handed to the daily report app. */
 export type ReportDigestMessage = {
+  threadId?: string;
   chatName: string;
   chatKind: ReportChatKind;
   senderName: string;
@@ -22,6 +23,8 @@ export type ReportDigest = {
 export type ReportDigestScope = {
   /** When set, only this chat is read. */
   threadId?: string;
+  /** When set (and `threadId` is omitted), only chats in this allowlist are read. */
+  threadIds?: ReadonlySet<string> | readonly string[];
   /** When no `threadId` is given: which chats to read. Defaults to all chats. */
   kind?: "all" | ReportChatKind;
   /** Resolve a group member's sender id to a display name. */
@@ -63,12 +66,14 @@ export async function collectReportDigest(
   } while (cursor);
 
   const wantedKind = scope.kind ?? "all";
+  const allowIds = scope.threadIds ? (scope.threadIds instanceof Set ? scope.threadIds : new Set(scope.threadIds)) : null;
   const candidates = threads.filter((thread) => {
     if (thread.kind !== "direct" && thread.kind !== "group") return false;
     if (scope.threadId) {
       if (thread.id !== scope.threadId) return false;
-    } else if (wantedKind !== "all" && thread.kind !== wantedKind) {
-      return false;
+    } else {
+      if (allowIds && !allowIds.has(thread.id)) return false;
+      if (wantedKind !== "all" && thread.kind !== wantedKind) return false;
     }
     const last = thread.lastMessage?.createdAt;
     const at = last ? Date.parse(last) : Number.NaN;
@@ -121,6 +126,7 @@ async function loadThread(
       if (!text) continue;
       const senderName = isSelf ? "" : group ? (message.senderId ? resolveName?.(message.senderId)?.trim() || message.senderId : "") : chatName;
       found.push({
+        threadId: thread.id,
         chatName,
         chatKind,
         senderName,
@@ -138,16 +144,22 @@ async function loadThread(
 /** Group digest messages by conversation for the report API's `chats` field. */
 export function reportChats(digest: ReportDigest) {
   const chats: Array<{
+    threadId?: string;
     name: string;
     kind: ReportChatKind;
     messages: Array<{ senderName: string; isSelf: boolean; text: string; at: number }>;
   }> = [];
   const byChat = new Map<string, (typeof chats)[number]>();
   for (const message of digest.messages) {
-    const key = `${message.chatKind}\n${message.chatName}`;
+    const key = message.threadId ? `id\n${message.threadId}` : `${message.chatKind}\n${message.chatName}`;
     let chat = byChat.get(key);
     if (!chat) {
-      chat = { name: message.chatName, kind: message.chatKind, messages: [] };
+      chat = {
+        ...(message.threadId ? { threadId: message.threadId } : {}),
+        name: message.chatName,
+        kind: message.chatKind,
+        messages: [],
+      };
       byChat.set(key, chat);
       chats.push(chat);
     }

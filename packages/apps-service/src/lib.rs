@@ -9,6 +9,7 @@ use crate::core::{
     db::DbPool,
     indexer,
     llm::{LiveLlmService, LlmService},
+    soul,
 };
 use anyhow::{Context, Result};
 use axum::{http::HeaderValue, middleware, routing::get, Json, Router};
@@ -92,6 +93,8 @@ pub fn build_router_with_runtime(
 ) -> Result<Router> {
     db.apply_migrations(indexer::CORE_INDEXER_APP_ID, indexer::MIGRATIONS)
         .context("migrate core indexer")?;
+    db.apply_migrations(soul::CORE_SOUL_APP_ID, soul::MIGRATIONS)
+        .context("migrate core soul")?;
 
     let mut manifests = Vec::with_capacity(modules.len());
     let mut sinks = Vec::new();

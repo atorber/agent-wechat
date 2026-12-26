@@ -21,6 +21,7 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LINK_SUMMARY_TIMEOUT: Duration = Duration::from_secs(60);
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(90);
 const LLM_TEST_TIMEOUT: Duration = Duration::from_secs(45);
 /// Writing a daily report is one model turn that the service allows three
 /// minutes for. The proxy has to wait longer than that, or it would drop a
@@ -111,8 +112,12 @@ fn request_timeout(path: &str) -> Duration {
     let path_only = path.split('?').next().unwrap_or(path);
     if path_only.starts_with("/v1/apps/report/reports/") && path_only.ends_with("/generate") {
         REPORT_GENERATION_TIMEOUT
-    } else if path_only.starts_with("/v1/apps/links/items/") && path_only.ends_with("/summarize") {
+    } else if (path_only.starts_with("/v1/apps/links/items/") && path_only.ends_with("/summarize"))
+        || path_only == "/v1/apps/context/soul/draft"
+    {
         LINK_SUMMARY_TIMEOUT
+    } else if path_only == "/v1/apps/report/catch-up" {
+        CATCH_UP_TIMEOUT
     } else if path_only == "/v1/apps/llm/test"
         || (path_only.starts_with("/v1/apps/llm/providers/") && path_only.ends_with("/test"))
     {
@@ -550,6 +555,14 @@ mod tests {
             LLM_TEST_TIMEOUT
         );
         assert_eq!(request_timeout("/v1/apps/llm/providers"), REQUEST_TIMEOUT);
+        assert_eq!(
+            request_timeout("/v1/apps/context/soul/draft"),
+            LINK_SUMMARY_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout("/v1/apps/report/catch-up"),
+            CATCH_UP_TIMEOUT
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ import type { Connection } from "../connection.ts";
 import type { AppsClient } from "./client.ts";
 import type { ReportDigest } from "./report/report-source.ts";
 
-export type AppId = "assistant" | "report" | "todo" | "links" | "files" | "notes";
+export type AppId = "context" | "assistant" | "report" | "todo" | "links" | "files" | "notes";
 
 /** Conversation scope shared across all apps so data stays isolated per hub, account, and thread. */
 export type AppScope = {
@@ -22,6 +22,13 @@ export type ChatContextMessage = {
   timestamp?: string;
 };
 
+/** Lightweight speaker summary from recent chat messages and thread metadata. */
+export type ThreadParticipantSummary = {
+  id: string;
+  name: string;
+  messageCount: number;
+};
+
 /** Optional bridge giving a right-side panel app controlled access to the open chat. */
 export type AppChatBridge = {
   isGroup: boolean;
@@ -29,6 +36,9 @@ export type AppChatBridge = {
   getRecentMessages: (limit: number) => ChatContextMessage[];
   insertDraft: (text: string) => void;
   jumpToMessage?: (threadId: string, messageId: string) => void;
+  selectSidePanelApp?: (appId: AppId) => void;
+  getThreadParticipants?: () => ThreadParticipantSummary[];
+  getUnreadCount?: () => number;
   /** Collects an account's chat messages of one day for the daily report app. */
   collectReportDigest?: (since: number, until: number, scope?: { threadId?: string; kind?: "all" | "direct" | "group" }) => Promise<ReportDigest>;
 };
@@ -51,6 +61,7 @@ export type WorkplaceAppProps = {
   onBack: () => void;
   onOpenChat: (threadId: string) => void;
   onJumpToMessage: (threadId: string, messageId: string) => void;
+  onOpenWorkplaceApp?: (appId: AppId | null) => void;
   collectReportDigest: (since: number, until: number) => Promise<ReportDigest>;
 };
 

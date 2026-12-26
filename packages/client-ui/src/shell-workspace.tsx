@@ -43,7 +43,7 @@ import { AppsContext } from "./apps/apps-context.ts";
 import { appsClient } from "./apps/client.ts";
 import type { AppChatBridge, AppId, AppScope } from "./apps/types.ts";
 import { collectReportDigest } from "./apps/report/report-source.ts";
-import { messageSummary } from "./thread-preview.ts";
+import { messageSummary, threadBadgeCount } from "./thread-preview.ts";
 import { isWeComGroupId } from "./wecom.ts";
 import { SidePanel } from "./side-panel.tsx";
 import { WorkplaceWorkspace } from "./workplace/workplace-workspace.tsx";
@@ -347,6 +347,32 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
           },
           jumpToMessage(threadId, messageId) {
             router.push({ name: "message", ...here, thread: threadId, message: messageId });
+          },
+          selectSidePanelApp: onSelectSidePanelApp,
+          getUnreadCount() {
+            return selectedThread ? threadBadgeCount(selectedThread) : 0;
+          },
+          getThreadParticipants() {
+            const counts = new Map<string, { name: string; messageCount: number }>();
+            for (const message of state.messages) {
+              if (message.threadId !== state.selected || message.recall) continue;
+              const isSelf = message.direction === "outgoing" || (Boolean(account?.ownUsername) && message.senderId === account?.ownUsername);
+              if (isSelf || !message.senderId) continue;
+              const existing = counts.get(message.senderId);
+              if (existing) {
+                existing.messageCount += 1;
+              } else {
+                counts.set(message.senderId, { name: name(message.senderId), messageCount: 1 });
+              }
+            }
+            for (const member of selectedThread?.avatarMembers ?? []) {
+              const memberId = member.id?.trim();
+              if (!memberId || memberId === account?.ownUsername || counts.has(memberId)) continue;
+              counts.set(memberId, { name: member.displayName?.trim() || name(memberId), messageCount: 0 });
+            }
+            return [...counts.entries()]
+              .map(([id, info]) => ({ id, name: info.name, messageCount: info.messageCount }))
+              .sort((a, b) => b.messageCount - a.messageCount || a.name.localeCompare(b.name));
           },
           collectReportDigest(since, until, scope) {
             return collectReportDigest(connection.session.client, state.account ?? "", since, until, {

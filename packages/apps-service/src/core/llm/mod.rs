@@ -60,6 +60,8 @@ pub enum LlmPurpose {
     Assistant,
     Report,
     LinkSummary,
+    CatchUp,
+    SoulDraft,
     Test,
 }
 

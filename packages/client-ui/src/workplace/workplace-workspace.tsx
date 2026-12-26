@@ -84,6 +84,7 @@ export function WorkplaceWorkspace({
             onBack={() => router.push({ name: "workplace", ...here })}
             onOpenChat={onOpenChat}
             onJumpToMessage={onJumpToMessage}
+            onOpenWorkplaceApp={(appId) => router.push(appId ? { name: "workplace-app", ...here, app: appId } : { name: "workplace", ...here })}
             collectReportDigest={collectReportDigest}
           />
         ) : (
