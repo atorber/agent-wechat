@@ -1,5 +1,24 @@
 # @agent-wechat/desktop
 
+## 4.18.0
+
+### Minor Changes
+
+- [#1558](https://github.com/thisnick/agent-wechat/pull/1558) [`714a209`](https://github.com/thisnick/agent-wechat/commit/714a209080b98a31c356ae414fdbfe1e90d975b5) Thanks [@thisnick](https://github.com/thisnick)! - Show WeChat ClawBot chats (`*@weclaw`) and send them text, images, videos (normal quality), files up to 25 MB and voice notes (contributed by @zzojin). Texts, images, videos and files can be forwarded to them one by one, and the chats can be read, marked unread, pinned and muted. Desktop notifications cover them too and show the text of the message. Other kinds of message (including quotes, combined forwards, media sets, files over 25 MB and original-quality video) are refused with `clawbot_send_unsupported`, and OpenClaw agents never answer a ClawBot. In every chat, sending a text over 64 KiB now says that it is too long.
+
+  `wechat-protocol` adds the `clawbot` module, the ClawBot methods of `NativeClient` and `AsyncAccountRequest`, `Service::ClawBot`, `push::CLAWBOT_NOTICE`, `push::CLAWBOT_CONTACT_NOTICE`, and the `MediaQuality::Voice` variant, and marks `MediaQuality` as `#[non_exhaustive]`. Code that matches `MediaQuality` exhaustively needs an arm for `MediaQuality::Voice` and a wildcard arm.
+
+### Patch Changes
+
+- [#1556](https://github.com/thisnick/agent-wechat/pull/1556) [`42485b4`](https://github.com/thisnick/agent-wechat/commit/42485b4a024da39f6db232c6ab34703d57231910) Thanks [@zzojin](https://github.com/zzojin)! - Desktop notifications for transfers, Red Packets, split bills, Mini Programs, notes, Channels accounts and live streams, location sharing, group announcements, Group Notes, files being uploaded, forwarded chats, shared stickers, Channels videos, music and video links now say what arrived, such as "[Transfer] ￥ 1.00 · Pending confirmation", instead of "Attachment".
+
+- [#1564](https://github.com/thisnick/agent-wechat/pull/1564) [`78ecaa6`](https://github.com/thisnick/agent-wechat/commit/78ecaa6d00480806838d3cf30955498b987b8b8b) Thanks [@thisnick](https://github.com/thisnick)! - Keep marking chats read or unread fast on accounts with large contact lists while the contact catalog is reloading: refresh only the affected chat after marking unread, avoid dropping single-thread readback updates on mid-flight contact events, decouple thread-list refreshes from multi-page contact catalog reloads, let callers awaiting a refresh settle after their own pass, and coalesce repeated contact reloads without aborting or starving active passes.
+
+- [#1554](https://github.com/thisnick/agent-wechat/pull/1554) [`f1bdaa7`](https://github.com/thisnick/agent-wechat/commit/f1bdaa789edee87a081f2e7b6168aa5fa2624971) Thanks [@zzojin](https://github.com/zzojin)! - Articles published by Official Accounts no longer raise desktop notifications; they still appear in the chat list with their unread count. Notices from Official Accounts, such as payment receipts, still alert and now show the notice's title and details instead of "Shared link".
+
+- Updated dependencies [[`714a209`](https://github.com/thisnick/agent-wechat/commit/714a209080b98a31c356ae414fdbfe1e90d975b5), [`78ecaa6`](https://github.com/thisnick/agent-wechat/commit/78ecaa6d00480806838d3cf30955498b987b8b8b)]:
+  - @agent-wechat/client-ui@0.22.0
+
 ## 4.17.0
 
 ### Minor Changes
