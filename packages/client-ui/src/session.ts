@@ -514,7 +514,7 @@ export class HubSession {
       this.restoring = false;
       this.persist();
       void this.watch(account, generation, controller.signal);
-      void this.loadCatalog(account, generation).catch(() => {});
+      void this.refreshCoordinator.scheduleCatalog(account, generation, "background").catch(() => {});
       for (const send of this.value.sends) if (shouldCheckPendingSendOnActivate(send)) void this.checkSend(send.key);
     }
   }
@@ -882,7 +882,7 @@ export class HubSession {
     }
   }
   private loadCatalog(account: string, generation: number): Promise<void> {
-    return this.refreshCoordinator.scheduleCatalog(account, generation, true);
+    return this.refreshCoordinator.scheduleCatalog(account, generation, "explicit");
   }
   async refresh(account = this.value.account, generation = this.generation, catalog = true): Promise<string> {
     if (!account) return "0";
@@ -904,7 +904,7 @@ export class HubSession {
     if (this.value.selected?.endsWith("@chatroom") && (catalog || group === this.value.selected)) this.invalidateAllMentionPermission();
     const threads = this.refreshCoordinator.scheduleThreads(account, generation, catalog, group);
     if (!catalog) return threads;
-    const contacts = this.refreshCoordinator.scheduleCatalog(account, generation, false);
+    const contacts = this.refreshCoordinator.scheduleCatalog(account, generation, "debounced");
     return Promise.all([threads, contacts]).then(() => {});
   }
   async refreshMessage(account: string, messageId: string): Promise<void> {
@@ -1072,13 +1072,12 @@ export class HubSession {
       const id = event.data.contactId;
       this.contactQueries.invalidate(account, id);
     }
-    const catalogChanged = (event.kind === "metadata.changed" && event.data.kind === "contacts") || isEventKind(event, "contacts.labels.updated");
-    const contactsMayHaveChanged = catalogChanged || (event.kind === "projection.blocked" && event.data.stream === "contact");
+    const contactsMayHaveChanged =
+      (event.kind === "metadata.changed" && event.data.kind === "contacts") ||
+      (event.kind === "projection.blocked" && event.data.stream === "contact") ||
+      isEventKind(event, "contacts.labels.updated");
     if (contactsMayHaveChanged && !this.contactQueries.denied(account)) {
       this.contactQueries.invalidateAccount(account);
-    }
-    if (catalogChanged) {
-      this.refreshCoordinator.invalidateCatalog();
     }
     if (event.kind === "account.settings_updated") for (const listener of this.settingsListeners) listener(account);
     if (event.kind === "message.recalled" && typeof event.data.messageId === "string") this.invalidateMedia(account, event.data.messageId);

@@ -7,11 +7,12 @@ import {
   type NativeThread,
   type ThreadUpdatedEvent,
 } from "@agent-wechat/shared";
-import { pause } from "./session-reveal.ts";
+import { linkAbortSignals, pause } from "./session-reveal.ts";
 
 /**
  * Read every page of a cursor-paginated inventory until exhausted or stopped.
- * When `shouldStop` returns true, pagination exits early without reading further pages.
+ * When `shouldStop` returns true, pagination exits early without reading further pages
+ * while preserving page 1's `asOfEventCursor` once page 1 has resolved.
  */
 export async function inventory<T>(read: (cursor?: string) => Promise<NativePage<T>>, shouldStop?: () => boolean): Promise<{ items: T[]; cursor: string }> {
   const items = new Map<string, T>();
@@ -49,6 +50,43 @@ export function isUnreadMarkUpdate(event: NativeEvent): event is NativeEvent & {
   );
 }
 
+type LaneWaiter = {
+  targetPass: number;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+
+function addWaiter(waiters: LaneWaiter[], targetPass: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    waiters.push({ targetPass, resolve, reject });
+  });
+}
+
+function resolveWaitersUpTo(waiters: LaneWaiter[], completedPass: number): void {
+  const remaining: LaneWaiter[] = [];
+  for (const waiter of waiters) {
+    if (waiter.targetPass <= completedPass) waiter.resolve();
+    else remaining.push(waiter);
+  }
+  waiters.splice(0, waiters.length, ...remaining);
+}
+
+function resolveAllWaiters(waiters: LaneWaiter[]): void {
+  const pending = waiters.splice(0, waiters.length);
+  for (const waiter of pending) waiter.resolve();
+}
+
+function rejectAllWaiters(waiters: LaneWaiter[], error: unknown): void {
+  const pending = waiters.splice(0, waiters.length);
+  for (const waiter of pending) waiter.reject(error);
+}
+
+function clampWaiters(waiters: LaneWaiter[], maxTargetPass: number): void {
+  for (const waiter of waiters) {
+    waiter.targetPass = Math.min(waiter.targetPass, maxTargetPass);
+  }
+}
+
 type ThreadsWork = {
   account: string;
   generation: number;
@@ -56,8 +94,11 @@ type ThreadsWork = {
   again: boolean;
   selectedGroup: boolean;
   groups: Set<string>;
-  promise: Promise<void>;
+  completedPass: number;
+  waiters: LaneWaiter[];
 };
+
+export type CatalogMode = "background" | "debounced" | "explicit";
 
 type CatalogWork = {
   account: string;
@@ -65,7 +106,11 @@ type CatalogWork = {
   running: boolean;
   again: boolean;
   waitBeforeNext: boolean;
-  promise: Promise<void>;
+  immediateActive: boolean;
+  nextImmediate: boolean;
+  completedPass: number;
+  debounceAbort?: AbortController;
+  waiters: LaneWaiter[];
 };
 
 export type PointReadToken = {
@@ -99,8 +144,9 @@ export type SessionRefreshDeps = {
  * Coordinates single-thread point reads, full thread-list inventories, and contact catalog loads.
  *
  * Thread inventories and contact catalog loads run on independent coalesced lanes so a multi-page
- * contact catalog reload never delays single-thread read/unread updates or thread-list refreshes,
- * and superseded or cross-account catalog reloads abort instead of draining remaining pages.
+ * contact catalog reload never delays single-thread read/unread updates or thread-list refreshes.
+ * Callers awaiting either lane settle once one pass covering their request completes, while later
+ * events coalesce into a follow-up pass without aborting or starving an active pass.
  */
 export class SessionRefreshCoordinator {
   private readonly deps: SessionRefreshDeps;
@@ -124,12 +170,7 @@ export class SessionRefreshCoordinator {
     this.publishedInventorySeq = this.threadStateSeq;
     this.detailsRequest++;
     this.catalogAbort?.abort();
-  }
-
-  /** Invalidate any in-flight contact catalog load and abort its remaining pages immediately. */
-  invalidateCatalog(): void {
-    this.detailsRequest++;
-    this.catalogAbort?.abort();
+    this.catalogWork?.debounceAbort?.abort();
   }
 
   /** Start a single-thread point read, returning a fence token checked before publishing. */
@@ -178,15 +219,21 @@ export class SessionRefreshCoordinator {
 
   /** Coalesce thread-list (and optional selected-group) refreshes without waiting on contact catalog pages. */
   scheduleThreads(account: string, generation: number, refreshSelectedGroup: boolean, group?: string): Promise<void> {
-    // Invalidate older thread inventories immediately, before the debounce pause.
-    this.threadsRequest++;
     const previous = this.threadsWork;
     if (previous?.account === account && previous.generation === generation) {
-      previous.again ||= previous.running;
+      if (previous.running) {
+        previous.again = true;
+      } else {
+        // Still waiting in debounce: invalidate older external inventories before the timer fires.
+        this.threadsRequest++;
+      }
       previous.selectedGroup ||= refreshSelectedGroup;
       if (group) previous.groups.add(group);
-      return previous.promise;
+      const targetPass = previous.running ? previous.completedPass + 2 : previous.completedPass + 1;
+      return addWaiter(previous.waiters, targetPass);
     }
+    // Invalidate older external thread inventories immediately, before the debounce pause.
+    this.threadsRequest++;
     const work: ThreadsWork = {
       account,
       generation,
@@ -194,79 +241,152 @@ export class SessionRefreshCoordinator {
       again: false,
       selectedGroup: refreshSelectedGroup,
       groups: new Set(group ? [group] : []),
-      promise: Promise.resolve(),
+      completedPass: 0,
+      waiters: [],
     };
     this.threadsWork = work;
-    work.promise = (async () => {
-      await pause(50, this.deps.streamSignal());
-      do {
-        if (!this.deps.isCurrent(account, generation)) return;
-        work.again = false;
-        work.running = true;
-        const withSelectedGroup = work.selectedGroup;
-        work.selectedGroup = false;
-        const groups = [...work.groups];
-        work.groups.clear();
-        const completed = await this.refreshThreads(account, generation);
-        if (!this.deps.isCurrent(account, generation)) return;
-        if (completed.request !== this.threadsRequest) work.again = true;
-        const selected = this.deps.selectedThread();
-        if (selected?.endsWith("@chatroom") && (withSelectedGroup || groups.includes(selected))) {
-          await this.deps.refreshSelectedGroup(account, selected, generation).catch(() => {});
-        }
-      } while (work.again || work.selectedGroup || work.groups.size);
-    })().finally(() => {
-      if (this.threadsWork === work) this.threadsWork = undefined;
-    });
-    return work.promise;
+    const result = addWaiter(work.waiters, 1);
+    void (async () => {
+      try {
+        await pause(50, this.deps.streamSignal());
+        do {
+          if (!this.deps.isCurrent(account, generation)) return;
+          work.again = false;
+          work.running = true;
+          const withSelectedGroup = work.selectedGroup;
+          work.selectedGroup = false;
+          const groups = [...work.groups];
+          work.groups.clear();
+          const completed = await this.refreshThreads(account, generation);
+          if (!this.deps.isCurrent(account, generation)) return;
+          if (completed.request !== this.threadsRequest) {
+            // An external refresh() superseded this pass before it published; retry for the same pass.
+            work.again = true;
+            work.selectedGroup ||= withSelectedGroup;
+            for (const item of groups) work.groups.add(item);
+            clampWaiters(work.waiters, work.completedPass + 1);
+            work.running = false;
+            continue;
+          }
+          const selected = this.deps.selectedThread();
+          if (selected?.endsWith("@chatroom") && (withSelectedGroup || groups.includes(selected))) {
+            await this.deps.refreshSelectedGroup(account, selected, generation).catch(() => {});
+          }
+          if (!this.deps.isCurrent(account, generation)) return;
+          work.completedPass++;
+          work.running = false;
+          resolveWaitersUpTo(work.waiters, work.completedPass);
+        } while (work.again || work.selectedGroup || work.groups.size);
+      } catch (error) {
+        rejectAllWaiters(work.waiters, error);
+      } finally {
+        if (this.threadsWork === work) this.threadsWork = undefined;
+        resolveAllWaiters(work.waiters);
+      }
+    })();
+    return result;
   }
 
-  /** Coalesce contact catalog reloads so at most one multi-page contact inventory runs at a time. */
-  scheduleCatalog(account: string, generation: number, immediate: boolean): Promise<void> {
+  /**
+   * Coalesce contact catalog reloads so at most one multi-page contact inventory runs at a time.
+   * Each caller's promise settles as soon as one pass covering its request completes, while events
+   * arriving during that pass coalesce into one background follow-up pass without aborting it.
+   */
+  scheduleCatalog(account: string, generation: number, mode: CatalogMode): Promise<void> {
     const previous = this.catalogWork;
     if (previous?.account === account && previous.generation === generation) {
-      if (previous.running) {
-        if (immediate) {
-          // Explicit refresh() or recover(): abort stale pages and restart right away.
-          this.invalidateCatalog();
+      const passInProgress = previous.running && !this.catalogAbort?.signal.aborted;
+      if (passInProgress) {
+        if (mode === "explicit" && !previous.immediateActive) {
+          // Explicit refresh() or recover() over a stale background/debounced pass:
+          // abort the stale pass once and start a fresh pass right away.
+          this.detailsRequest++;
+          this.catalogAbort?.abort();
           previous.again = true;
           previous.waitBeforeNext = false;
-        } else {
-          previous.again = true;
+          previous.nextImmediate = true;
+          const nextPass = previous.completedPass + 1;
+          clampWaiters(previous.waiters, nextPass);
+          return addWaiter(previous.waiters, nextPass);
+        }
+        previous.again = true;
+        if (mode === "explicit") {
+          previous.waitBeforeNext = false;
+          previous.nextImmediate = true;
+        } else if (!previous.nextImmediate) {
           previous.waitBeforeNext = true;
         }
+        return addWaiter(previous.waiters, previous.completedPass + 2);
       }
-      return previous.promise;
+      if (mode === "explicit") {
+        previous.waitBeforeNext = false;
+        previous.nextImmediate = true;
+        previous.debounceAbort?.abort();
+      }
+      return addWaiter(previous.waiters, previous.completedPass + 1);
     }
+
     const work: CatalogWork = {
       account,
       generation,
       running: false,
       again: false,
-      waitBeforeNext: !immediate,
-      promise: Promise.resolve(),
+      waitBeforeNext: mode === "debounced",
+      immediateActive: false,
+      nextImmediate: mode === "explicit",
+      completedPass: 0,
+      waiters: [],
     };
     this.catalogWork = work;
-    work.promise = (async () => {
-      if (!immediate) await pause(50, this.deps.streamSignal());
-      do {
-        if (!this.deps.isCurrent(account, generation)) return;
-        work.again = false;
-        work.waitBeforeNext = false;
-        work.running = true;
-        await this.runCatalogOnce(account, generation);
-        if (!this.deps.isCurrent(account, generation)) return;
-        if (work.again && work.waitBeforeNext) {
-          await pause(50, this.deps.streamSignal());
+    const result = addWaiter(work.waiters, 1);
+    void (async () => {
+      try {
+        if (work.waitBeforeNext) {
+          await this.pauseCatalogDebounce(work);
         }
-      } while (work.again);
-    })().finally(() => {
-      if (this.catalogWork === work) this.catalogWork = undefined;
-    });
-    return work.promise;
+        do {
+          if (!this.deps.isCurrent(account, generation)) return;
+          work.again = false;
+          work.waitBeforeNext = false;
+          work.immediateActive = work.nextImmediate;
+          work.nextImmediate = false;
+          work.running = true;
+          const completed = await this.runCatalogOnce(account, generation);
+          work.running = false;
+          work.immediateActive = false;
+          if (!this.deps.isCurrent(account, generation)) return;
+          if (completed) {
+            work.completedPass++;
+            resolveWaitersUpTo(work.waiters, work.completedPass);
+          }
+          if (work.again && work.waitBeforeNext) {
+            await this.pauseCatalogDebounce(work);
+          }
+        } while (work.again);
+      } catch (error) {
+        rejectAllWaiters(work.waiters, error);
+      } finally {
+        work.debounceAbort = undefined;
+        if (this.catalogWork === work) this.catalogWork = undefined;
+        resolveAllWaiters(work.waiters);
+      }
+    })();
+    return result;
   }
 
-  private async runCatalogOnce(account: string, generation: number): Promise<void> {
+  private async pauseCatalogDebounce(work: CatalogWork): Promise<void> {
+    const controller = new AbortController();
+    work.debounceAbort = controller;
+    const linked = linkAbortSignals(this.deps.streamSignal(), controller.signal);
+    try {
+      await pause(50, linked.signal);
+    } finally {
+      linked.cleanup();
+      if (work.debounceAbort === controller) work.debounceAbort = undefined;
+    }
+  }
+
+  private async runCatalogOnce(account: string, generation: number): Promise<boolean> {
     const request = ++this.detailsRequest;
     const controller = new AbortController();
     this.catalogAbort = controller;
@@ -289,10 +409,11 @@ export class SessionRefreshCoordinator {
       ]);
       load.catch(() => {});
       const [contacts, capabilities, accounts] = await Promise.race([load, aborted]);
-      if (signal.aborted || !this.deps.isCurrent(account, generation) || request !== this.detailsRequest) return;
+      if (signal.aborted || !this.deps.isCurrent(account, generation) || request !== this.detailsRequest) return false;
       this.deps.applyCatalog(account, generation, contacts.items, capabilities, accounts.items, applyPrivacy);
+      return true;
     } catch (error) {
-      if (signal.aborted || !this.deps.isCurrent(account, generation)) return;
+      if (signal.aborted || !this.deps.isCurrent(account, generation)) return false;
       controller.abort();
       throw error;
     } finally {

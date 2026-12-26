@@ -399,7 +399,7 @@ test("read and unread marks during a multi-page threads inventory settle immedia
   assert.equal(threadListPage1Count - page1BeforeUnread, 2, "markUnread during threads refresh should restart once, not loop again");
 });
 
-test("repeated metadata.changed (contacts) events abort superseded catalog pages and coalesce into one reload", async (t) => {
+test("repeated metadata.changed (contacts) events coalesce without aborting or starving an in-flight catalog load", async (t) => {
   const f = setupLargeAccount(t, {
     threads: [makeThread("peer")],
     totalContacts: 8600,
@@ -407,30 +407,55 @@ test("repeated metadata.changed (contacts) events abort superseded catalog pages
   await f.hub.activate("a");
   await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
 
-  const contactsBefore = f.counts.contacts;
-  const gate = f.gateContactPage(1);
+  // 1. Burst within the debounce window runs a single 43-page catalog pass.
+  const beforeDebounceBurst = f.counts.contacts;
   f.setCatalogVersion("v2");
-  const first = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
-  await gate.entered.promise;
-
-  const firstSignal = f.contactSignals.at(-1);
-  assert.ok(firstSignal && !firstSignal.aborted);
-
-  // Fire a burst of 5 metadata.changed events while the first reload is paused at page 1 of 43.
-  f.setCatalogVersion("v3");
-  const burst = [];
+  const debounced = [];
   for (let i = 0; i < 5; i++) {
-    burst.push(f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: String(22 + i) }, "a"));
+    debounced.push(f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: String(21 + i) }, "a"));
   }
+  await Promise.all(debounced);
+  assert.equal(f.counts.contacts - beforeDebounceBurst, 43, "burst within debounce window should run one 43-page pass");
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v2");
 
-  assert.equal(firstSignal.aborted, true, "superseded multi-page contact catalog must abort instead of reading all remaining pages");
-  gate.release.resolve();
-  await Promise.all([first, ...burst]);
+  // 2. Steady stream of metadata.changed events across pages of an in-flight pass must not abort/starve pass 1,
+  //    and must coalesce into one single follow-up pass with at most one contact page in flight at a time.
+  const beforeStream = f.counts.contacts;
+  let activeContactRequests = 0;
+  let maxConcurrentContactRequests = 0;
+  let streamEventsSent = 0;
+  const triggerPages = new Set([1, 5, 10, 20, 30, 40]);
+  const streamPromises = [];
+  const baseContacts = f.client.contacts;
+  f.client.contacts = async (account, options, signal) => {
+    const pageIndex = options?.cursor ? Number(options.cursor) : 0;
+    activeContactRequests++;
+    maxConcurrentContactRequests = Math.max(maxConcurrentContactRequests, activeContactRequests);
+    try {
+      if (triggerPages.has(pageIndex)) {
+        triggerPages.delete(pageIndex);
+        streamEventsSent++;
+        f.setCatalogVersion(`v3-stream-${streamEventsSent}`);
+        streamPromises.push(f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: String(30 + streamEventsSent) }, "a"));
+      }
+      return await baseContacts(account, options, signal);
+    } finally {
+      activeContactRequests--;
+    }
+  };
 
-  // Expected: 2 pages from the aborted load (p0, p1) + 43 pages from the single coalesced v3 reload = 45 pages (not 6 * 43 = 258).
-  assert.equal(f.counts.contacts - contactsBefore, 45);
-  assert.equal(f.hub.snapshot().contacts.length, 8600);
-  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3");
+  f.setCatalogVersion("v3-start");
+  const firstPass = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "29" }, "a");
+  await firstPass;
+  const signalAfterFirst = f.contactSignals.at(-1);
+  assert.equal(signalAfterFirst?.aborted, false, "steady metadata.changed events must not abort an in-flight pass");
+  assert.equal(f.hub.snapshot().contacts.length, 8600, "pass 1 must finish and publish instead of starving");
+
+  await Promise.all(streamPromises);
+  assert.equal(streamEventsSent, 6, "all 6 mid-pass metadata.changed events should have fired");
+  assert.equal(maxConcurrentContactRequests, 1, "at most one contact inventory may run at a time");
+  assert.equal(f.counts.contacts - beforeStream, 86, "pass 1 (43) plus one coalesced follow-up pass (43)");
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3-stream-6");
 });
 
 test("unread-mark thread.updated stays targeted while pin thread.updated reloads thread order without waiting on contacts", async (t) => {
@@ -687,7 +712,7 @@ test("superseded refresh preserves page-1 event cursor so reconcile never trigge
   assert.equal(messagesReads, messagesBefore, "no spurious recovery should reload history");
 });
 
-test("projection.blocked (contact) does not abort initial catalog load, while metadata.changed aborts even when single-contact reads are 403", async (t) => {
+test("projection.blocked (contact) does not abort initial catalog load, while metadata.changed reloads even when single-contact reads are 403", async (t) => {
   const f = setupLargeAccount(t, {
     threads: [makeThread("peer")],
     totalContacts: 400,
@@ -706,7 +731,7 @@ test("projection.blocked (contact) does not abort initial catalog load, while me
   await until(() => f.hub.snapshot().contacts.length === 400, "initial catalog completes after projection.blocked");
   assert.ok(Array.isArray(f.hub.snapshot().capabilities.threadPinningTargets));
 
-  // Deny contactQueries with a 403 single-contact read; metadata.changed must still abort superseded catalog pages.
+  // Deny contactQueries with a 403 single-contact read; metadata.changed still reloads contacts without aborting pass 1.
   await assert.rejects(() => f.hub.contactQueries.read("a", "wxid_c_0", new AbortController().signal));
   assert.equal(f.hub.contactQueries.denied("a"), true);
 
@@ -718,7 +743,7 @@ test("projection.blocked (contact) does not abort initial catalog load, while me
 
   f.setCatalogVersion("v3");
   const second = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "23" }, "a");
-  assert.equal(signal?.aborted, true, "metadata.changed must abort superseded catalog even when contactQueries is denied");
+  assert.equal(signal?.aborted, false, "metadata.changed queues a coalesced follow-up pass instead of aborting pass 1");
   gate.release.resolve();
   await Promise.all([first, second]);
   assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3");
@@ -807,4 +832,106 @@ test("markUnread surfaces a retryable error when the follow-up thread readback f
   await controller.retry();
   assert.equal(controller.snapshot().unread, true);
   assert.equal(controller.snapshot().error, "");
+});
+
+test("explicit refresh() settles after its own single catalog pass while contact events keep arriving", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer")],
+    totalContacts: 8600,
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+
+  const contactsBefore = f.counts.contacts;
+  const pass1Gate = f.gateContactPage(1);
+  f.setCatalogVersion("v2");
+  let refreshSettled = false;
+  const refreshing = f.hub.refresh().then(() => {
+    refreshSettled = true;
+  });
+  await pass1Gate.entered.promise;
+
+  // Both contact.updated and metadata.changed arrive while refresh()'s pass is in flight.
+  f.setCatalogVersion("v3");
+  const contactEvent = f.hub.consume({ kind: "contact.updated", data: { contactId: "wxid_c_1", origin: "live", source: "remote_sync" }, cursor: "21" }, "a");
+  const metadataEvent = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "22" }, "a");
+
+  // Gate the follow-up pass (pass 2) at page 0 so it cannot finish until we release it.
+  const pass2Gate = f.gateContactPage(0);
+  pass1Gate.release.resolve();
+
+  // refresh() must resolve as soon as pass 1 completes, while pass 2 is still gated.
+  await until(() => refreshSettled, "refresh() settles after pass 1 without waiting for queued pass 2");
+  await refreshing;
+  await pass2Gate.entered.promise;
+  assert.equal(f.counts.contacts - contactsBefore, 44, "refresh() waited only for pass 1 (43 pages); pass 2 is gated at page 0");
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v2");
+
+  // Pass 2 runs in the background and settles the queued contact events with v3.
+  pass2Gate.release.resolve();
+  await Promise.all([contactEvent, metadataEvent]);
+  assert.equal(f.counts.contacts - contactsBefore, 86, "pass 1 (43) + background pass 2 (43)");
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3");
+});
+
+test("refreshConversations(account, false) settles after its own threads pass while contact events keep arriving", async (t) => {
+  const pass1Page2Entered = deferred();
+  const pass1Page2Release = deferred();
+  const pass2Page1Entered = deferred();
+  const pass2Page1Release = deferred();
+  let passNumber = 0;
+
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected"), makeThread("peer", { pinned: false })],
+    totalContacts: 400,
+    overrides: {
+      threads: async (_account, options, state) => {
+        if (!options?.cursor) {
+          passNumber++;
+          if (passNumber === 3) {
+            pass2Page1Entered.resolve();
+            await pass2Page1Release.promise;
+          }
+          return page([{ ...state.threads[0] }], "page-2");
+        }
+        if (passNumber === 2) {
+          pass1Page2Entered.resolve();
+          await pass1Page2Release.promise;
+        }
+        return page([{ ...state.threads[1] }], null);
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 2, "initial contacts");
+  assert.equal(passNumber, 1);
+
+  // Caller (e.g. ThreadPinning / pull-to-refresh / message.committed) awaits a threads refresh.
+  f.state.threads[1].pinned = true;
+  let callerSettled = false;
+  const caller = f.hub.refreshConversations("a", false).then(() => {
+    callerSettled = true;
+  });
+  await pass1Page2Entered.promise;
+
+  // A contact event arrives while pass 1 is fetching page 2, queuing pass 2 on the threads lane.
+  f.state.threads[1].muted = true;
+  const backgroundEvent = f.hub.consume({ kind: "contact.updated", data: { contactId: "wxid_c_0", origin: "live", source: "remote_sync" }, cursor: "21" }, "a");
+
+  // Release pass 1 page 2 while pass 2 page 1 stays gated.
+  pass1Page2Release.resolve();
+  await until(() => callerSettled, "threads caller resolves after pass 1 without waiting for pass 2");
+  await caller;
+  await pass2Page1Entered.promise;
+
+  assert.equal(
+    f.hub.snapshot().threads.find((item) => item.id === "peer")?.pinned,
+    true,
+    "pass 1 must publish instead of being discarded by mid-pass contact event",
+  );
+
+  // Releasing pass 2 finishes the background event and updates muted state.
+  pass2Page1Release.resolve();
+  await backgroundEvent;
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.muted, true);
 });
