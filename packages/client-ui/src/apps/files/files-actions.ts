@@ -5,7 +5,8 @@
 import type { NativeWeChatClient } from "@agent-wechat/shared";
 import type { Connection } from "../../connection.ts";
 import { saveMediaToDisk } from "../../media-download.ts";
-import type { FileItem } from "./files-store.ts";
+import { mediaContentPath } from "../../use-media-stream.ts";
+import { archiveFileItem, type ArchiveResult, type FileItem } from "./files-store.ts";
 
 /** The media asset (downloadable copy) behind an indexed file, if any. */
 export async function fileAsset(
@@ -34,4 +35,22 @@ export async function downloadFileItem(connection: Connection, accountId: string
     filename: item.fileName,
     signal,
   });
+}
+
+/** Stream the hub copy of an indexed file into the desktop local archive. */
+export async function archiveFileItemFromHub(connection: Connection, accountId: string, item: FileItem): Promise<ArchiveResult> {
+  const asset = await fileAsset(connection, accountId, item);
+  if (!asset) {
+    throw new Error("The file copy is unavailable");
+  }
+  const connectionId = connection.desktopId;
+  if (!connectionId) {
+    throw new Error("Archiving requires the desktop app");
+  }
+  const contentPath = mediaContentPath(accountId, {
+    kind: "asset",
+    assetId: asset.id,
+    representation: "original",
+  });
+  return archiveFileItem(connectionId, contentPath, accountId, item.fileName);
 }

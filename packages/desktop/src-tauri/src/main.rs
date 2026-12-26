@@ -1663,6 +1663,7 @@ fn main() {
             apps_service::apps_service_config,
             apps_service::apps_service_set_remote,
             apps_archive::apps_archive_file,
+            apps_archive::apps_archive_download,
             apps_archive::apps_reveal_archived_file
         ])
         .build(tauri::generate_context!())

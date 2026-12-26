@@ -96,7 +96,7 @@ A schema change adds a new migration version instead of editing one already appl
 | **Links** | Chat side panel, Workplace | Collects shared link cards, Official Account articles, online docs, and plain-text URLs, with search, source and tag filters, read and starred state, and Official Account article reading. AI summaries are stored on the link and need a configured provider. |
 | **Notes** | Chat side panel, Workplace, message menu | Stores Markdown notes per chat or in Workplace, with pinning, tags, search, and source-message jumps. Search uses SQLite FTS5 for plain ASCII terms and falls back to `LIKE` for CJK substrings and punctuation. |
 
-Desktop Files also has IPC commands to copy a local source file into `<app_local_data_dir>/apps/archive` and reveal an existing archive path in the file manager. The Files panel currently wires download and reveal only; it has no button to archive a file from the panel yet.
+On desktop, the Archive action in the Files side panel and Workplace view streams a hub file into `<app_local_data_dir>/apps/archive/<account>/<YYYY-MM>/<name>` through `apps_archive_download`, then marks the indexed item archived so it can be revealed in the file manager with `apps_reveal_archived_file`. The generic `apps_archive_file` command still copies a file that already lives on this device.
 
 ### Shared indexing and AI
 

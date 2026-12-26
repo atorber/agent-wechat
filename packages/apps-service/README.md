@@ -176,11 +176,11 @@ backfill with at most two concurrent threads.
   starred, and archived filters with keyset paging), `PATCH /items/{id}`, and `GET /stats`.
   The side panel indexes live events and backfills its thread under the
   `files:<threadId>` cursor; the Workplace hub backfills every chat and can pause or resume
-  scanning. Desktop archive commands in
-  `packages/desktop/src-tauri/src/apps_archive.rs` copy a local source file into
-  `<app_local_data_dir>/apps/archive/<account>/<YYYY-MM>/<name>` and reveal an archived path.
-  The UI wires download and reveal and exposes an `archiveFileItem` IPC wrapper, but there is
-  no archive-from-panel button yet.
+  scanning. The Files side panel and Workplace view archive a hub file with the desktop
+  `apps_archive_download` command, which streams it into
+  `<app_local_data_dir>/apps/archive/<account>/<YYYY-MM>/<name>` and marks the indexed item
+  archived; `apps_reveal_archived_file` reveals an archived path in the file manager. The
+  generic `apps_archive_file` command copies a file that already lives on this device.
 - **Links (`links`)**: `LinksIndexerSink` normalizes and stores links in `links_items`, strips
   tracking parameters, canonicalizes `mp.weixin.qq.com` article URLs, and marks recalls.
   Source kinds are `wechat_article`, `online_doc`, and `web_link`. Routes under

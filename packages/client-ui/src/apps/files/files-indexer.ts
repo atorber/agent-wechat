@@ -99,7 +99,15 @@ function messageAt(message: NativeMessage): number {
   return Number.isNaN(time) ? 0 : time;
 }
 
-/** The displayed file name carried by a message, when it can be read directly. */
+/**
+ * The file name a message carries directly, when it has one.
+ *
+ * A completed file message (49/6 or 49/130) in the official profile replaces
+ * the upload notice's row with the file XML and projects no `summary` or
+ * `body`; its name and size live on the media asset. The upload-notice summary
+ * and `[File]`-style bodies here are compatibility fallbacks for views that
+ * still include them.
+ */
 function fileNameOf(message: NativeMessage): string | null {
   const summaryName = message.summary?.kind === "file_upload" ? message.summary.filename?.trim() : undefined;
   if (summaryName) return summaryName;
@@ -111,7 +119,7 @@ function fileNameOf(message: NativeMessage): string | null {
       if (rest) return rest;
     }
   }
-  return body;
+  return null;
 }
 
 /** Convert a native file message into an ingest record, or null when it is not a file. */
@@ -139,8 +147,9 @@ export async function fileRecordFromMedia(
   client: { mediaAssets?: NativeWeChatClient["mediaAssets"] },
   accountId: string,
   message: NativeMessage,
+  senderName?: string,
 ): Promise<IngestFileRecord | null> {
-  const direct = fileRecordFromMessage(message);
+  const direct = fileRecordFromMessage(message, senderName);
   if (direct) return direct;
   if (message.recall || !isFileMessage(message) || !client.mediaAssets) return null;
   try {
@@ -155,6 +164,7 @@ export async function fileRecordFromMedia(
     };
     if (message.serverId) record.serverMsgId = message.serverId;
     if (message.senderId) record.senderId = message.senderId;
+    if (senderName) record.senderName = senderName;
     if (asset?.advertisedByteLength != null) record.fileSize = asset.advertisedByteLength;
     return record;
   } catch {
@@ -257,6 +267,20 @@ export class FilesIndexer {
     if (record) {
       this.files.push(record);
       this.schedule();
+      return;
+    }
+    // A completed file message has no direct name or size; resolve them from
+    // its media asset just as history backfill does.
+    if (isFileMessage(message) && this.native?.mediaAssets) {
+      const native = this.native;
+      void fileRecordFromMedia(native, this.accountId, message, senderName)
+        .then((resolved) => {
+          if (resolved) {
+            this.files.push(resolved);
+            this.schedule();
+          }
+        })
+        .catch(() => {});
     }
   }
 

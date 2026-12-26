@@ -75,13 +75,25 @@ impl From<LlmError> for ApiError {
 }
 
 /// Everything one driver needs to call one provider with one model.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProviderTarget {
     pub provider_id: String,
     pub kind: ProviderKind,
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
+}
+
+impl std::fmt::Debug for ProviderTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderTarget")
+            .field("provider_id", &self.provider_id)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 /// Builds the client used for one-shot calls: the whole exchange, body
@@ -333,5 +345,27 @@ mod tests {
     fn truncation_counts_characters() {
         assert_eq!(truncate_chars("short", 10), "short");
         assert_eq!(truncate_chars("一二三四五", 3), "一二三…");
+    }
+
+    #[test]
+    fn provider_target_debug_redacts_api_key() {
+        let target = ProviderTarget {
+            provider_id: "p1".into(),
+            kind: ProviderKind::OpenaiCompat,
+            base_url: "https://api.example.invalid/v1".into(),
+            api_key: Some("sk-secret-value".into()),
+            model: "model-a".into(),
+        };
+        let rendered = format!("{target:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("sk-secret-value"));
+        assert!(format!(
+            "{:?}",
+            ProviderTarget {
+                api_key: None,
+                ..target
+            }
+        )
+        .contains("None"));
     }
 }

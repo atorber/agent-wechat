@@ -152,6 +152,7 @@
     "quitStillStopping": "The hub is still stopping. Wait and try Quit again.",
     "repliedNotMarkedRead": "Replied, but not marked as read",
     "replyNotSent": "Reply not sent",
+    "todoReminderTitle": "Todo reminder",
     "trayOpen": "Open AgentWechat",
     "trayQuit": "Quit AgentWechat"
   },
@@ -2167,6 +2168,8 @@
   },
   "files": {
     "allThreads": "All chats",
+    "archive": "Archive",
+    "archiveFailed": "Couldn’t archive the file",
     "archived": "Archived",
     "categoryAll": "All",
     "categoryArchive": "Archives",

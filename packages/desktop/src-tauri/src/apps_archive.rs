@@ -5,6 +5,10 @@
 //! Workplace Files view. Every path is verified to stay strictly inside the
 //! archive root, including through symlinks.
 
+use crate::{
+    files::{resolve_download_source, stream_download_to_path, DownloadSource},
+    Desktop,
+};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::{
@@ -12,6 +16,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use tauri::Manager;
+use tauri::State;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,6 +166,68 @@ fn archive_file(
     })
 }
 
+/// Prepare a safe, collision-free destination for a downloaded archive file.
+fn prepare_archive_destination(
+    root: &Path,
+    account_id: &str,
+    file_name: &str,
+    month: &str,
+) -> Result<(PathBuf, String)> {
+    let account = sanitize_segment(account_id)?;
+    let name = sanitize_segment(file_name)?;
+    if month.is_empty() || month.contains('/') || month.contains('\\') {
+        bail!("archive month is invalid");
+    }
+    let month_dir = root.join(&account).join(month);
+    ensure_dir(&month_dir)?;
+    let canonical_root = fs::canonicalize(root)
+        .with_context(|| format!("resolve archive root {}", root.display()))?;
+    let canonical_month = fs::canonicalize(&month_dir)
+        .with_context(|| format!("resolve archive directory {}", month_dir.display()))?;
+    if !canonical_month.starts_with(&canonical_root) {
+        bail!("archive directory escapes the archive root");
+    }
+    let chosen = unique_name(&canonical_month, &name);
+    let destination = canonical_month.join(&chosen);
+    let archive_rel_path = format!("{account}/{month}/{chosen}");
+    Ok((destination, archive_rel_path))
+}
+
+/// Stream a hub media content route directly into the archive.
+async fn archive_remote_file(
+    root: &Path,
+    account_id: &str,
+    file_name: &str,
+    source: &DownloadSource,
+    month: &str,
+) -> Result<ArchiveFileResult> {
+    let (destination, archive_rel_path) =
+        prepare_archive_destination(root, account_id, file_name, month)?;
+    let canonical_root = fs::canonicalize(root)
+        .with_context(|| format!("resolve archive root {}", root.display()))?;
+    stream_download_to_path(
+        &source.http,
+        source.url.clone(),
+        source.bearer.as_str(),
+        &destination,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let canonical_destination = fs::canonicalize(&destination)
+        .with_context(|| format!("resolve archived file {}", destination.display()))?;
+    if !canonical_destination.starts_with(&canonical_root) {
+        bail!("archived file escapes the archive root");
+    }
+    let size_bytes = fs::metadata(&canonical_destination)
+        .with_context(|| format!("read archived file {}", canonical_destination.display()))?
+        .len();
+    Ok(ArchiveFileResult {
+        archive_rel_path,
+        absolute_path: canonical_destination.to_string_lossy().into_owned(),
+        size_bytes,
+    })
+}
+
 /// `apps_archive_file`: archive a downloaded file locally and permanently.
 #[tauri::command]
 pub fn apps_archive_file(
@@ -179,6 +246,33 @@ pub fn apps_archive_file(
         let month = chrono::Local::now().format("%Y-%m").to_string();
         archive_file(&root, &account_id, &file_name, &source_path, &month)
     })();
+    result.map_err(|error| error.to_string())
+}
+
+/// `apps_archive_download`: stream a hub media file into the private archive.
+#[tauri::command]
+pub async fn apps_archive_download(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    connection_id: String,
+    path: String,
+    account_id: String,
+    file_name: String,
+) -> Result<ArchiveFileResult, String> {
+    let result = async {
+        let source = resolve_download_source(&state, &connection_id, &path)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let data_dir = app
+            .path()
+            .app_local_data_dir()
+            .context("resolve app local data directory")?;
+        let root = archive_root(&data_dir);
+        ensure_dir(&root)?;
+        let month = chrono::Local::now().format("%Y-%m").to_string();
+        archive_remote_file(&root, &account_id, &file_name, &source, &month).await
+    }
+    .await;
     result.map_err(|error| error.to_string())
 }
 
@@ -304,5 +398,23 @@ mod tests {
             "2026-12"
         )
         .is_err());
+    }
+
+    #[test]
+    fn prepare_archive_destination_validates_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("apps").join("archive");
+        ensure_dir(&root).unwrap();
+        let (first, first_rel) =
+            prepare_archive_destination(&root, "acc-1", "report.pdf", "2026-12").unwrap();
+        assert_eq!(first_rel, "acc-1/2026-12/report.pdf");
+        assert_eq!(first.file_name().unwrap(), "report.pdf");
+        fs::write(&first, b"x").unwrap();
+        let (second, second_rel) =
+            prepare_archive_destination(&root, "acc-1", "report.pdf", "2026-12").unwrap();
+        assert_eq!(second_rel, "acc-1/2026-12/report (1).pdf");
+        assert_ne!(first, second);
+        assert!(prepare_archive_destination(&root, "../acc", "report.pdf", "2026-12").is_err());
+        assert!(prepare_archive_destination(&root, "acc-1", "a/b.pdf", "2026-12").is_err());
     }
 }

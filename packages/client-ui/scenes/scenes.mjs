@@ -46,6 +46,7 @@ import { FIXED_TIME, assertLightboxCentered, expectDirectHeaderLayout, row, stan
 import { patScenes } from "./pat-scenes.mjs";
 import { sendRetryScenes } from "./send-retry-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
+import { workplaceAppsScenes } from "./workplace-apps-scenes.mjs";
 import { workplaceScenes } from "./workplace-scenes.mjs";
 
 export { FIXED_TIME, encodeWxcmJpeg, prepareCallScene, standardWorld, viewports };
@@ -1447,6 +1448,7 @@ export const scenes = [
   ...partialQuoteScenes,
   ...meScenes,
   ...accessKeysScenes,
+  ...workplaceAppsScenes,
   ...workplaceScenes,
   ...sendRetryScenes,
 ];

@@ -1,5 +1,5 @@
 import { isEventKind } from "@agent-wechat/shared";
-import { Download, FileText, FolderOpen, RefreshCw, Search, Star } from "lucide-react";
+import { Archive, Download, FileText, FolderOpen, RefreshCw, Search, Star } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { Connection } from "../../connection.ts";
 import { emojiText } from "../../emoji-text.ts";
@@ -9,7 +9,7 @@ import { IconButton } from "../../primitives/icon-button.tsx";
 import { Spinner } from "../../primitives/spinner.tsx";
 import type { AppsClient } from "../client.ts";
 import type { AppPanelProps } from "../types.ts";
-import { downloadFileItem } from "./files-actions.ts";
+import { archiveFileItemFromHub, downloadFileItem } from "./files-actions.ts";
 import { categoryLabel, formatFileTime } from "./files-format.ts";
 import { fileChangeKind, FilesIndexer, FILE_CATEGORIES, type FileCategory } from "./files-indexer.ts";
 import { archiveAvailable, filesStore, revealArchivedFile, type FileItem } from "./files-store.ts";
@@ -215,6 +215,7 @@ function FileRow({
 }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [archiving, setArchiving] = useState(false);
 
   const download = () => {
     if (!connection || downloading) return;
@@ -229,6 +230,16 @@ function FileRow({
     if (!item.archiveRelPath) return;
     setActionError(null);
     void revealArchivedFile(item.archiveRelPath).catch((error) => setActionError(error instanceof Error ? error.message : t("files.downloadFailed")));
+  };
+
+  const archive = () => {
+    if (!connection || archiving || item.isArchived) return;
+    setArchiving(true);
+    setActionError(null);
+    void archiveFileItemFromHub(connection, accountId, item)
+      .then((result) => filesStore.setArchived(client, serverId, accountId, threadId, item.id, true, result.archiveRelPath))
+      .catch((error) => setActionError(error instanceof Error ? error.message : t("files.archiveFailed")))
+      .finally(() => setArchiving(false));
   };
 
   return (
@@ -272,6 +283,11 @@ function FileRow({
         {connection && (
           <IconButton size="sm" className="files-download" label={t("files.download")} disabled={downloading} onClick={download}>
             <Download size={14} strokeWidth={1.8} />
+          </IconButton>
+        )}
+        {connection && desktop && !item.isArchived && (
+          <IconButton size="sm" className="files-archive" label={t("files.archive")} disabled={archiving} onClick={archive}>
+            {archiving ? <Spinner size="xs" /> : <Archive size={14} strokeWidth={1.8} />}
           </IconButton>
         )}
         {onJump && (

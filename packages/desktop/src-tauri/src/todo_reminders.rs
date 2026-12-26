@@ -23,7 +23,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// The longest todo text a notification shows, so a very long todo never makes
 /// an oversized OS notification.
 const MAX_NOTIFY_CHARS: usize = 160;
-const REMINDER_TITLE: &str = "Todo reminder";
 
 /// The shared cancellation token; `start` is called once at app startup, so a
 /// `OnceLock` keeps the cancel path reachable from `RunEvent::Exit`.
@@ -187,7 +186,7 @@ fn notification_text(item: &DueTodo) -> (String, String) {
     } else {
         item.text.chars().take(MAX_NOTIFY_CHARS).collect()
     };
-    (REMINDER_TITLE.to_string(), body)
+    (crate::i18n::text("todoReminderTitle"), body)
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -254,7 +253,7 @@ mod tests {
     fn notification_text_caps_long_todos() {
         let long = "x".repeat(400);
         let (title, body) = notification_text(&due_todo(&long));
-        assert_eq!(title, REMINDER_TITLE);
+        assert_eq!(title, crate::i18n::text_in("en", "todoReminderTitle"));
         assert_eq!(body.chars().count(), MAX_NOTIFY_CHARS);
     }
 

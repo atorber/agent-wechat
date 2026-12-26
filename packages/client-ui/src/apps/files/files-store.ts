@@ -114,9 +114,14 @@ export function itemsQuery(serverId: string, accountId: string, filters: FilesFi
   return params.toString();
 }
 
-/** Locally archive a file that already lives on this device (desktop only). */
-export async function archiveFileItem(accountId: string, fileName: string, sourcePath: string): Promise<ArchiveResult> {
-  return invoke<ArchiveResult>("apps_archive_file", { accountId, fileName, sourcePath });
+/** Stream a hub media file into the local archive (desktop only). */
+export async function archiveFileItem(connectionId: string, contentPath: string, accountId: string, fileName: string): Promise<ArchiveResult> {
+  return invoke<ArchiveResult>("apps_archive_download", {
+    connectionId,
+    path: contentPath,
+    accountId,
+    fileName,
+  });
 }
 
 /** Reveal an archived file in the OS file manager (desktop only). */

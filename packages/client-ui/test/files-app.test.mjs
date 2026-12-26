@@ -60,6 +60,99 @@ test("fileRecordFromMessage extracts file fields and rejects non-files", () => {
   assert.equal(idx.fileRecordFromMessage(fileMessage({ body: "" })), null, "a file without a readable name yields nothing");
 });
 
+test("a completed file message resolves its name and size from the media asset", async () => {
+  // A completed 49/6 message projected from the official profile replaces the
+  // upload notice row: its XML is <msg><appmsg><type>6</type><title>…</title>,
+  // so NativeMessage has neither a file_upload summary nor a body.
+  const completed = {
+    id: "msg-2",
+    accountId: "acc",
+    threadId: "general@chatroom",
+    serverId: "123457",
+    senderId: "wxid_alice",
+    type: 49,
+    appMessageType: 6,
+    direction: "incoming",
+    createdAt: "2026-12-20T10:01:00Z",
+  };
+  assert.equal(idx.fileRecordFromMessage(completed), null);
+
+  const native = {
+    mediaAssets: async () => ({
+      items: [
+        {
+          id: "asset-1",
+          kind: "file",
+          filename: "contract.pdf",
+          advertisedByteLength: 4096,
+          state: "available",
+          variant: "original",
+        },
+      ],
+    }),
+  };
+  const record = await idx.fileRecordFromMedia(native, "acc", completed, "Alice");
+  assert.ok(record);
+  assert.equal(record.fileName, "contract.pdf");
+  assert.equal(record.fileSize, 4096);
+  assert.equal(record.senderName, "Alice");
+  assert.equal(record.messageId, "msg-2");
+});
+
+test("FilesIndexer resolves a live completed file update through media assets", async () => {
+  const posts = [];
+  const client = {
+    async request(method, path, body) {
+      if (method === "POST" && path === "/v1/apps/indexer/ingest") {
+        posts.push(body);
+        return { upsertedFiles: 1, upsertedLinks: 0, markedRecalled: 0 };
+      }
+      throw new Error(`unexpected request ${method} ${path}`);
+    },
+  };
+  const completed = {
+    id: "msg-3",
+    accountId: "acc",
+    threadId: "general@chatroom",
+    serverId: "123458",
+    senderId: "wxid_alice",
+    type: 49,
+    appMessageType: 6,
+    direction: "incoming",
+    createdAt: "2026-12-20T10:02:00Z",
+  };
+  const native = {
+    messages: async () => ({ items: [], nextCursor: null }),
+    mediaAssets: async () => ({
+      items: [{ id: "asset-2", kind: "file", filename: "budget.xlsx", advertisedByteLength: 2048 }],
+    }),
+  };
+  const indexer = new idx.FilesIndexer({
+    client,
+    serverId: "srv",
+    accountId: "acc",
+    native,
+    throttleMs: 1,
+  });
+  indexer.enqueueMessage(completed);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await indexer.flush();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].files.length, 1);
+  assert.equal(posts[0].files[0].fileName, "budget.xlsx");
+  assert.equal(posts[0].files[0].fileSize, 2048);
+});
+
+test("upload notices are not indexed as completed files", () => {
+  const notice = fileMessage({
+    id: "notice-1",
+    appMessageType: 74,
+    body: "[File uploading] report.pdf",
+    summary: { kind: "file_upload", filename: "report.pdf", size: 1024 },
+  });
+  assert.equal(idx.fileRecordFromMessage(notice), null);
+});
+
 test("recalledRefFromMessage maps recalls to references", () => {
   assert.deepEqual(idx.recalledRefFromMessage(fileMessage({ recall: { replacementText: "Message recalled" } })), {
     threadId: "general@chatroom",
@@ -170,4 +263,43 @@ test("filesScopeKey and itemsQuery encode scope and filters", () => {
   assert.match(query, /q=report/);
   assert.match(query, /limit=50/);
   assert.match(query, /cursor=cursor-token/);
+});
+
+test("setArchived updates the row and sends the archive path", async () => {
+  const requests = [];
+  const client = {
+    async request(method, path, body) {
+      requests.push({ method, path, body });
+      if (method === "GET" && path.startsWith("/v1/apps/files/items")) {
+        return { items: [item({ id: "archive-1" })], nextCursor: null };
+      }
+      if (method === "GET" && path.startsWith("/v1/apps/files/stats")) {
+        return { total: 1, archived: 0, starred: 0, byCategory: { pdf: 1, document: 0, spreadsheet: 0, presentation: 0, archive: 0, other: 0 } };
+      }
+      if (method === "PATCH") {
+        return {
+          item: item({
+            id: "archive-1",
+            isArchived: body.isArchived,
+            archiveRelPath: body.archiveRelPath ?? null,
+          }),
+        };
+      }
+      throw new Error(`unexpected request ${method} ${path}`);
+    },
+  };
+  await store.filesStore.load(client, "srv", "acc", "thread-1", {});
+  await store.filesStore.setArchived(client, "srv", "acc", "thread-1", "archive-1", true, "acc/2026-12/report.pdf");
+  const state = store.filesStore.forScope(store.filesStore.snapshot(), "srv", "acc", "thread-1");
+  assert.equal(state.items[0].isArchived, true);
+  assert.equal(state.items[0].archiveRelPath, "acc/2026-12/report.pdf");
+  const patch = requests.find((call) => call.method === "PATCH");
+  assert.equal(patch.path, "/v1/apps/files/items/archive-1");
+  assert.deepEqual(patch.body, {
+    serverId: "srv",
+    accountId: "acc",
+    isArchived: true,
+    archiveRelPath: "acc/2026-12/report.pdf",
+  });
+  store.filesStore.reset("srv", "acc", "thread-1");
 });

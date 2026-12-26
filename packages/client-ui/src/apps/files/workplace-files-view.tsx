@@ -1,4 +1,4 @@
-import { Download, FileText, FolderOpen, Pause, Play, RefreshCw, Search, Star } from "lucide-react";
+import { Archive, Download, FileText, FolderOpen, Pause, Play, RefreshCw, Search, Star } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Connection } from "../../connection.ts";
 import { emojiText } from "../../emoji-text.ts";
@@ -7,7 +7,7 @@ import { t } from "../../i18n.ts";
 import { IconButton } from "../../primitives/icon-button.tsx";
 import { Spinner } from "../../primitives/spinner.tsx";
 import type { AppsClient } from "../client.ts";
-import { downloadFileItem } from "./files-actions.ts";
+import { archiveFileItemFromHub, downloadFileItem } from "./files-actions.ts";
 import { categoryLabel, formatFileTime } from "./files-format.ts";
 import { FilesIndexer, FILE_CATEGORIES, type FileCategory } from "./files-indexer.ts";
 import { archiveAvailable, filesStore, revealArchivedFile, type FileItem } from "./files-store.ts";
@@ -295,6 +295,7 @@ export function WorkplaceFilesView({ serverId, accountId, client, connection, re
               connection={connection}
               serverId={serverId}
               accountId={accountId}
+              scopeThreadId={threadId}
               desktop={desktop}
               resolveThreadName={resolveThreadName}
               onJumpToMessage={onJumpToMessage}
@@ -312,6 +313,7 @@ function WorkplaceFileRow({
   connection,
   serverId,
   accountId,
+  scopeThreadId,
   desktop,
   resolveThreadName,
   onJumpToMessage,
@@ -321,12 +323,14 @@ function WorkplaceFileRow({
   connection: Connection;
   serverId: string;
   accountId: string;
+  scopeThreadId?: string;
   desktop: boolean;
   resolveThreadName: (threadId: string) => string;
   onJumpToMessage: (threadId: string, messageId: string) => void;
 }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [archiving, setArchiving] = useState(false);
 
   const download = () => {
     if (downloading) return;
@@ -341,6 +345,16 @@ function WorkplaceFileRow({
     if (!item.archiveRelPath) return;
     setActionError(null);
     void revealArchivedFile(item.archiveRelPath).catch((error) => setActionError(error instanceof Error ? error.message : t("files.downloadFailed")));
+  };
+
+  const archive = () => {
+    if (archiving || item.isArchived) return;
+    setArchiving(true);
+    setActionError(null);
+    void archiveFileItemFromHub(connection, accountId, item)
+      .then((result) => filesStore.setArchived(client, serverId, accountId, scopeThreadId, item.id, true, result.archiveRelPath))
+      .catch((error) => setActionError(error instanceof Error ? error.message : t("files.archiveFailed")))
+      .finally(() => setArchiving(false));
   };
 
   return (
@@ -375,7 +389,7 @@ function WorkplaceFileRow({
           size="sm"
           className="files-star"
           label={item.isStarred ? t("files.unstar") : t("files.star")}
-          onClick={() => void filesStore.toggleStar(client, serverId, accountId, item.threadId, item.id, !item.isStarred)}
+          onClick={() => void filesStore.toggleStar(client, serverId, accountId, scopeThreadId, item.id, !item.isStarred)}
         >
           <Star size={14} strokeWidth={1.8} fill={item.isStarred ? "currentColor" : "none"} />
         </IconButton>
@@ -387,6 +401,11 @@ function WorkplaceFileRow({
         <IconButton size="sm" className="files-download" label={t("files.download")} disabled={downloading} onClick={download}>
           <Download size={14} strokeWidth={1.8} />
         </IconButton>
+        {desktop && !item.isArchived && (
+          <IconButton size="sm" className="files-archive" label={t("files.archive")} disabled={archiving} onClick={archive}>
+            {archiving ? <Spinner size="xs" /> : <Archive size={14} strokeWidth={1.8} />}
+          </IconButton>
+        )}
       </div>
     </li>
   );

@@ -127,11 +127,11 @@ pub(crate) fn validate_media_content_path(path: &str) -> Result<(), &'static str
     Err("Invalid media path")
 }
 
-fn validate_save_content_path(path: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_save_content_path(path: &str) -> Result<(), &'static str> {
     validate_download_content_path(path).or_else(|_| validate_media_content_path(path))
 }
 
-async fn stream_download_to_path(
+pub(crate) async fn stream_download_to_path(
     http: &reqwest::Client,
     url: reqwest::Url,
     bearer: &str,
@@ -195,15 +195,20 @@ async fn stream_download_to_path(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn desktop_save_download(
-    app: tauri::AppHandle,
-    state: State<'_, Desktop>,
-    connection_id: String,
-    path: String,
-    name: String,
-) -> Result<bool, String> {
-    validate_save_content_path(&path)?;
+pub(crate) struct DownloadSource {
+    pub(crate) http: reqwest::Client,
+    pub(crate) url: reqwest::Url,
+    pub(crate) bearer: Zeroizing<String>,
+}
+
+/// Resolves the active hub connection into an authenticated content URL,
+/// validating the path and keeping the request on the hub's origin.
+pub(crate) async fn resolve_download_source(
+    state: &Desktop,
+    connection_id: &str,
+    path: &str,
+) -> Result<DownloadSource, String> {
+    validate_save_content_path(path)?;
     let active = {
         let inner = state.inner.lock().await;
         let active = inner
@@ -218,10 +223,26 @@ pub async fn desktop_save_download(
     };
     let base =
         crate::config::endpoint(&active.connection.endpoint).map_err(|_| "Invalid hub address")?;
-    let url = base.join(&path).map_err(|_| "Invalid download path")?;
+    let url = base.join(path).map_err(|_| "Invalid download path")?;
     if url.origin() != base.origin() {
         return Err("Invalid download path".into());
     }
+    Ok(DownloadSource {
+        http: active.http.clone(),
+        url,
+        bearer: active.key.clone(),
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_save_download(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    connection_id: String,
+    path: String,
+    name: String,
+) -> Result<bool, String> {
+    let source = resolve_download_source(&state, &connection_id, &path).await?;
     let safe_name = safe_save_name(&name);
     let selected = tauri::async_runtime::spawn_blocking(move || {
         app.dialog()
@@ -235,7 +256,7 @@ pub async fn desktop_save_download(
         return Ok(false);
     };
     let dest_path = selected.into_path().map_err(|_| "Choose a local file")?;
-    stream_download_to_path(&active.http, url, active.key.as_str(), &dest_path).await?;
+    stream_download_to_path(&source.http, source.url, source.bearer.as_str(), &dest_path).await?;
     Ok(true)
 }
 
