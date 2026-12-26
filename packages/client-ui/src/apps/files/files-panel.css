@@ -1,0 +1,248 @@
+.files-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+
+.files-toolbar {
+  flex-shrink: 0;
+}
+
+.files-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--muted);
+}
+
+.files-search:focus-within {
+  border-color: var(--accent);
+}
+
+.files-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+}
+
+.files-search input::placeholder {
+  color: var(--muted);
+}
+
+.files-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.files-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.files-pill:hover:not(:disabled) {
+  background: var(--surface, #ffffff);
+  color: var(--ink);
+}
+
+.files-pill.active {
+  background: var(--accent-soft, var(--canvas));
+  border-color: var(--accent);
+  color: var(--accent-ink, var(--accent));
+}
+
+.files-sync {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.files-retry-btn {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.files-retry-btn:hover:not(:disabled) {
+  background: var(--surface, #ffffff);
+  border-color: var(--muted);
+}
+
+.files-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.files-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  transition: background-color 140ms ease;
+}
+
+.files-row-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--surface, #ffffff);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.files-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.files-row-name {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+}
+
+.files-row-meta span {
+  white-space: nowrap;
+}
+
+.files-row-meta span:not(:last-child)::after {
+  content: "·";
+  margin-left: 6px;
+  color: var(--muted);
+}
+
+.files-row-error {
+  font-size: 11px;
+  color: var(--danger, #d93025);
+}
+
+.files-row-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.files-badge {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.files-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.icon-btn.files-star {
+  color: var(--muted);
+}
+
+.icon-btn.files-star:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.files-jump {
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent, var(--ink));
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.files-jump:hover:not(:disabled) {
+  background: var(--canvas);
+}
+
+.dark .files-search,
+.dark .files-list > .files-row,
+.dark .files-retry-btn,
+.dark .files-sync {
+  background: var(--canvas);
+  border-color: var(--line);
+}
+
+.dark .files-pill {
+  background: var(--canvas);
+}
+
+.dark .files-pill:hover:not(:disabled),
+.dark .files-retry-btn:hover:not(:disabled),
+.dark .files-row-icon,
+.dark .files-badge {
+  background: var(--surface);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .files-row {
+    transition: none;
+  }
+}

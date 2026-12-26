@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod apps_archive;
 mod apps_service;
 mod call_notifications;
 mod calls;
@@ -1658,7 +1659,9 @@ fn main() {
             transport::http_cancel,
             apps_service::apps_service_request,
             apps_service::apps_service_config,
-            apps_service::apps_service_set_remote
+            apps_service::apps_service_set_remote,
+            apps_archive::apps_archive_file,
+            apps_archive::apps_reveal_archived_file
         ])
         .build(tauri::generate_context!())
         .expect("Cannot initialize AgentWechat")
