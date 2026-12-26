@@ -1,0 +1,518 @@
+/* Full-page Workplace Copilot: a calm, centered cockpit that keeps the thread scrolling inside one card. */
+.workplace-copilot {
+  width: min(100%, 1040px);
+  min-width: 0;
+  margin: 0 auto;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--ink);
+}
+
+.workplace-copilot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-shrink: 0;
+}
+
+.workplace-copilot-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.workplace-copilot-title-group > div {
+  min-width: 0;
+}
+
+.workplace-copilot-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+  color: var(--accent-ink, var(--accent));
+  flex-shrink: 0;
+}
+
+.workplace-copilot-title-group h1 {
+  margin: 0 0 3px;
+  color: var(--ink);
+  font-size: 23px;
+  font-weight: 720;
+  letter-spacing: -0.45px;
+  line-height: 1.15;
+}
+
+.workplace-copilot-title-group p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.workplace-copilot-card {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 16px 18px 14px;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background:
+    radial-gradient(circle at 96% 0%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 42%),
+    var(--surface, #ffffff);
+  box-shadow: 0 10px 28px -24px color-mix(in srgb, var(--ink) 42%, transparent);
+}
+
+.workplace-copilot-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--danger, #d93025) 32%, var(--line));
+  background: var(--danger-soft, rgba(217, 48, 37, 0.12));
+  color: var(--danger, #d93025);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.workplace-copilot-alert > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.workplace-copilot .assistant-toolbar {
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.workplace-copilot .assistant-session-select,
+.workplace-copilot .assistant-model-select {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.workplace-copilot .assistant-session-select:hover:not(:disabled),
+.workplace-copilot .assistant-model-select:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.workplace-copilot .assistant-session-select:focus-visible,
+.workplace-copilot .assistant-model-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.workplace-copilot .assistant-model-row {
+  flex-shrink: 0;
+}
+
+.workplace-copilot .assistant-model-select {
+  height: 28px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.workplace-copilot .assistant-scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 2px 2px;
+  scrollbar-gutter: stable;
+}
+
+.workplace-copilot .assistant-empty {
+  max-width: 360px;
+  gap: 12px;
+  padding: 24px 0;
+}
+
+.workplace-copilot .assistant-empty h3 {
+  font-size: 17px;
+  letter-spacing: -0.2px;
+}
+
+.workplace-copilot .assistant-empty p {
+  max-width: 300px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.workplace-copilot .side-panel-placeholder {
+  max-width: 320px;
+  gap: 11px;
+}
+
+.workplace-copilot .side-panel-placeholder h3 {
+  font-size: 16px;
+  letter-spacing: -0.2px;
+}
+
+.workplace-copilot .side-panel-placeholder p {
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.workplace-copilot .side-panel-placeholder-icon,
+.workplace-copilot .assistant-empty .side-panel-placeholder-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  border-color: color-mix(in srgb, var(--accent) 22%, var(--line));
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+  color: var(--accent-ink, var(--accent));
+}
+
+.workplace-copilot .assistant-timeline {
+  gap: 12px;
+  padding-bottom: 8px;
+}
+
+.workplace-copilot .assistant-msg {
+  max-width: 88%;
+  padding: 11px 13px;
+  border-radius: 13px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.workplace-copilot .assistant-msg-user {
+  align-self: flex-end;
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--ink);
+}
+
+.workplace-copilot .assistant-msg-assistant {
+  align-self: flex-start;
+  background: var(--canvas);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.workplace-copilot .assistant-markdown .article-body {
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.workplace-copilot .assistant-error-card,
+.workplace-copilot .assistant-banner-warn {
+  border-color: color-mix(in srgb, var(--danger, #d93025) 30%, var(--line));
+  background: var(--danger-soft, rgba(217, 48, 37, 0.12));
+  color: var(--danger, #d93025);
+}
+
+.workplace-copilot .assistant-chip-btn {
+  min-height: 30px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.workplace-copilot .assistant-chip-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-ink, var(--ink));
+}
+
+.workplace-copilot .assistant-chip-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.workplace-copilot .assistant-chip-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.workplace-copilot-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+
+.workplace-copilot .assistant-composer {
+  flex-shrink: 0;
+  gap: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.workplace-copilot .assistant-input-row {
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.workplace-copilot .assistant-textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 64px;
+  max-height: 180px;
+  resize: vertical;
+  padding: 11px 13px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.workplace-copilot .assistant-textarea::placeholder {
+  color: var(--muted);
+}
+
+.workplace-copilot .assistant-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft, rgba(7, 193, 96, 0.12));
+}
+
+.workplace-copilot .assistant-textarea:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+/* Later global styles reset `.icon-btn` sizing, so keep the send/stop geometry explicit. */
+.workplace-copilot .icon-btn.assistant-send-btn,
+.workplace-copilot .icon-btn.assistant-stop-btn {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  flex-shrink: 0;
+  margin-bottom: 2px;
+  border-radius: 11px;
+}
+
+.workplace-copilot .icon-btn.assistant-send-btn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.workplace-copilot .icon-btn.assistant-send-btn:hover:not(:disabled) {
+  background: var(--accent-hover, var(--accent));
+  border-color: var(--accent-hover, var(--accent));
+  color: #ffffff;
+}
+
+.workplace-copilot .icon-btn.assistant-send-btn:disabled {
+  background: var(--canvas);
+  border-color: var(--line);
+  color: var(--muted);
+  cursor: default;
+}
+
+.workplace-copilot .icon-btn.assistant-stop-btn {
+  background: var(--danger-soft, rgba(217, 48, 37, 0.12));
+  border-color: color-mix(in srgb, var(--danger, #d93025) 34%, var(--line));
+  color: var(--danger, #d93025);
+}
+
+.workplace-copilot .icon-btn.assistant-stop-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger-soft, rgba(217, 48, 37, 0.12)) 76%, var(--canvas));
+  border-color: color-mix(in srgb, var(--danger, #d93025) 52%, var(--line));
+  color: var(--danger, #d93025);
+}
+
+.workplace-copilot .assistant-toolbar .icon-btn,
+.workplace-copilot .assistant-toolbar > .icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: 8px;
+  color: var(--muted);
+}
+
+.workplace-copilot .assistant-toolbar .icon-btn:hover:not(:disabled) {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.workplace-copilot .assistant-toolbar .icon-btn:focus-visible,
+.workplace-copilot .icon-btn.assistant-send-btn:focus-visible,
+.workplace-copilot .icon-btn.assistant-stop-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.dark .workplace-copilot {
+  color: var(--ink);
+}
+
+.dark .workplace-copilot-badge,
+.dark .workplace-copilot .side-panel-placeholder-icon,
+.dark .workplace-copilot .assistant-empty .side-panel-placeholder-icon {
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  color: var(--accent-ink, var(--ink));
+}
+
+.dark .workplace-copilot-card {
+  background-color: var(--surface);
+  background-image: radial-gradient(circle at 96% 0%, color-mix(in srgb, var(--accent) 15%, transparent), transparent 42%);
+  border-color: var(--line);
+  box-shadow: none;
+}
+
+.dark .workplace-copilot .assistant-session-select,
+.dark .workplace-copilot .assistant-model-select,
+.dark .workplace-copilot .assistant-msg-assistant,
+.dark .workplace-copilot .assistant-chip-btn,
+.dark .workplace-copilot .assistant-textarea {
+  background: var(--canvas);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.dark .workplace-copilot .assistant-msg-user {
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+}
+
+.dark .workplace-copilot-alert,
+.dark .workplace-copilot .assistant-error-card,
+.dark .workplace-copilot .assistant-banner-warn {
+  border-color: color-mix(in srgb, var(--danger, #d93025) 40%, var(--line));
+  background: var(--danger-soft, rgba(217, 48, 37, 0.22));
+  color: color-mix(in srgb, var(--danger, #d93025) 72%, #ffffff);
+}
+
+.dark .workplace-copilot .assistant-toolbar .icon-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, #ffffff 7%, var(--canvas));
+  color: var(--ink);
+}
+
+.dark .workplace-copilot .icon-btn.assistant-send-btn:disabled {
+  background: var(--canvas);
+  border-color: var(--line);
+  color: var(--muted);
+}
+
+.dark .workplace-copilot .icon-btn.assistant-stop-btn {
+  background: var(--danger-soft, rgba(217, 48, 37, 0.22));
+  border-color: color-mix(in srgb, var(--danger, #d93025) 40%, var(--line));
+  color: color-mix(in srgb, var(--danger, #d93025) 72%, #ffffff);
+}
+
+.dark .workplace-copilot .icon-btn.assistant-stop-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger-soft, rgba(217, 48, 37, 0.22)) 72%, var(--canvas));
+  border-color: color-mix(in srgb, var(--danger, #d93025) 56%, var(--line));
+  color: color-mix(in srgb, var(--danger, #d93025) 72%, #ffffff);
+}
+
+@media (max-width: 720px) {
+  .workplace-copilot {
+    min-height: 100%;
+    gap: 13px;
+  }
+
+  .workplace-copilot-title-group h1 {
+    font-size: 21px;
+  }
+
+  .workplace-copilot-card {
+    padding: 13px 12px 11px;
+    border-radius: 15px;
+  }
+
+  .workplace-copilot .assistant-msg {
+    max-width: 94%;
+  }
+
+  .workplace-copilot-prompts {
+    justify-content: flex-start;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    margin: 0 -2px;
+    padding: 2px 2px 4px;
+    scrollbar-width: none;
+  }
+
+  .workplace-copilot-prompts::-webkit-scrollbar {
+    display: none;
+  }
+
+  .workplace-copilot .assistant-chip-btn {
+    flex-shrink: 0;
+  }
+
+  .workplace-copilot .assistant-textarea {
+    min-height: 76px;
+    font-size: 16px;
+  }
+}
+
+@media (pointer: coarse) {
+  .workplace-copilot .icon-btn.assistant-send-btn,
+  .workplace-copilot .icon-btn.assistant-stop-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 13px;
+  }
+
+  .workplace-copilot .assistant-toolbar .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .workplace-copilot .assistant-session-select,
+  .workplace-copilot .assistant-model-select {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .workplace-copilot .assistant-model-select {
+    min-height: 40px;
+  }
+
+  .workplace-copilot .assistant-chip-btn {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+
+  .workplace-copilot .assistant-action-btn {
+    min-height: 44px;
+  }
+
+  .workplace-copilot .assistant-secondary-btn,
+  .workplace-copilot .assistant-primary-btn {
+    height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workplace-copilot .assistant-textarea {
+    transition: none;
+  }
+}
