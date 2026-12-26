@@ -143,9 +143,23 @@ pub(super) fn classified_chain_codes(error: &anyhow::Error) -> Vec<&'static str>
     codes
 }
 
+/// Whether `error` is a runtime-stop interruption (`media_worker_stopping`,
+/// `account_runtime_stopped`, or `AccountInterrupted::Stopped`) anywhere in
+/// its error chain. Callers must gate shutdown pausing on `core.stopping` so
+/// disconnect or logout fences keep their existing behavior.
+pub(super) fn is_stop_interruption(error: &anyhow::Error) -> bool {
+    wechat_error::codes::MEDIA_WORKER_STOPPING.is_in(error)
+        || wechat_error::codes::ACCOUNT_RUNTIME_STOPPED.is_in(error)
+        || wechat_protocol::AccountInterrupted::find(error)
+            == Some(wechat_protocol::AccountInterrupted::Stopped)
+}
+
 pub(crate) fn classify_error(error: &anyhow::Error) -> String {
     if wechat_error::codes::MEDIA_EXPIRED.is(error) {
         return wechat_error::codes::MEDIA_EXPIRED.as_str().into();
+    }
+    if wechat_error::codes::MEDIA_STORAGE_UNSAFE.is_in(error) {
+        return wechat_error::codes::MEDIA_STORAGE_UNSAFE.as_str().into();
     }
     if wechat_error::codes::TRANSPORT_UNAVAILABLE.is(error) {
         return wechat_error::codes::TRANSPORT_UNAVAILABLE.as_str().into();
@@ -377,4 +391,17 @@ fn cdn_download_failure_detail(
         map.insert("actual".into(), json!(v));
     }
     serde_json::Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_storage_unsafe_classifies_directly_and_when_wrapped() {
+        let direct = anyhow::anyhow!(codes::MEDIA_STORAGE_UNSAFE);
+        assert_eq!(classify_error(&direct), "media_storage_unsafe");
+        let wrapped = direct.context("cannot store media file");
+        assert_eq!(classify_error(&wrapped), "media_storage_unsafe");
+    }
 }

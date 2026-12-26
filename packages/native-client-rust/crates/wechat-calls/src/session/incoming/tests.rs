@@ -1002,3 +1002,4 @@ fn incoming_video_take_media_propagates_rotate_param() {
 
 mod av_order_tests;
 mod muted_join_tests;
+mod vcodec1_join_tests;

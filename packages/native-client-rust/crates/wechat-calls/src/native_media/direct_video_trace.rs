@@ -4,7 +4,7 @@ use super::*;
 use wechat_protocol::{
     calls::{
         rudp::RudpData,
-        video_packet::{ReassembledVideoFrame, RsmPacketHeader},
+        video_packet::{ReassembledVideoFrame, RsmPacketHeader, VideoWireCodec},
     },
     protobuf::{self as p, Value},
 };
@@ -110,7 +110,12 @@ impl DirectVideoTrace {
         }
     }
 
-    pub(super) fn frame(&mut self, video_trace: bool, frame: &ReassembledVideoFrame) {
+    pub(super) fn frame(
+        &mut self,
+        video_trace: bool,
+        frame: &ReassembledVideoFrame,
+        wire_codec: VideoWireCodec,
+    ) {
         self.frames_ok += 1;
         if frame.fec_recovered {
             self.fec_ok += 1;
@@ -140,10 +145,9 @@ impl DirectVideoTrace {
                 self.drop_logged = self.drop_logged.saturating_add(1);
             }
             eprintln!(
-                "[wechat-call-video] rx frame #{} fidx={} codec={:?} stream={} kf={} cfg={} fec={} drop={} orient={} bytes={}",
+                "[wechat-call-video] rx frame #{} fidx={} codec={wire_codec:?} stream={} kf={} cfg={} fec={} drop={} orient={} bytes={}",
                 self.frames_ok,
                 frame.frame_index,
-                frame.codec,
                 frame.stream_id,
                 frame.is_keyframe,
                 frame.has_codec_config,
@@ -292,6 +296,7 @@ mod tests {
                     has_codec_config: idx == 1,
                     payload: vec![0, 0, 0, 1, 0x02, 0x01],
                 },
+                VideoWireCodec::H265,
             );
         }
         assert_eq!(trace.frames_ok, 4);

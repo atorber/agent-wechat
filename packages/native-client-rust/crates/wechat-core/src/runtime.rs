@@ -55,7 +55,9 @@ mod message_reminders;
 pub(crate) mod message_results;
 #[path = "text_status.rs"]
 mod text_status;
-pub use message_results::{MessageResultProvider, MessageTranscript, TranscriptStatus};
+pub use message_results::{
+    MessageResultProvider, MessageSecurityCheck, MessageTranscript, TranscriptStatus,
+};
 #[path = "message_translations.rs"]
 mod message_translations;
 #[path = "metadata.rs"]
@@ -269,6 +271,8 @@ pub struct CoreShared {
     pub(crate) message_downloads: Mutex<crate::downloads::DownloadRegistry>,
     /// What the upload-notice rule remembers, in memory only as the official client does.
     pub(crate) upload_notices: Mutex<crate::upload_notices::UploadNoticeMemory>,
+    /// Safety checks that arrived before their message, in memory only as the official client does.
+    pub(crate) waiting_message_security: Mutex<sync_projection::WaitingMessageSecurity>,
     /// Moments page hashes and session, in memory as the official client keeps the hashes.
     pub(crate) moments: Mutex<crate::moments::MomentsMemory>,
     pub(crate) channels_sources: Mutex<crate::channels_stream::ChannelsSourceCache>,
@@ -426,14 +430,10 @@ mod pat_tests;
 mod recall_send_author;
 #[path = "send_submit.rs"]
 mod send_submit;
+use send_submit::SendReceipt;
 #[cfg(test)]
 #[path = "sync_call_records_tests.rs"]
 mod sync_call_records_tests;
-struct SendReceipt {
-    accepted: bool,
-    correlated: bool,
-    server_message_id: Option<String>,
-}
 #[derive(Serialize, Deserialize)]
 struct IdentityBinding {
     relative: String,
@@ -572,6 +572,7 @@ impl Core {
                 card_avatars: Mutex::new(Default::default()),
                 message_downloads: Mutex::new(Default::default()),
                 upload_notices: Mutex::new(Default::default()),
+                waiting_message_security: Mutex::new(Default::default()),
                 moments: Mutex::new(Default::default()),
                 channels_sources: Mutex::new(Default::default()),
                 favorite_runs: Mutex::new(Default::default()),
@@ -1895,12 +1896,7 @@ impl Core {
                             check
                         }),
                     );
-                    Ok(reply.map(|result| SendReceipt {
-                        accepted: result.accepted,
-                        correlated: result.returned_destination_matches
-                            && result.returned_client_id_matches,
-                        server_message_id: result.server_message_id,
-                    }))
+                    Ok(reply.map(SendReceipt::from))
                 })?
             } else {
                 native
@@ -1911,12 +1907,7 @@ impl Core {
                         payload.created_at,
                         payload.client_id,
                     )
-                    .map(|result| SendReceipt {
-                        accepted: result.accepted,
-                        correlated: result.returned_destination_matches
-                            && result.returned_client_id_matches,
-                        server_message_id: result.server_message_id,
-                    })
+                    .map(SendReceipt::from)
             };
             // A logout may suppress credential installation during this RPC,
             // but cannot erase an authenticated, accepted send receipt.
@@ -1947,13 +1938,9 @@ impl Core {
                     result.server_message_id.as_deref(),
                     None,
                 )?,
-                Ok(result) if !result.accepted => core.store.update_send(
-                    &account,
-                    &id,
-                    "failed",
-                    None,
-                    Some("service_rejected"),
-                )?,
+                Ok(result) if !result.accepted => {
+                    core.store.reject_send(&account, &id, result.service_code)?
+                }
                 Err(_) if admission_revoked.load(Ordering::Acquire) => core.store.update_send(
                     &account,
                     &id,

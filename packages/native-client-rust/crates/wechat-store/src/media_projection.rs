@@ -39,24 +39,101 @@ impl JobKind {
     }
 }
 
+/// Processing phase of a durable media job stored in `media_jobs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum JobPhase {
+pub enum JobPhase {
+    /// Waiting to be claimed for the first time.
     Queued,
+    /// Preparing sources or resolving CDN routes before upload.
     Preparing,
+    /// Downloading an incoming attachment.
     Downloading,
+    /// Reserving a large-file upload on WeChat.
     Reserving,
+    /// Uploading encrypted bytes to the CDN.
     Uploading,
+    /// Submitting the final message to WeChat.
     Submitting,
+    /// Verifying uploaded CDN objects before submitting the message.
     Readback,
+    /// Projecting an accepted send into the official profile.
     Projecting,
+    /// Reconciling accepted sticker state against the official profile.
+    Reconciling,
+    /// Explicitly rejected by WeChat.
     Rejected,
+    /// Terminal completed phase.
     Completed,
 }
 
+/// Outcome of attempting to pause a running media job during daemon shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseOnStop {
+    /// Transitioned `running` -> `queued` so the next daemon start resumes it.
+    Paused,
+    /// Already settled (not `running`); no state change was needed.
+    AlreadySettled,
+    /// Could not safely pause to `queued`; settle via `fail_media_job` with this code.
+    Settle(wechat_error::ErrorCode),
+}
+
+fn is_safe_to_pause_on_stop(kind: JobKind, phase: JobPhase) -> bool {
+    match kind {
+        JobKind::Send => phase.is_before_submission(),
+        JobKind::Download => matches!(
+            phase,
+            JobPhase::Queued | JobPhase::Preparing | JobPhase::Downloading
+        ),
+        JobKind::StickerPrepare => matches!(phase, JobPhase::Queued | JobPhase::Preparing),
+        JobKind::StickerSend | JobKind::StickerAcquire => matches!(
+            phase,
+            JobPhase::Queued | JobPhase::Preparing | JobPhase::Downloading | JobPhase::Projecting
+        ),
+        JobKind::StickerSaved | JobKind::StickerPack => matches!(
+            phase,
+            JobPhase::Queued | JobPhase::Preparing | JobPhase::Reconciling
+        ),
+        JobKind::SendBatch => true,
+    }
+}
+
 impl JobPhase {
-    fn of(phase: &str) -> Option<Self> {
+    /// Parse a stored `media_jobs.phase` value, or return `None` if unrecognized.
+    pub fn of(phase: &str) -> Option<Self> {
         serde_json::from_value(Value::String(phase.to_owned())).ok()
+    }
+
+    /// Whether a `send` job in this phase is known to be before WeChat could
+    /// have accepted the message (`queued`, `preparing`, or post-upload
+    /// `readback` prior to `submitting`).
+    pub fn is_before_submission(self) -> bool {
+        matches!(self, Self::Queued | Self::Preparing | Self::Readback)
+    }
+}
+
+/// Internal `data_json` keys tracking automatic batch retries without adding a
+/// schema migration or altering the public `MediaJob.result` payload.
+pub(super) const PENDING_AUTO_RETRY_KEY: &str = "pendingAutoRetry";
+pub(super) const AUTOMATIC_RETRIES_KEY: &str = "automaticRetries";
+pub(super) const RUN_AUTO_RETRIES_KEY: &str = "runAutoRetries";
+
+impl MediaJobRecord {
+    /// Total automatic retries started for this job across all runs.
+    pub fn automatic_retries(&self) -> u32 {
+        self.data[AUTOMATIC_RETRIES_KEY]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+    }
+
+    /// Automatic retries started since the initial try or last manual retry.
+    pub fn run_automatic_retries(&self) -> u32 {
+        self.data[RUN_AUTO_RETRIES_KEY]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+            .min(self.automatic_retries())
     }
 }
 
@@ -152,26 +229,59 @@ impl Store {
     pub fn claim_media_job(&self, account: &str, id: &str) -> Result<bool> {
         self.control(account, |db| {
             let tx = db.transaction()?;
-            let prev: Option<String> = tx
+            let prev: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT updated_at FROM media_jobs \
+                    "SELECT updated_at,data_json FROM media_jobs \
                      WHERE id=?1 AND state='queued' AND cancel_requested=0",
                     [id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(prev) = prev else {
+            let Some((prev, raw_data)) = prev else {
                 return Ok(false);
             };
+            let mut data: Value = serde_json::from_str(&raw_data)?;
+            let auto_retry = data
+                .get(PENDING_AUTO_RETRY_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let now = monotonic_now(&prev);
-            let changed = tx.execute(
-                "UPDATE media_jobs \
-                 SET state='running',\
-                     phase=CASE WHEN phase='queued' THEN 'preparing' ELSE phase END,\
-                     attempts=attempts+1,updated_at=?2 \
-                 WHERE id=?1 AND state='queued' AND cancel_requested=0",
-                params![id, now],
-            )? == 1;
+            let changed = if auto_retry {
+                if let Some(map) = data.as_object_mut() {
+                    map.remove(PENDING_AUTO_RETRY_KEY);
+                    let total = map
+                        .get(AUTOMATIC_RETRIES_KEY)
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let run = map
+                        .get(RUN_AUTO_RETRIES_KEY)
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    map.insert(AUTOMATIC_RETRIES_KEY.into(), json!(total));
+                    map.insert(RUN_AUTO_RETRIES_KEY.into(), json!(run));
+                }
+                tx.execute(
+                    "UPDATE media_jobs \
+                     SET state='running',\
+                         phase=CASE WHEN phase='queued' THEN 'preparing' ELSE phase END,\
+                         data_json=?3,updated_at=?2 \
+                     WHERE id=?1 AND state='queued' AND cancel_requested=0",
+                    params![id, now, serde_json::to_string(&data)?],
+                )? == 1
+            } else {
+                tx.execute(
+                    "UPDATE media_jobs \
+                     SET state='running',\
+                         phase=CASE WHEN phase='queued' THEN 'preparing' ELSE phase END,\
+                         attempts=attempts+1,updated_at=?2 \
+                     WHERE id=?1 AND state='queued' AND cancel_requested=0",
+                    params![id, now],
+                )? == 1
+            };
             if changed {
                 job_event(&tx, account, &read_job(&tx, id)?)?;
             }
@@ -286,6 +396,10 @@ impl Store {
             if JobKind::of(&old.kind) == Some(JobKind::Send) {
                 clear_profile_projection(&mut data);
             }
+            if let Some(map) = data.as_object_mut() {
+                map.remove(PENDING_AUTO_RETRY_KEY);
+                map.remove(RUN_AUTO_RETRIES_KEY);
+            }
             let now = monotonic_now(&old.updated_at);
             tx.execute(
                 "UPDATE media_jobs \
@@ -374,6 +488,58 @@ impl Store {
             }
             tx.commit()?;
             Ok(ids.len())
+        })
+    }
+
+    /// Put a `running` media job back in `queued` when the daemon is stopping,
+    /// only if it is in a phase that certainly sent nothing (or already saved
+    /// its accepted receipt), is not cancelled or logged out, and still has
+    /// attempts remaining.
+    pub fn pause_media_job_on_stop(&self, account: &str, id: &str) -> Result<PauseOnStop> {
+        self.control(account, |db| {
+            let tx = db.transaction()?;
+            let old = read_job(&tx, id)?;
+            if JobState::of(&old.state) != Some(JobState::Running) {
+                return Ok(PauseOnStop::AlreadySettled);
+            }
+            let kind = JobKind::of(&old.kind);
+            let phase = JobPhase::of(&old.phase);
+            if kind
+                .zip(phase)
+                .is_none_or(|(k, p)| !is_safe_to_pause_on_stop(k, p))
+            {
+                return Ok(PauseOnStop::Settle(codes::MEDIA_WORKER_STOPPING));
+            }
+            let logged_out: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')",
+                [],
+                |r| r.get(0),
+            )?;
+            if logged_out {
+                return Ok(PauseOnStop::Settle(codes::AUTH_REQUIRED));
+            }
+            if old.cancel_requested {
+                return Ok(PauseOnStop::Settle(codes::MEDIA_CANCELLED));
+            }
+            if old.attempts >= 3 && kind != Some(JobKind::SendBatch) {
+                return Ok(PauseOnStop::Settle(codes::MEDIA_WORKER_STOPPING));
+            }
+            let now = monotonic_now(&old.updated_at);
+            let changed = tx.execute(
+                "UPDATE media_jobs \
+                 SET state='queued',retryable=0,error_code=NULL,updated_at=?2 \
+                 WHERE id=?1 AND state='running' AND cancel_requested=0",
+                params![id, now],
+            )? == 1;
+            if !changed {
+                return Ok(PauseOnStop::AlreadySettled);
+            }
+            let saved = read_job(&tx, id)?;
+            if job_changed(&old, &saved) {
+                job_event(&tx, account, &saved)?;
+            }
+            tx.commit()?;
+            Ok(PauseOnStop::Paused)
         })
     }
 
@@ -565,6 +731,11 @@ mod tests {
         let retried = store.retry_media_job("a", "j1").unwrap();
         assert_eq!(retried.state, "queued");
         assert!(retried.data["result"].get("profileProjection").is_none());
+        assert!(store.claim_media_job("a", "j1").unwrap());
+        assert_eq!(
+            store.pause_media_job_on_stop("a", "j1").unwrap(),
+            PauseOnStop::Paused
+        );
         let queries: Vec<_> = store
             .executed_sql()
             .iter()
@@ -572,5 +743,108 @@ mod tests {
             .collect();
         let findings = check_query_plans(&queries).unwrap();
         assert!(findings.is_empty(), "disallowed query plans: {findings:?}");
+    }
+
+    #[test]
+    fn pause_media_job_on_stop_pauses_only_safe_resumable_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        store.create_account("a").unwrap();
+        let hash = "3".repeat(64);
+        let seed = |id: &str, kind: &str, phase: &str| {
+            let key = if kind == "download" {
+                format!("download:{id}")
+            } else {
+                format!("send:{id}")
+            };
+            store
+                .create_media_job("a", id, &key, &hash, kind, &json!({}), b"sealed")
+                .unwrap();
+            assert!(store.claim_media_job("a", id).unwrap());
+            let mut row = store.media_job("a", id).unwrap();
+            row.phase = phase.into();
+            store.save_media_job("a", &row).unwrap();
+        };
+
+        // Safe pre-submission / download / post-acceptance phases pause back to `queued`.
+        for (id, kind, phase) in [
+            ("send-prep", "send", "preparing"),
+            ("send-readback", "send", "readback"),
+            ("dl-active", "download", "downloading"),
+            ("sticker-dl", "sticker_send", "downloading"),
+            ("sticker-proj", "sticker_send", "projecting"),
+            ("sticker-rec", "sticker_saved", "reconciling"),
+        ] {
+            seed(id, kind, phase);
+            assert_eq!(
+                store.pause_media_job_on_stop("a", id).unwrap(),
+                PauseOnStop::Paused,
+                "{id}"
+            );
+            let row = store.media_job("a", id).unwrap();
+            assert_eq!(row.state, "queued", "{id}");
+            assert_eq!(row.phase, phase, "{id}");
+            assert!(!row.retryable, "{id}");
+            assert!(row.error_code.is_none(), "{id}");
+        }
+
+        // Uncertain server-mutating phases never pause back to `queued`.
+        for (id, kind, phase) in [
+            ("send-res", "send", "reserving"),
+            ("send-up", "send", "uploading"),
+            ("send-sub", "send", "submitting"),
+            ("sticker-sub", "sticker_send", "submitting"),
+            ("sticker-up", "sticker_saved", "uploading"),
+            ("pack-sub", "sticker_pack", "submitting"),
+            ("acq-sub", "sticker_acquire", "submitting"),
+        ] {
+            seed(id, kind, phase);
+            assert_eq!(
+                store.pause_media_job_on_stop("a", id).unwrap(),
+                PauseOnStop::Settle(codes::MEDIA_WORKER_STOPPING),
+                "{id}"
+            );
+            assert_eq!(store.media_job("a", id).unwrap().state, "running", "{id}");
+        }
+
+        // Cancelled job settles as `media_cancelled`, never `queued`.
+        seed("send-cancel", "send", "preparing");
+        store.cancel_media_job("a", "send-cancel").unwrap();
+        assert_eq!(
+            store.pause_media_job_on_stop("a", "send-cancel").unwrap(),
+            PauseOnStop::Settle(codes::MEDIA_CANCELLED)
+        );
+
+        // Attempt budget exhaustion (attempts >= 3) stops automatic re-queuing.
+        seed("send-budget", "send", "preparing");
+        assert_eq!(
+            store.pause_media_job_on_stop("a", "send-budget").unwrap(),
+            PauseOnStop::Paused
+        );
+        assert!(store.claim_media_job("a", "send-budget").unwrap());
+        assert_eq!(
+            store.pause_media_job_on_stop("a", "send-budget").unwrap(),
+            PauseOnStop::Paused
+        );
+        assert!(store.claim_media_job("a", "send-budget").unwrap());
+        assert_eq!(store.media_job("a", "send-budget").unwrap().attempts, 3);
+        assert_eq!(
+            store.pause_media_job_on_stop("a", "send-budget").unwrap(),
+            PauseOnStop::Settle(codes::MEDIA_WORKER_STOPPING)
+        );
+
+        // Already-settled job returns AlreadySettled without modifying the row.
+        assert_eq!(
+            store.pause_media_job_on_stop("a", "send-prep").unwrap(),
+            PauseOnStop::AlreadySettled
+        );
+
+        // Logged-out account settles with `auth_required`, never re-queuing.
+        seed("send-logout", "send", "preparing");
+        store.put_runtime("a", "logged-out", b"1").unwrap();
+        assert_eq!(
+            store.pause_media_job_on_stop("a", "send-logout").unwrap(),
+            PauseOnStop::Settle(codes::AUTH_REQUIRED)
+        );
     }
 }
