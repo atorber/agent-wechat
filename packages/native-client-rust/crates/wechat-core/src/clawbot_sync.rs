@@ -72,9 +72,17 @@ impl Core {
         let run = self.run_clawbot_sync(account, fence).await;
         {
             let mut retries = self.clawbot_retries.lock().unwrap();
-            match run {
+            match &run {
                 Ok(false) => retries.remove(account),
                 Ok(true) => retries.insert(account.to_owned(), Retry::Heartbeat),
+                Err(error)
+                    if wechat_protocol::is_session_rejected(error)
+                        || wechat_protocol::ServiceRejected::find(error).is_some()
+                        || codes::PUSH_SESSION_SUPERSEDED.is_in(error)
+                        || codes::AUTH_REQUIRED.is_in(error) =>
+                {
+                    retries.remove(account)
+                }
                 Err(_) => retries.insert(account.to_owned(), retry),
             };
         }

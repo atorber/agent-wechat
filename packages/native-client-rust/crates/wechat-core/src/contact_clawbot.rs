@@ -46,7 +46,17 @@ impl Core {
         time: i64,
     ) -> Result<()> {
         if flag != ContactFlag::Pin {
-            return self.project_ordinary_mark(account, username, flag, on, id);
+            let (location, keys) = self.profile_location_keys(account)?;
+            wechat_profile::apply_contact_flag_patch(
+                &location,
+                &keys,
+                username,
+                flag.bit(),
+                on,
+                &self.write_options(account, id)?,
+            )?
+            .context(codes::CONTACT_STATE_INCOMPLETE)?;
+            return Ok(());
         }
         let (location, keys) = self.profile_location_keys(account)?;
         let options = self.write_options(account, id)?;

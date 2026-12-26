@@ -50,6 +50,29 @@ pub(crate) fn request(state: &AccountState, position: &[u8]) -> Result<Vec<u8>> 
     ])
 }
 
+/// Whether repeated field `number` carries `target`, in either unpacked
+/// varint entries or packed varint bytes.
+pub(crate) fn has_selector(fields: &[p::Field], number: u32, target: u32) -> Result<bool> {
+    let target = u64::from(target);
+    let mut found = false;
+    for field in fields {
+        if field.number != number {
+            continue;
+        }
+        match &field.value {
+            p::Value::Varint(selector) => found |= *selector == target,
+            p::Value::Bytes(packed) => {
+                let mut offset = 0;
+                while offset < packed.len() {
+                    found |= p::read_varint(packed, &mut offset)? == target;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
 /// Read a reply. A refusal, or a reply without a position, is an error and
 /// leaves the position unchanged.
 pub(crate) fn response(raw: &[u8]) -> Result<ClawBotSyncPage> {
@@ -69,20 +92,16 @@ pub(crate) fn response(raw: &[u8]) -> Result<ClawBotSyncPage> {
     );
     let mut page = ClawBotSyncPage {
         position,
-        more: false,
+        more: has_selector(&fields, 2, CLAWBOT_SELECTOR)?,
         messages: Vec::new(),
         skipped: Vec::new(),
     };
     for field in &fields {
-        match (&field.value, field.number) {
-            (p::Value::Varint(selector), 2) => {
-                page.more |= *selector == u64::from(CLAWBOT_SELECTOR);
-            }
-            (p::Value::Bytes(item), 4) => match message(item) {
+        if let (p::Value::Bytes(item), 4) = (&field.value, field.number) {
+            match message(item) {
                 Ok(Some(message)) => page.messages.push(message),
                 Ok(None) | Err(_) => page.skipped.push(item.clone()),
-            },
-            _ => {}
+            }
         }
     }
     Ok(page)
@@ -186,5 +205,13 @@ mod tests {
         assert!(response(&reply_big_pos).is_err());
         let reply_too_large = vec![0u8; crate::MAX_MESSAGE_BYTES + 1];
         assert!(response(&reply_too_large).is_err());
+    }
+
+    #[test]
+    fn reads_packed_continuation_selectors() {
+        // Hand-written wire bytes: BaseResponse { Ret: 0 }, packed field 2 = [5, 24], position { 24: 1 }.
+        let packed = hex("0a020800 12020518 1a060a0408181001");
+        let page = response(&packed).unwrap();
+        assert!(page.more);
     }
 }

@@ -102,16 +102,16 @@ impl ProfileReader {
                     Some(1) => Some(false),
                     _ => None,
                 }
+            } else if openim_chat(&name, &fields)
+                || (clawbot_chat(&name) && contact_not_deleted(&fields))
+            {
+                flag.map(|flag| flag & 0x200 != 0)
             } else if (num(&fields, "local_type") == Some(1)
                 || followed_official_account_chat(&name, &fields, flag))
                 && contact_not_deleted(&fields)
             {
                 flag.filter(|flag| flag & 1 != 0)
                     .map(|flag| flag & 0x200 != 0)
-            } else if openim_chat(&name, &fields)
-                || clawbot_chat(&name) && contact_not_deleted(&fields)
-            {
-                flag.map(|flag| flag & 0x200 != 0)
             } else {
                 None
             };
@@ -409,7 +409,9 @@ mod clawbot_preview_tests {
             (1,'active_bot@weclaw',2560,0,0),
             (2,'plain_bot@weclaw',0,0,NULL),
             (3,'deleted_bot@weclaw',2560,0,1),
-            (4,'malformed_bot@weclaw',2560,0,'bad');",
+            (4,'malformed_bot@weclaw',2560,0,'bad'),
+            (5,'type1_muted_bot@weclaw',512,1,0),
+            (6,'type1_plain_bot@weclaw',0,1,0);",
         )
         .unwrap();
         let reader = ProfileReader::open(
@@ -427,6 +429,8 @@ mod clawbot_preview_tests {
             "plain_bot@weclaw",
             "deleted_bot@weclaw",
             "malformed_bot@weclaw",
+            "type1_muted_bot@weclaw",
+            "type1_plain_bot@weclaw",
         ]
         .map(str::to_owned);
         let pinned = reader.thread_pinned(&ids).unwrap();
@@ -439,5 +443,9 @@ mod clawbot_preview_tests {
         assert_eq!(muted["deleted_bot@weclaw"], None);
         assert_eq!(pinned["malformed_bot@weclaw"], None);
         assert_eq!(muted["malformed_bot@weclaw"], None);
+        assert_eq!(pinned["type1_muted_bot@weclaw"], Some(false));
+        assert_eq!(muted["type1_muted_bot@weclaw"], Some(true));
+        assert_eq!(pinned["type1_plain_bot@weclaw"], Some(false));
+        assert_eq!(muted["type1_plain_bot@weclaw"], Some(false));
     }
 }

@@ -152,6 +152,29 @@ fn video_file_and_voice_use_their_own_fields() {
         play_seconds: 6,
     };
     assert!(request(&state(), BOT, "client", &original_video).is_err());
+
+    let mut bad_voice = uploaded(MediaQuality::Voice, 300);
+    bad_voice.descriptor.aes_key = vec![0x11; 8];
+    assert!(request(
+        &state(),
+        BOT,
+        "client",
+        &ClawBotMessage::Voice {
+            upload: Box::new(bad_voice),
+            duration_ms: 1000,
+        },
+    )
+    .is_err());
+
+    let mut empty_own = state();
+    empty_own.own_username.clear();
+    assert!(request(
+        &empty_own,
+        BOT,
+        "client",
+        &ClawBotMessage::Text("hi".into())
+    )
+    .is_err());
 }
 
 #[test]

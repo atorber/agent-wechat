@@ -335,9 +335,9 @@ Text, photos, videos, files, stickers, locations, links, quoted replies, forward
 
 ## Send to a ClawBot chat
 
-A WeChat ClawBot chat (its ID ends in `@weclaw`) is read and answered like a one-to-one chat. It takes plain text, images, videos, files up to 25 MB and voice notes. Texts, images, videos, files and quoted replies can also be forwarded to it one by one, and a quoted reply arrives as its text.
+A WeChat ClawBot chat (its ID ends in `@weclaw`) is read and answered like a one-to-one chat. It takes plain text, images, normal-quality videos, files up to 25 MB and voice notes. Texts, images, videos, files and quoted replies can also be forwarded to it one by one, and a quoted reply arrives as its text.
 
-Anything else fails with `clawbot_send_unsupported` before any of it is sent: quotes, mentions, stickers, cards, locations, photo sets and combined forwards.
+Anything else fails with `clawbot_send_unsupported` before any of it is sent: quotes, original-quality videos, files over 25 MB, stickers, cards, locations, pats, photo sets and combined forwards (group-only mentions fail with `mentions_require_group`).
 
 ## Accept or send back a transfer
 

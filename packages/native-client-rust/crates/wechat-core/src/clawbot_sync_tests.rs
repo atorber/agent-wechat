@@ -670,3 +670,75 @@ async fn a_clawbot_chat_is_pinned_and_muted_through_its_own_service() {
         assert!(codes::ORDINARY_THREAD_REQUIRED.is_in(&refused));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_or_session_errors_do_not_schedule_clawbot_retries() {
+    let service_refused =
+        Err(wechat_protocol::ServiceRejected::new(wechat_protocol::Service::ClawBot, -1).into());
+    let superseded = Err(anyhow::anyhow!(codes::PUSH_SESSION_SUPERSEDED));
+    let f = fixture(OWN, vec![service_refused, superseded]);
+    f.core
+        .clawbot_sync_on_connect("one", &f.fence)
+        .await
+        .unwrap();
+    assert!(!f.core.clawbot_retries.lock().unwrap().contains_key("one"));
+    let _ = f
+        .core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await;
+    assert!(!f.core.clawbot_retries.lock().unwrap().contains_key("one"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contact_card_and_pat_refuse_clawbot_before_any_lookup_or_scan() {
+    let f = fixture(OWN, Vec::new());
+    let card_err = f
+        .core
+        .send_contact_card(
+            "one",
+            "card-key",
+            crate::ContactCardSendRequest::ContactCard {
+                thread_id: BOT.into(),
+                contact_id: "friend".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        codes::CLAWBOT_SEND_UNSUPPORTED.is_in(&card_err),
+        "{card_err:#}"
+    );
+    let share_bot_err = f
+        .core
+        .send_contact_card(
+            "one",
+            "share-bot-key",
+            crate::ContactCardSendRequest::ContactCard {
+                thread_id: "friend".into(),
+                contact_id: BOT.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        codes::UNSUPPORTED_CONTACT_CARD_TARGET.is_in(&share_bot_err),
+        "{share_bot_err:#}"
+    );
+    let pat_err = f
+        .core
+        .send_pat(
+            "one",
+            "pat-key",
+            crate::PatSendRequest::Pat {
+                thread_id: BOT.into(),
+                user_id: BOT.into(),
+                reference_message_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        codes::CLAWBOT_SEND_UNSUPPORTED.is_in(&pat_err),
+        "{pat_err:#}"
+    );
+}

@@ -3,7 +3,7 @@
 //! as for an ordinary chat; the message then carries the file ID and key.
 use crate::clawbot::sync::{is_clawbot_chat, CLAWBOT_SELECTOR};
 use crate::media::{MediaQuality, UploadedImage, UploadedMedia, UploadedVideo};
-use crate::media_send::{file_xml, MediaSendResult, SendStatus};
+use crate::media_send::{clean, descriptor, file_xml, MediaSendResult, SendStatus};
 use crate::{protobuf as p, wire, AccountState};
 use anyhow::{ensure, Context, Result};
 
@@ -83,10 +83,10 @@ fn pack(
     client_id: &str,
     (kind, subtype, body): Body,
 ) -> Result<Vec<u8>> {
-    ensure!(
-        is_clawbot_chat(destination) && !client_id.is_empty(),
-        "Invalid ClawBot send"
-    );
+    ensure!(is_clawbot_chat(destination), "Invalid ClawBot send");
+    clean(&state.own_username, 256)?;
+    clean(destination, 256)?;
+    clean(client_id, 256)?;
     let mut pack = vec![
         p::uint(1, kind),
         p::bytes(2, state.own_username.as_bytes()),
@@ -133,6 +133,11 @@ fn body(state: &AccountState, message: &ClawBotMessage) -> Result<Body> {
 /// names them once and gives the size of each copy.
 fn image_body(image: &UploadedImage) -> Result<Vec<u8>> {
     let (standard, thumbnail) = (&image.standard, &image.thumbnail);
+    if let Some(original) = &image.original {
+        descriptor(original, MediaQuality::Original)?;
+    }
+    descriptor(standard, MediaQuality::Standard)?;
+    descriptor(thumbnail, MediaQuality::Thumbnail)?;
     ensure!(
         [Some(thumbnail), image.original.as_ref()]
             .into_iter()
@@ -167,6 +172,8 @@ fn video_body(video: &UploadedVideo, play_seconds: u32) -> Result<Vec<u8>> {
         "ClawBot video cannot include an original copy"
     );
     let (main, thumbnail) = (&video.video, &video.thumbnail);
+    descriptor(main, MediaQuality::Video)?;
+    descriptor(thumbnail, MediaQuality::Thumbnail)?;
     let (width, height) = dimensions(thumbnail)?;
     p::message(&[
         p::bytes(1, key(main).as_bytes()),
@@ -186,10 +193,8 @@ fn video_body(video: &UploadedVideo, play_seconds: u32) -> Result<Vec<u8>> {
 }
 
 fn voice_body(upload: &UploadedMedia, duration_ms: u32) -> Result<Vec<u8>> {
-    ensure!(
-        duration_ms > 0 && upload.descriptor.quality == MediaQuality::Voice,
-        "Invalid ClawBot voice note"
-    );
+    ensure!(duration_ms > 0, "Invalid ClawBot voice note");
+    descriptor(upload, MediaQuality::Voice)?;
     p::message(&[
         p::uint(1, VOICE_FORMAT_SILK),
         p::uint(2, duration_ms.into()),

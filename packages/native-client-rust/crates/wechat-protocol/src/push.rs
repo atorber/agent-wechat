@@ -146,10 +146,11 @@ fn reliable_notices(packet: &Longlink) -> Result<Vec<Notification>> {
     let fields = p::decode(&packet.payload)?;
     if p::scalar(&fields, 2)? == BYP_NOTIFY_ACTION {
         let wanted = match p::optional_data(&fields, 3)? {
-            Some(raw) => p::decode(raw)?.iter().any(|field| {
-                field.number == 1
-                    && matches!(field.value, p::Value::Varint(selector) if selector == u64::from(crate::clawbot::sync::CLAWBOT_SELECTOR))
-            }),
+            Some(raw) => crate::clawbot::sync::has_selector(
+                &p::decode(raw)?,
+                1,
+                crate::clawbot::sync::CLAWBOT_SELECTOR,
+            )?,
             None => false,
         };
         return Ok(wanted
