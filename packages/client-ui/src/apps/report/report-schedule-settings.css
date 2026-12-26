@@ -1,0 +1,56 @@
+/* Compact auto-report schedule settings (side panel + workplace). */
+
+.report-schedule {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.report-schedule-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.report-schedule-time {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.report-schedule-time.disabled {
+  color: var(--muted);
+}
+
+.report-schedule-time input {
+  font: inherit;
+  color: var(--ink);
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 6px;
+}
+
+.report-schedule-time input:disabled {
+  opacity: 0.6;
+}
+
+.report-schedule-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.dark .report-schedule-time input {
+  color-scheme: dark;
+}

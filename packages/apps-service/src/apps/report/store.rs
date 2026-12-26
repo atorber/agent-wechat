@@ -292,3 +292,112 @@ pub(super) fn save_report(
     )?;
     Ok(())
 }
+
+const SCHEDULE_COLUMNS: &str =
+    "server_id, account_id, auto_enabled, auto_time, work_circle_only, last_auto_day, last_catchup_day, updated_at";
+
+/// The auto-report and offline-catch-up schedule of one account. `work_circle_only`
+/// keeps the sweep inside the Mode 2 Work Circle whitelist.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReportSchedule {
+    pub server_id: String,
+    pub account_id: String,
+    pub auto_enabled: bool,
+    pub auto_time: String,
+    pub work_circle_only: bool,
+    pub last_auto_day: Option<String>,
+    pub last_catchup_day: Option<String>,
+    pub updated_at: i64,
+}
+
+impl ReportSchedule {
+    /// The schedule every account gets before it has saved one.
+    pub fn defaults(server_id: String, account_id: String) -> Self {
+        Self {
+            server_id,
+            account_id,
+            auto_enabled: false,
+            auto_time: "18:30".to_string(),
+            work_circle_only: true,
+            last_auto_day: None,
+            last_catchup_day: None,
+            updated_at: 0,
+        }
+    }
+}
+
+fn map_schedule(row: &Row<'_>) -> rusqlite::Result<ReportSchedule> {
+    Ok(ReportSchedule {
+        server_id: row.get("server_id")?,
+        account_id: row.get("account_id")?,
+        auto_enabled: row.get("auto_enabled")?,
+        auto_time: row.get("auto_time")?,
+        work_circle_only: row.get("work_circle_only")?,
+        last_auto_day: row.get("last_auto_day")?,
+        last_catchup_day: row.get("last_catchup_day")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+impl ReportSchedule {
+    /// The schedule of one account, or `None` when nothing was saved yet.
+    pub fn load(
+        conn: &Connection,
+        server_id: &str,
+        account_id: &str,
+    ) -> rusqlite::Result<Option<ReportSchedule>> {
+        let sql = format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM report_schedules \
+             WHERE server_id = ?1 AND account_id = ?2"
+        );
+        conn.query_row(&sql, params![server_id, account_id], map_schedule)
+            .optional()
+    }
+
+    /// Store the schedule, overwriting whatever was saved before.
+    pub fn save(&self, conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO report_schedules \
+               (server_id, account_id, auto_enabled, auto_time, work_circle_only, \
+                last_auto_day, last_catchup_day, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT (server_id, account_id) DO UPDATE SET \
+               auto_enabled = excluded.auto_enabled, \
+               auto_time = excluded.auto_time, \
+               work_circle_only = excluded.work_circle_only, \
+               last_auto_day = excluded.last_auto_day, \
+               last_catchup_day = excluded.last_catchup_day, \
+               updated_at = excluded.updated_at",
+            params![
+                self.server_id,
+                self.account_id,
+                self.auto_enabled,
+                self.auto_time,
+                self.work_circle_only,
+                self.last_auto_day,
+                self.last_catchup_day,
+                self.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+/// Whether `raw` is an `HH:MM` time in `00:00`..=`23:59`.
+pub(super) fn valid_auto_time(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| index == 2 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let hour = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
+    let minute = (bytes[3] - b'0') * 10 + (bytes[4] - b'0');
+    hour <= 23 && minute <= 59
+}

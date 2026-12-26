@@ -2938,7 +2938,24 @@
     "todoAdded": "已添加到待办",
     "todoAdding": "正在添加…",
     "todoAddFailed": "无法添加待办",
-    "footnote": "仅涵盖当前聊天当天的消息。由 DSH 助手生成，使用前请核对。"
+    "footnote": "仅涵盖当前聊天当天的消息。由 DSH 助手生成，使用前请核对。",
+    "yesterdayReview": "昨日工作复盘",
+    "autoReportTitle": "自动日报计划",
+    "autoReportToggle": "自动生成每日日报",
+    "autoReportTime": "时间",
+    "workCircleOnly": "仅限工作圈聊天",
+    "workCircleEmptyHint": "你的工作圈还是空的——请先添加联系人或群聊。",
+    "catchUpUnread": "{{count}} 条未读消息",
+    "catchUpAction": "AI 补看",
+    "catchUpLoading": "正在补看…",
+    "catchUpDismiss": "关闭",
+    "catchUpCollapse": "收起",
+    "catchUpExpand": "展开补看",
+    "catchUpCardTitle": "AI 补看",
+    "catchUpMentions": "提及与待办",
+    "catchUpDecisions": "决定",
+    "catchUpFiles": "文件与链接",
+    "catchUpSuggestedTodos": "建议待办"
   },
   "sidePanel": {
     "apps": {

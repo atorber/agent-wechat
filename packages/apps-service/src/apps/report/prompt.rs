@@ -15,7 +15,8 @@ pub(super) struct PreviousReport {
 
 /// Build the prompt for one report: what the day covers, the three-section
 /// structure to answer with, the previous report to update when there is one,
-/// and the chat log itself.
+/// the Work Circle / Soul context (so the model weights decision-makers and
+/// client POCs over our own team), and the chat log itself.
 pub(super) fn build_prompt(
     day: &str,
     messages: &[DigestMessage],
@@ -23,8 +24,12 @@ pub(super) fn build_prompt(
     previous: Option<&PreviousReport>,
     kind: ReportKind,
     name: &str,
+    soul_context: Option<&str>,
 ) -> String {
     let mut parts = vec![opening(day, kind, name), structure(kind)];
+    if let Some(soul_context) = soul_context {
+        parts.push(soul_context.to_string());
+    }
     if let Some(previous) = previous {
         let content: String = previous.content.chars().take(MAX_PREVIOUS_CHARS).collect();
         parts.push(format!(
