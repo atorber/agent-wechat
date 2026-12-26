@@ -7,10 +7,28 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Subtypes of cards the daemon sends without a summary, named as in
-/// `WECHAT_APP_SUBTYPE` in `packages/shared`.
+/// `WECHAT_APP_SUBTYPE` in `packages/shared`, plus `BIG_XML_STUB` for an
+/// unexpanded subtype-40 stub of a large forwarded chat.
+const TEXT: u64 = 1;
 const STICKER: u64 = 8;
 const CHAT_HISTORY: u64 = 19;
+const BIG_XML_STUB: u64 = 40;
 const CHANNELS_VIDEO: u64 = 51;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlainCard {
+    app_message_type: Option<u64>,
+    body: Option<String>,
+    link: Option<CardLink>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CardLink {
+    title: Option<String>,
+    description: Option<String>,
+}
 
 /// The parts of the daemon's `MessageSummary` an alert shows. Kinds that are no app
 /// message or have alert rules of their own are not here.
@@ -83,20 +101,21 @@ pub(super) fn card_preview(message: &Value, language: &str) -> Option<String> {
 
 /// A card without a summary: its kind, or the text or title it carries.
 fn plain_preview(message: &Value, language: &str) -> Option<String> {
-    let given = |value: &Value| filled(value.as_str().map(str::to_owned));
-    match message["appMessageType"].as_u64()? {
+    let card = PlainCard::deserialize(message).ok()?;
+    match card.app_message_type? {
+        TEXT | BIG_XML_STUB => filled(card.body),
         STICKER => Some(shared_text_in(language, "threadPreview.sticker")),
-        CHAT_HISTORY => given(&message["body"])
+        CHAT_HISTORY => filled(card.body)
             .or_else(|| Some(shared_text_in(language, "threadPreview.forwardedMessages"))),
         CHANNELS_VIDEO => joined(
             [
                 Some(shared_text_in(language, "threadPreview.channelsVideo")),
-                given(&message["link"]["description"]),
+                filled(card.link.and_then(|link| link.description)),
             ],
             ": ",
         ),
         // Music and video links.
-        _ => given(&message["link"]["title"]),
+        _ => filled(card.link.and_then(|link| link.title)),
     }
 }
 
@@ -266,24 +285,44 @@ mod tests {
 
     #[test]
     fn a_card_without_a_summary_says_what_it_holds() {
+        const MUSIC: u64 = 3;
         for (message, expected) in [
-            (json!({"appMessageType":8}), "Sticker"),
             (
-                json!({"appMessageType":19,"body":"Mei: Lunch?"}),
+                json!({"appMessageType": TEXT, "body": "  Hello there  "}),
+                "Hello there",
+            ),
+            (json!({"appMessageType": STICKER}), "Sticker"),
+            (
+                json!({"appMessageType": CHAT_HISTORY, "body": "Mei: Lunch?"}),
                 "Mei: Lunch?",
             ),
-            (json!({"appMessageType":19}), "Forwarded messages"),
             (
-                json!({"appMessageType":51,"link":{"title":"","description":"A cat"}}),
+                json!({"appMessageType": CHAT_HISTORY}),
+                "Forwarded messages",
+            ),
+            (
+                json!({"appMessageType": BIG_XML_STUB, "body": "[Chat History] Team\nAlice: preview"}),
+                "[Chat History] Team\nAlice: preview",
+            ),
+            (
+                json!({"appMessageType": CHANNELS_VIDEO, "link": {"title": "", "description": "A cat"}}),
                 "Channels video: A cat",
             ),
             (
-                json!({"appMessageType":3,"link":{"title":"A song"}}),
+                json!({"appMessageType": MUSIC, "link": {"title": "A song"}}),
                 "A song",
             ),
         ] {
             assert_eq!(card_preview(&message, "en").as_deref(), Some(expected));
         }
-        assert_eq!(card_preview(&json!({"appMessageType":9999}), "en"), None);
+        for fallback in [
+            json!({"appMessageType": TEXT, "body": "   "}),
+            json!({"appMessageType": TEXT}),
+            json!({"appMessageType": BIG_XML_STUB, "body": "  ", "link": {"title": "Upgrade"}}),
+            json!({"appMessageType": BIG_XML_STUB}),
+            json!({"appMessageType": 9999}),
+        ] {
+            assert_eq!(card_preview(&fallback, "en"), None);
+        }
     }
 }
