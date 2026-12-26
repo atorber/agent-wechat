@@ -47,8 +47,8 @@ export const sidebar = [
     items: ["api/overview", "api/tokens", "api/stickers", "api/calls", "api/call-media", "api/rust"],
   },
   {
-    label: "Apps",
-    translations: { "zh-CN": "应用" },
+    label: "App development",
+    translations: { "zh-CN": "应用开发" },
     items: ["apps/architecture", "apps/develop"],
   },
   {
