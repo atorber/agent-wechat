@@ -3272,6 +3272,7 @@ mod tests {
                 max_height: 480,
                 max_fps: 15,
                 bitrate_kbps: None,
+                rotation_degrees: None,
             },
         };
         pending_attach.buffer_track_event(&CallEvent::TrackAdded {
@@ -3567,18 +3568,17 @@ mod tests {
                 max_height: 480,
                 max_fps: 15,
                 bitrate_kbps: None,
+                rotation_degrees: None,
             },
             cancel: cancel.clone(),
             handle: tokio::spawn(async { Err(anyhow::anyhow!("cancelled")) }),
             replies: vec![r1, r2],
         });
-
         camera.stop(None);
         assert!(cancel.is_cancelled());
         assert!(camera.starting.is_none());
         assert_eq!(rx1.await.unwrap(), Err("superseded".into()));
         assert_eq!(rx2.await.unwrap(), Err("superseded".into()));
-
         // Retiring an in-flight EarlyCamera cancels its boot task and awaits cleanup off-actor.
         let early_cancel = CancellationToken::new();
         let early = EarlyCamera {

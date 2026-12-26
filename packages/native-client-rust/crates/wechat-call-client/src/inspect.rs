@@ -1414,7 +1414,6 @@ mod tests {
         assert!(report.rms_db > -20.0);
         assert!(report.active_ratio > 0.9);
         assert!((report.dominant_hz.unwrap() - 523.25).abs() < 3.0);
-
         let track = CallTrack::Video {
             id: 65_538,
             generation: 1,
@@ -1426,6 +1425,7 @@ mod tests {
                 max_height: 480,
                 max_fps: 15,
                 bitrate_kbps: None,
+                rotation_degrees: None,
             },
             participant_id: None,
             active: true,

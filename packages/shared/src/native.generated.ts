@@ -1119,7 +1119,7 @@ profileError: string | null, };
 export type CallClientHello = { "type": "call.hello",
 /**
  * One to eight distinct positive version numbers. The daemon picks the
- * highest supported version (currently 3 or 4) and answers
+ * highest supported version (currently 3, 4 or 5) and answers
  * `protocol.error` when the list does not include one it speaks.
  */
 supportedProtocolVersions: Array<number>, };
@@ -1289,7 +1289,14 @@ maxFps: number,
 /**
  * Target bitrate in kbps when encoding or transcoding. Omitted for pass-through or JPEG.
  */
-bitrateKbps?: number, };
+bitrateKbps?: number,
+/**
+ * Preferred clockwise display rotation in degrees (`0` or `90`) for outgoing frames so
+ * compressed streams pass through without daemon re-encoding (call protocol v5+). Omitted on
+ * receive tracks and on protocol v3/v4, where outgoing H.265/H.264 defaults to `90` (90° CCW
+ * pixels) and JPEG defaults to `0`.
+ */
+rotationDegrees?: number, };
 export type CallTicketSocket = "control" | "media";
 export type CallTicketRequest = {
 /**
@@ -2785,6 +2792,11 @@ transcript?: MessageTranscript,
  */
 translation?: MessageTranslation,
 /**
+ * The result of WeChat's safety check of the message, such as a shared link that WeChat wants
+ * shown folded. It can arrive after the message. Omitted when WeChat sent none.
+ */
+security?: MessageSecurityCheck,
+/**
  * Recall details. Present only when the message was recalled, in which case `body` is
  * `[Message recalled]`.
  */
@@ -3877,7 +3889,7 @@ skippedControls: Array<SkippedControlCount>,
  * Number of retired idempotency key and operation ID digests kept to prevent replay.
  */
 retiredKeys: number, };
-export type TokenScope = "read" | "media" | "send" | "read-state" | "login" | "calls" | "admin";
+export type TokenScope = "read" | "media" | "send" | "read-state" | "login" | "calls" | "admin" | "unsafe-rpc" | "unsafe-read" | "unsafe-save";
 export type NativeTokenKind = "owner" | "scoped";
 export type NativeAuthContext = {
 /**
@@ -3901,7 +3913,8 @@ tokenName?: string,
  */
 accounts: Array<string>,
 /**
- * Permission scopes granted to this token (all scopes for the owner token).
+ * Permission scopes granted to this token (all standard scopes for the owner token,
+ * excluding opt-in `unsafe-*` scopes).
  */
 scopes: Array<TokenScope>,
 /**
@@ -3918,7 +3931,10 @@ name: string,
  */
 accounts: Array<string>,
 /**
- * Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls` or `admin`.
+ * Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls`, `admin`,
+ * or the opt-in unsafe scopes `unsafe-rpc`, `unsafe-read` and `unsafe-save`. Only the owner
+ * token may mint tokens (including unsafe scopes), so refusing the owner token on `/unsafe/*`
+ * is an accident guard rather than a security boundary against a holder of the owner token.
  */
 scopes: Array<TokenScope>,
 /**
@@ -5081,6 +5097,26 @@ export type MessageTranslationRemoval = {
  * ID of the message.
  */
 messageId: string, };
+export type MessageSecurityCheck = {
+/**
+ * WeChat's `fold-reduce` value. It is 1 for a shared link that WeChat wants shown folded.
+ * Omitted when WeChat sent none.
+ */
+foldReduce?: number,
+/**
+ * WeChat's `block-range` value. Omitted when WeChat sent none.
+ */
+blockRange?: number,
+/**
+ * WeChat's `risk-file-flag` value, set for a file WeChat flags as risky. Only 0 has been seen
+ * live; omitted when WeChat sent none.
+ */
+riskFileFlag?: number,
+/**
+ * Page with WeChat's warning about the message. Only empty values have been seen live;
+ * omitted when empty or absent.
+ */
+riskWarningUrl?: string, };
 export type TranscriptStatus = "done" | "failed";
 export type MessageTranscript = {
 /**
@@ -5714,6 +5750,62 @@ sha256: string,
  * When the upload was stored, as an RFC 3339 time.
  */
 createdAt: string, };
+export type UnsafeRpcTransport = "short" | "long";
+export type UnsafeRpcBaseRequestMode = "caller" | "prepend_field_1";
+export type UnsafeRpcRequest = {
+/**
+ * Transport to use (`short` only; `long` returns `400 unsupported_transport`).
+ */
+transport?: UnsafeRpcTransport,
+/**
+ * Non-zero WeChat command number for the authenticated short-link envelope.
+ */
+cgi: number,
+/**
+ * Short-link path starting with `/` (ASCII printable, no query, fragment or `..`, max 256 bytes).
+ */
+path: string,
+/**
+ * Standard base64-encoded request payload bytes (max 512 KiB decoded). Never logged or stored.
+ */
+bodyBase64: string,
+/**
+ * Whether the caller provides protobuf field 1 (`caller`) or asks the daemon to prepend `BaseRequest` (`prepend_field_1`).
+ */
+baseRequest?: UnsafeRpcBaseRequestMode,
+/**
+ * Scene number placed inside the prepended `BaseRequest` when `baseRequest` is `prepend_field_1`. Defaults to `0`.
+ */
+baseRequestScene?: number,
+/**
+ * Per-request transport timeout in seconds (`1..=60`, default `30`).
+ */
+timeoutSeconds?: number, };
+export type UnsafeRpcResponse = {
+/**
+ * Transport that carried the exchange.
+ */
+transport: UnsafeRpcTransport,
+/**
+ * Command number echoed from the request.
+ */
+cgi: number,
+/**
+ * Short-link path echoed from the request.
+ */
+path: string,
+/**
+ * Standard base64-encoded decrypted reply payload bytes (max 4 MiB decoded). Never logged or stored.
+ */
+replyBase64: string,
+/**
+ * Byte length of the decoded reply payload.
+ */
+replyBytes: number,
+/**
+ * True when the verified outer envelope carried a non-empty updated session cookie that was saved.
+ */
+cookieUpdated: boolean, };
 export type MomentPostRequest = {
 /**
  * What the post holds.
@@ -7247,7 +7339,7 @@ notifySwitchStatus?: number,
 items: Array<OfficialAccountNoticeTemplate>, };
 export type EventKind = "message.committed" | "message.updated" | "message.recalled" | "thread.updated" | "thread.read-state" | "group.updated" | "contact.updated" | "friend_request.updated" | "contacts.labels.updated" | "account.updated" | "account.connection" | "account.settings_updated" | "operation.updated" | "send.updated" | "job.updated" | "media.ready" | "favorites.sync" | "sticker-collections.changed" | "metadata.changed" | "moment_notice.committed" | "moment_notice.removed" | "moment_notice.read" | "moment_feed.updated" | "moment_feed.read" | "moment.published" | "account.push" | "projection.blocked" | "group.refresh_blocked";
 export type MessageDirection = "incoming" | "outgoing";
-export type MessageChange = "file_upload_completed" | "file_upload_removed" | "payment_status_changed" | "voice_note_finished" | "chat_history_expanded";
+export type MessageChange = "file_upload_completed" | "file_upload_removed" | "payment_status_changed" | "voice_note_finished" | "chat_history_expanded" | "security_checked";
 export type ContactChangeSource = "remote_sync" | "openim";
 export type ThreadReadEffect = {
 /**

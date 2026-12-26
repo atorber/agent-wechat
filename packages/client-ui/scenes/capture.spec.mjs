@@ -225,6 +225,7 @@ for (const scene of scenes) {
         };
         // A covered scene only runs its checks; the scene it names takes the screenshot.
         const name = `${scene.name}@${viewport}`;
+        await scene.verify?.({ page, expect, world, language: "en" });
         await recordInvariants(name, "en");
         if (!scene.coveredBy) await capture(name);
         const translations = scene.coveredBy || viewport !== translationViewport(scene) ? [] : TRANSLATIONS;
@@ -235,6 +236,7 @@ for (const scene of scenes) {
           }, language);
           await page.waitForFunction((language) => document.documentElement.lang === language, language);
           await settle(page, requests, sim.avatarInitials);
+          await scene.verify?.({ page, expect, world, language });
           await recordInvariants(`${name}@${language}`, language);
           await capture(`${name}@${language}`);
         }

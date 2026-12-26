@@ -25,8 +25,8 @@ const UNSUPPORTED_UNREAD_THREAD_IDS = new Set([
 
 /**
  * Whether the daemon's `PUT /threads/{thread}/unread-mark` supports marking this chat unread:
- * ordinary direct chats (including File Transfer), groups, and WeCom chats — not official/business
- * accounts, customer-service chats, `@app`/`@weclaw` peers, built-in holders, or the account itself.
+ * ordinary direct chats (including File Transfer), groups, WeCom and ClawBot chats — not official/business
+ * accounts, customer-service chats, `@app` peers, built-in holders, or the account itself.
  */
 export function supportsThreadUnreadMark(thread: Pick<NativeThread, "id" | "kind" | "classification"> | undefined, ownUsername?: string | null): boolean {
   if (!thread) return false;
@@ -34,13 +34,11 @@ export function supportsThreadUnreadMark(thread: Pick<NativeThread, "id" | "kind
   if (!id || (ownUsername && id === ownUsername)) return false;
   if (UNSUPPORTED_UNREAD_THREAD_IDS.has(id)) return false;
   if (id.startsWith("gh_") || id.startsWith("phacct_")) return false;
-  if (id.endsWith("@app") || id.endsWith("@kefu.openim") || id.endsWith("@weclaw")) {
-    return false;
-  }
+  if (id.endsWith("@app") || id.endsWith("@kefu.openim")) return false;
   const category = thread.classification?.category;
   const namespace = thread.classification?.namespace;
   if (category === "business" || category === "openim_customer_service") return false;
-  if (namespace === "openim_customer_service" || namespace === "weclaw") return false;
+  if (namespace === "openim_customer_service") return false;
   return true;
 }
 
@@ -163,9 +161,7 @@ export class ThreadUnread {
     this.update();
 
     try {
-      const result = await this.session.client.markUnread(this.account, this.threadId);
-      if (this.stopped) return;
-      await this.session.refreshConversations(this.account).catch(() => {});
+      const result = await this.session.markUnread(this.threadId);
       if (this.stopped) return;
       if (result.remoteSync === "failed" || result.remoteSync === "rejected") {
         this.partialRemoteUnread = true;

@@ -26,6 +26,7 @@ import { readFile } from "node:fs/promises";
 import { callScenes, encodeWxcmJpeg, prepareCallScene } from "./call-scenes.mjs";
 import { channelsScenes } from "./channels-scenes.mjs";
 import { chatHistoryScenes } from "./chat-history-scenes.mjs";
+import { clawbotScenes } from "./clawbot-scenes.mjs";
 import { contactCardScenes } from "./contact-card-scenes.mjs";
 import { contactDetailsScenes } from "./contact-details-scenes.mjs";
 import { contactScenes } from "./contact-scenes.mjs";
@@ -53,9 +54,7 @@ import { patScenes } from "./pat-scenes.mjs";
 import { historySearchScenes } from "./history-search-scenes.mjs";
 import { sendRetryScenes } from "./send-retry-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
-import { workplaceAppsScenes } from "./workplace-apps-scenes.mjs";
-import { workplaceM2Scenes } from "./workplace-m2-scenes.mjs";
-import { workplaceScenes } from "./workplace-scenes.mjs";
+import { workplaceAllScenes } from "./workplace-all-scenes.mjs";
 export { FIXED_TIME, encodeWxcmJpeg, prepareCallScene, standardWorld, viewports };
 /** Real media from the docs gallery, staged through the composer's own file input. */
 const composerFiles = {
@@ -1492,9 +1491,8 @@ export const scenes = [
   ...partialQuoteScenes,
   ...meScenes,
   ...accessKeysScenes,
-  ...workplaceAppsScenes,
-  ...workplaceScenes,
-  ...workplaceM2Scenes,
+  ...workplaceAllScenes,
   ...historySearchScenes,
   ...sendRetryScenes,
+  ...clawbotScenes,
 ];
