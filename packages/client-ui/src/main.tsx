@@ -1,7 +1,7 @@
 import { contactSelectionKey, useContactRequests, type ContactCardTarget, type RequestSelection } from "./contact-requests.tsx";
 import { ContactDetailDialog } from "./contact-detail-dialog.tsx";
 import { useContactLabels } from "./contact-labels-queries.ts";
-import { OmniSearch } from "./omni-search.tsx";
+import { OmniSearchHost, nextOmniContactSendEvent, type OmniContactSendEvent } from "./omni-search.tsx";
 import "./contact-requests.css";
 import "./contact-details.css";
 import "./contact-labels.css";
@@ -16,7 +16,7 @@ import { t, useLanguage } from "./i18n.ts";
 import { DesktopUpdates } from "./desktop-updates.tsx";
 import { SupportPrompt, useSupportIssueUrl, useSupportPrompt } from "./support-prompt.tsx";
 import { desktop, desktopConnect, desktopHubStatus, desktopInvoke, installDesktopLinks, type DesktopSession, type LocalHubStatus } from "./desktop.ts";
-import { useDesktopActions } from "./desktop-actions.ts";
+import { useDesktopActions, type DesktopNotificationState } from "./desktop-actions.ts";
 import { DesktopWelcome } from "./desktop-ui.tsx";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -297,7 +297,7 @@ function Client({
     const home = homeRoute(connection, state.accounts);
     fallBack(requested && requested.name !== "servers" ? t("main.linkForDifferentHub") : null, home);
   }, [own, address]);
-  useDesktopActions(connection);
+  const desktopNotification = useDesktopActions(connection, intent);
   // The list can be older than the link: check the hub before calling an account unknown.
   const unknownAccount = intent.name !== "accounts" && !account ? intent.account : null;
   useEffect(() => {
@@ -510,6 +510,7 @@ function Client({
       localHubStatus={localHubStatus}
       localHubBanner={localHubBanner}
       supportIssueUrl={supportIssueUrl}
+      desktopNotification={desktopNotification}
     />
   );
 }
@@ -533,6 +534,7 @@ function Chats({
   localHubStatus,
   localHubBanner,
   supportIssueUrl,
+  desktopNotification,
 }: {
   connection: Connection;
   route: ChatsRoute;
@@ -554,6 +556,7 @@ function Chats({
   localHubStatus: LocalHubStatus | null;
   localHubBanner: string | null;
   supportIssueUrl: string;
+  desktopNotification: DesktopNotificationState;
 }) {
   const { session, simulator } = connection,
     state = useSyncExternalStore(session.subscribe, session.snapshot);
@@ -562,6 +565,7 @@ function Chats({
   const [query] = useState("");
   const [omniScope, setOmniScope] = useState<string | null>(null);
   const [requestSelection, setRequestSelection] = useState<RequestSelection | null>(null);
+  const [contactSendEvent, setContactSendEvent] = useState<OmniContactSendEvent | undefined>(undefined);
   const requests = useContactRequests(connection, state.account!);
   const callController = state.account ? connection.calls(state.account) : null;
   const callState = useSyncExternalStore(
@@ -604,6 +608,7 @@ function Chats({
   useEffect(() => {
     setOmniScope(null);
     setRequestSelection(null);
+    setContactSendEvent(undefined);
     setGroupCallPicker(null);
     setCallInviteOpen(false);
     setCallSplitChat(false);
@@ -925,10 +930,13 @@ function Chats({
     connection,
     session,
     accountId: state.account,
+    selectedThreadId: state.selected,
     connected: account?.authenticated !== false && state.connected && !state.reconnecting && !state.signInRequired,
     route,
     here,
     select: (id) => select(id, "push", false),
+    pendingDesktopJump: desktopNotification.pendingReminderJump,
+    onConsumePendingDesktopJump: desktopNotification.consumePendingReminderJump,
     onMessageNotFound: (threadId) => fallBack(t("messageReminders.messageNotFound"), chatRoute(threadId)),
     onMessageTooFarBack: (threadId) => fallBack(t("messageReminders.messageTooFarBack"), chatRoute(threadId)),
   });
@@ -1287,6 +1295,8 @@ function Chats({
             onSelectSidePanelApp={(appId) => setSidePanelApp(appId)}
             onToggleSidePanelExpand={() => setSidePanelExpanded((expanded) => !expanded)}
             onCloseSidePanel={() => setSidePanelApp(null)}
+            desktopMessageAttempt={desktopNotification.attempt}
+            desktopReminderMessageHash={desktopNotification.reminderMessageHash}
           />
         </MomentComposerProvider>
       </ReminderProvider>
@@ -1302,14 +1312,20 @@ function Chats({
           onCloseInvite={closeCallInvite}
         />
       )}
-      {omniScope !== null && (
-        <OmniSearch
+      {state.account && (
+        <OmniSearchHost
           key={state.account}
           connection={connection}
-          account={state.account!}
-          initialScope={omniScope}
+          account={state.account}
+          here={here}
+          scope={omniScope}
           suspended={requestSelection !== null}
+          contactSendEvent={contactSendEvent}
           requests={requests.items}
+          contacts={state.contacts}
+          officialAccounts={officialAccounts.accounts}
+          officialAccountsVersion={officialAccounts.membershipVersion}
+          onFollowOfficialAccount={officialAccounts.followAccount}
           close={() => setOmniScope(null)}
           review={setRequestSelection}
           open={(thread, message) => {
@@ -1332,6 +1348,13 @@ function Chats({
               : requestSelection
           }
           close={() => setRequestSelection(null)}
+          onSendOperation={(operation) => {
+            if ("discovery" in requestSelection && state.account) {
+              const targetAccount = state.account;
+              const recipientRef = requestSelection.discovery.recipientRef ?? undefined;
+              setContactSendEvent((current) => nextOmniContactSendEvent(current, targetAccount, operation, recipientRef));
+            }
+          }}
           changed={() => {
             requests.refresh();
             if (section === "contacts") void contactLabels.reload();

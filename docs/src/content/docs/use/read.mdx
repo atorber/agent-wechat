@@ -64,6 +64,11 @@ Lists return `{ "items": [...], "nextCursor": "..." }`. Pass `cursor=` with the 
 ## Search
 
 <Tabs syncKey="client">
+<TabItem label="App">
+
+Press Command/Ctrl+K to search across saved friends, groups, messages, Favorites, Moments, followed Official Accounts and saved articles, or narrow the bar to one scope. Saved articles open in the built-in reader. Typing searches only saved data on your hub; to look up an exact WeChat ID on WeChat, choose **Find person** or **Find Official Account** under **On WeChat**.
+
+</TabItem>
 <TabItem label="CLI">
 
 Find a chat by its name or ID, or search saved message text across every chat or inside one chat:
@@ -299,7 +304,7 @@ WeChat can remind you of a message later. Only you see the reminder.
 
 1. Hover or focus a message, open **More (`···`) → Remind me…**, pick a quick preset or custom date and time (more than five minutes ahead), and select **Set reminder**.
 2. Select the **Reminders** clock button in the **Messages** sidebar header to view upcoming reminders across all your devices, jump to the original message, refresh, or remove a reminder.
-3. In the desktop app, when a due reminder card arrives in the reminders or service notifications chat (unless that chat or account notifications are muted), it raises a native notification with the card's title and text and opens that chat when clicked.
+3. In the desktop app, when a due reminder card arrives in the reminders or service notifications chat (unless that chat or account notifications are muted), it raises a native notification with the card's title and text and opens the original chat at the reminded message when clicked (falling back to the reminders chat when no message target is present).
 
 </TabItem>
 <TabItem label="CLI">
