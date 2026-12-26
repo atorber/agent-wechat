@@ -114,6 +114,47 @@ fn face_aliases_are_displayed_before_notification_truncation() {
     );
 }
 #[test]
+fn a_transfer_alerts_with_its_amount_instead_of_attachment() {
+    let transfer = json!({"type":49,"appMessageType":2000,"direction":"incoming","body":"<msg/>","summary":{"kind":"transfer","status":"pending","amountText":"￥0.01"}});
+    assert_eq!(
+        preview(&transfer).as_deref(),
+        Some("[Transfer] ￥0.01 · Pending confirmation")
+    );
+}
+#[test]
+fn text_and_large_forwarded_stub_app_messages_alert_with_their_text() {
+    const SUBTYPE_TEXT: u64 = 1;
+    const SUBTYPE_BIG_XML_STUB: u64 = 40;
+    let card = |subtype: u64, body: Value| {
+        json!({
+            "type": MSG_TYPE_APP,
+            "appMessageType": subtype,
+            "direction": "incoming",
+            "body": body,
+        })
+    };
+    assert_eq!(
+        preview(&card(SUBTYPE_TEXT, json!("First line\nSecond line"))).as_deref(),
+        Some("First line Second line")
+    );
+    assert_eq!(
+        preview(&card(SUBTYPE_TEXT, Value::Null)).as_deref(),
+        Some("Attachment")
+    );
+    assert_eq!(
+        preview(&card(
+            SUBTYPE_BIG_XML_STUB,
+            json!("[Chat History] Team\nAlice: preview\n[Chat history unavailable]")
+        ))
+        .as_deref(),
+        Some("[Chat History] Team Alice: preview [Chat history unavailable]")
+    );
+    assert_eq!(
+        preview(&card(SUBTYPE_BIG_XML_STUB, json!("  "))).as_deref(),
+        Some("Attachment")
+    );
+}
+#[test]
 fn previews_never_show_protocol_xml_recalled_content_or_outgoing_messages() {
     assert_eq!(
         preview(&json!({"type":49,"body":"<msg>private</msg>","direction":"incoming"})),
@@ -800,6 +841,30 @@ fn official_accounts_alert_for_notices_but_not_for_articles() {
     // Articles of another account, passed on in a chat, still alert.
     let passed_on = preview(&older("gh_000000000001"));
     assert_eq!(passed_on.as_deref(), Some("Shared link"));
+    // ClawBot chats are never treated as Official Account posts, even with a `gh_` prefix or matching publisher.
+    for (bot_id, summary) in [
+        (
+            "gh_bot@weclaw",
+            articles("gh_bot@weclaw", Some(query_article), true),
+        ),
+        (
+            "bot@weclaw",
+            articles("bot@weclaw", Some(query_article), true),
+        ),
+        (
+            "bot@weclaw",
+            json!({"kind": "template_notification", "title": "Bot notice"}),
+        ),
+    ] {
+        let clawbot_link = json!({
+            "threadId": bot_id,
+            "direction": "incoming",
+            "type": 49,
+            "appMessageType": 5,
+            "summary": summary,
+        });
+        assert_eq!(preview(&clawbot_link).as_deref(), Some("Shared link"));
+    }
 
     // A payment receipt, titled with the account that sent it, still alerts even if it links to an article.
     let receipt = message(
@@ -1046,4 +1111,42 @@ fn invalid_or_non_message_reminder_cards_fall_back_and_target_json_stays_compati
     }))
     .unwrap();
     assert_eq!(legacy.reminder_server_id, None);
+}
+
+#[test]
+fn a_clawbot_alerts_by_name_unless_it_is_muted() {
+    let target = notification_target("hub", "server", "me", "bot@weclaw", "m-1");
+    let thread = |muted: Value, name: &str| json!({ "id": "bot@weclaw", "muted": muted, "displayName": name });
+    let unnamed = thread(Value::Null, "bot@weclaw");
+    assert!(!muted_or_read(&unnamed, "bot@weclaw", None, &target, false));
+    assert!(muted_or_read(
+        &thread(json!(true), ""),
+        "bot@weclaw",
+        None,
+        &target,
+        false
+    ));
+    let title = |thread: &Value| notification_heading(thread, &json!({}), None).0;
+    assert_eq!(title(&unnamed), "WeChat ClawBot");
+    assert_eq!(title(&thread(Value::Null, "Helper")), "Helper");
+}
+
+/// ClawBot writes its replies as app messages of type 1, which hold only text.
+#[test]
+fn a_text_card_alerts_with_its_text() {
+    let card = |body: Value| json!({"direction":"incoming","type":49,"appMessageType":1,"threadId":"bot@weclaw","body":body});
+    assert_eq!(
+        preview(&card(json!("First line\nSecond line"))).as_deref(),
+        Some("First line Second line")
+    );
+    assert_eq!(preview(&card(Value::Null)).as_deref(), Some("Attachment"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reply_to_a_clawbot_carries_no_quote() {
+    let mut payload = quoted(Some("73"), Some("m-1"));
+    payload.target.thread_id = "bot@weclaw".into();
+    let (_, body) = reply_request("hub|me|m-1", &payload, "Hi").unwrap();
+    assert_eq!(body, json!({ "threadId": "bot@weclaw", "text": "Hi" }));
 }

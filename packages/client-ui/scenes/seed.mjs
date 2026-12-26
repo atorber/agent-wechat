@@ -324,6 +324,17 @@ export function seeder(stack, { templates } = {}) {
         (contact) => Boolean(contact?.classification?.openIm?.wordings?.some((w) => w.text === "Acme Corp")),
       );
     },
+    /** Seed the synthetic ClawBot conversation (`sim_clawbot@weclaw`) and wait until its exchange projects. */
+    async seedClawBot(account = ACCOUNT) {
+      await stack.control({ op: "seed_clawbot", account: account.id });
+      await client.sync(account.id);
+      await sim.settled("sim_clawbot@weclaw", 2);
+      return until(
+        "the ClawBot contact name to project",
+        () => client.thread(account.id, "sim_clawbot@weclaw"),
+        (thread) => thread?.displayName === "ClawBot Helper",
+      );
+    },
     /** Create one contact label via the daemon and wait until the operation succeeds. */
     async createLabel(name, account = ACCOUNT) {
       const op = await client.createContactLabel(account.id, name);

@@ -124,6 +124,15 @@ pub trait Upstream: Send + Sync {
             }
         )
     }
+    /// Execute one raw authenticated short-link request with a final pre-submission guard.
+    fn raw_authenticated_rpc_guarded(
+        &self,
+        _state: &mut AccountState,
+        _request: wechat_protocol::RawRpcRequest,
+        _before_submit: TextSendGuard,
+    ) -> Result<wechat_protocol::RawRpcReply> {
+        bail!(unavailable(self.kind()))
+    }
     /// Pin or unpin one group message (CGI 11965), as the raw service reply.
     fn group_pin_change_raw(
         &self,
@@ -912,6 +921,14 @@ pub trait Upstream: Send + Sync {
         _synckey: u64,
         _scene: u32,
     ) -> Result<wechat_protocol::typing::TypingTicketSyncReply> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Read the ClawBot page after `position` (CGI 3673, `bypsync`).
+    fn clawbot_sync(
+        &self,
+        _state: &mut AccountState,
+        _position: &[u8],
+    ) -> Result<wechat_protocol::clawbot::ClawBotSyncPage> {
         bail!(unavailable(self.kind()))
     }
     /// Direct typing delivery used by the local simulator without polling a long-link mailbox.

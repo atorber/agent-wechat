@@ -533,6 +533,16 @@ impl AsyncAccountRequest {
         /// Sync per-contact typing tickets (`bypinfosynctypingcontactticket`, CGI 17849).
         sync_typing_tickets(synckey: u64, scene: u32) -> crate::typing::TypingTicketSyncReply);
     scoped!(
+        /// Read the ClawBot page after `position` (CGI 3673, `bypsync`).
+        clawbot_sync(position: &[u8]) -> crate::clawbot::ClawBotSyncPage);
+    scoped!(
+        /// Tell the account's other devices a ClawBot chat was read, once.
+        notify_clawbot_read(notification: &crate::SessionReadNotification) -> crate::SessionReadReply);
+    scoped!(
+        /// Tell the account's other devices a ClawBot chat was marked unread,
+        /// or that its mark was taken away, once.
+        notify_clawbot_mark(notification: &crate::SessionMarkNotification) -> crate::SessionReadReply);
+    scoped!(
         /// Tell the server a conversation was read.
         notify_read_session(request: &crate::SessionReadNotification) -> crate::SessionReadReply);
     scoped!(
@@ -677,6 +687,23 @@ impl AsyncAccountRequest {
             .await
     }
 
+    /// Send one message to a ClawBot chat with a final check right before
+    /// transport handoff.
+    pub async fn send_clawbot_guarded<F>(
+        &mut self,
+        destination: &str,
+        client_id: &str,
+        message: crate::clawbot::ClawBotMessage,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.client
+            .send_clawbot_guarded(destination, client_id, message, before_submit)
+            .await
+    }
+
     /// Submit one contact-card message (`Type` 42, 66, or 67) with a final check
     /// right before transport handoff.
     pub async fn send_contact_card_guarded<F>(
@@ -739,6 +766,21 @@ impl AsyncAccountRequest {
     {
         self.client
             .send_app_msg_guarded_impl(params, before_submit)
+            .await
+    }
+
+    /// Execute one raw authenticated short-link request with a final check right before
+    /// transport handoff.
+    pub async fn raw_authenticated_rpc_guarded<F>(
+        &mut self,
+        request: crate::RawRpcRequest,
+        before_submit: F,
+    ) -> Result<crate::RawRpcReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.client
+            .raw_authenticated_rpc_guarded_impl(request, before_submit)
             .await
     }
 

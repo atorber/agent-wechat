@@ -26,6 +26,7 @@ pub(crate) struct ApiError {
     pub(crate) code: &'static str,
     pub(crate) reason: Option<&'static str>,
     pub(crate) upstream_status: Option<u16>,
+    pub(crate) service_code: Option<i32>,
     /// The pin that `group_pin_limit_reached` is about.
     pub(crate) pin: Option<Box<wechat_core::GroupPin>>,
     /// The messages that made a batch recall too late.
@@ -39,6 +40,7 @@ impl ApiError {
             code,
             reason: None,
             upstream_status: None,
+            service_code: None,
             pin: None,
             expired: Vec::new(),
         }
@@ -50,6 +52,7 @@ impl ApiError {
             code: wechat_error::codes::ARTICLE_UNAVAILABLE.as_str(),
             reason: Some(error.reason().as_str()),
             upstream_status: error.upstream_status(),
+            service_code: None,
             pin: None,
             expired: Vec::new(),
         }
@@ -59,11 +62,14 @@ impl ApiError {
 /// Server errors (5xx) that say so in `retryable`, because a client takes any
 /// other 5xx as safe to send again: a refused change, and one that may have
 /// been made and would then be made twice.
-const NOT_RETRYABLE: [wechat_error::ErrorCode; 4] = [
+const NOT_RETRYABLE: [wechat_error::ErrorCode; 7] = [
     wechat_error::codes::REMINDER_REFUSED,
     wechat_error::codes::REMINDER_UNCERTAIN,
     wechat_error::codes::TEXT_STATUS_REJECTED,
     wechat_error::codes::TEXT_STATUS_UNCERTAIN,
+    wechat_error::codes::UNSAFE_RPC_ENVELOPE_REJECTED,
+    wechat_error::codes::UNSAFE_RPC_REPLY_TOO_LARGE,
+    wechat_error::codes::UNSAFE_RPC_UNCERTAIN,
 ];
 
 impl IntoResponse for ApiError {
@@ -75,6 +81,9 @@ impl IntoResponse for ApiError {
         }
         if let Some(upstream_status) = self.upstream_status {
             body.insert("upstreamStatus".into(), json!(upstream_status));
+        }
+        if let Some(service_code) = self.service_code {
+            body.insert("serviceCode".into(), json!(service_code));
         }
         if NOT_RETRYABLE.iter().any(|code| code.as_str() == self.code) {
             body.insert("retryable".into(), json!(false));
@@ -97,6 +106,24 @@ impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(unavailable) = error.downcast_ref::<wechat_core::ArticleUnavailable>() {
             return Self::article_unavailable(*unavailable);
+        }
+        if let Some(rejected) = wechat_core::UnsafeRpcEnvelopeRejected::find(&error) {
+            return Self {
+                service_code: Some(rejected.service_code()),
+                ..Self::new(
+                    StatusCode::BAD_GATEWAY,
+                    wechat_error::codes::UNSAFE_RPC_ENVELOPE_REJECTED.as_str(),
+                )
+            };
+        }
+        if let Some(submitted) = wechat_core::UnsafeRpcAlreadySubmitted::find(&error) {
+            return Self {
+                reason: Some(submitted.prior_state().as_str()),
+                ..Self::new(
+                    StatusCode::CONFLICT,
+                    wechat_error::codes::UNSAFE_RPC_ALREADY_SUBMITTED.as_str(),
+                )
+            };
         }
         let (status, code) = classify(&error);
         if let Some(limit) = error.downcast_ref::<wechat_core::GroupPinLimit>() {
@@ -145,6 +172,7 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("article_unavailable", StatusCode::BAD_GATEWAY),
     ("article_upstream_rejected", StatusCode::BAD_GATEWAY),
     ("chat_history_item_not_found", StatusCode::NOT_FOUND),
+    ("clawbot_send_unsupported", StatusCode::BAD_REQUEST),
     ("contact_card_avatar_unavailable", StatusCode::NOT_FOUND),
     ("contact_discovery_rejected", StatusCode::BAD_GATEWAY),
     // WeChat refused to change the group's administrators or join approval; nothing changed.
@@ -279,6 +307,8 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("invalid_own_profile_image", StatusCode::BAD_REQUEST),
     ("invalid_text_status", StatusCode::BAD_REQUEST),
     ("invalid_pat_request", StatusCode::BAD_REQUEST),
+    ("invalid_raw_rpc_body", StatusCode::BAD_REQUEST),
+    ("invalid_raw_rpc_request", StatusCode::BAD_REQUEST),
     ("invalid_recipient_reference", StatusCode::BAD_REQUEST),
     ("invalid_sticker_download", StatusCode::BAD_REQUEST),
     ("invalid_sticker_id", StatusCode::BAD_REQUEST),
@@ -289,6 +319,7 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("invalid_token_expiry", StatusCode::BAD_REQUEST),
     ("invalid_token_name", StatusCode::BAD_REQUEST),
     ("invalid_token_scopes", StatusCode::BAD_REQUEST),
+    ("invalid_unsafe_projection", StatusCode::BAD_REQUEST),
     ("media_expired", StatusCode::GONE),
     ("media_set_too_small", StatusCode::BAD_REQUEST),
     // The account's media directory or a payload file inside it is a symlink,
@@ -357,6 +388,21 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     // notes, locations, Markdown bodies or unmodeled fields an edit would drop.
     ("unsupported_favorite_note", StatusCode::BAD_REQUEST),
     ("unsupported_forward_message_type", StatusCode::BAD_REQUEST),
+    ("unsafe_message_raw_unavailable", StatusCode::CONFLICT),
+    ("unsafe_projection_conflict", StatusCode::CONFLICT),
+    ("unsafe_projection_not_found", StatusCode::NOT_FOUND),
+    ("unsafe_projection_superseded", StatusCode::CONFLICT),
+    ("unsafe_protocol_disabled", StatusCode::FORBIDDEN),
+    ("unsafe_push_expired", StatusCode::GONE),
+    ("unsafe_push_not_found", StatusCode::NOT_FOUND),
+    ("unsafe_read_scope_required", StatusCode::FORBIDDEN),
+    ("unsafe_rpc_already_submitted", StatusCode::CONFLICT),
+    ("unsafe_rpc_envelope_rejected", StatusCode::BAD_GATEWAY),
+    ("unsafe_rpc_reply_too_large", StatusCode::BAD_GATEWAY),
+    ("unsafe_rpc_scope_required", StatusCode::FORBIDDEN),
+    ("unsafe_rpc_uncertain", StatusCode::BAD_GATEWAY),
+    ("unsafe_save_scope_required", StatusCode::FORBIDDEN),
+    ("unsupported_transport", StatusCode::BAD_REQUEST),
     (
         "unsupported_sticker_send_format",
         StatusCode::UNSUPPORTED_MEDIA_TYPE,

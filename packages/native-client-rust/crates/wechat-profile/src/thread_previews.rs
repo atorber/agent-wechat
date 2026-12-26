@@ -54,9 +54,9 @@ impl ProfileReader {
             let flag = num(&fields, "flag").and_then(|flag| u32::try_from(flag).ok());
             let ordinary = if name.ends_with("@chatroom") {
                 joined_group(&fields, flag)
-            } else if openim_chat(&name, &fields) {
-                // A WeCom chat keeps its pin in the same bit, whether or not
-                // the person is a saved contact.
+            } else if openim_chat(&name, &fields) || clawbot_chat(&name) {
+                // A WeCom or ClawBot chat keeps its pin in the same bit,
+                // whether or not the contact is a saved friend.
                 true
             } else {
                 ordinary_direct_chat(&name, &fields, flag)
@@ -102,14 +102,16 @@ impl ProfileReader {
                     Some(1) => Some(false),
                     _ => None,
                 }
+            } else if openim_chat(&name, &fields)
+                || (clawbot_chat(&name) && contact_not_deleted(&fields))
+            {
+                flag.map(|flag| flag & 0x200 != 0)
             } else if (num(&fields, "local_type") == Some(1)
                 || followed_official_account_chat(&name, &fields, flag))
                 && contact_not_deleted(&fields)
             {
                 flag.filter(|flag| flag & 1 != 0)
                     .map(|flag| flag & 0x200 != 0)
-            } else if openim_chat(&name, &fields) {
-                flag.map(|flag| flag & 0x200 != 0)
             } else {
                 None
             };
@@ -277,6 +279,12 @@ fn openim_chat(name: &str, fields: &RawFields) -> bool {
     name.ends_with("@openim") && matches!(num(fields, "local_type"), Some(5 | 6))
 }
 
+/// A WeChat ClawBot chat. Its record keeps the pin and mute in the same bits as
+/// a friend's, whether or not it says the chat is a friend.
+pub(crate) fn clawbot_chat(name: &str) -> bool {
+    name.ends_with("@weclaw")
+}
+
 /// `contact.flag` bit of a folded group.
 pub(crate) const GROUP_FOLDED: u32 = 0x1000_0000;
 /// `ContactExtData` field holding an ordinary contact's secondary flags
@@ -381,5 +389,63 @@ fn ext_varint(fields: &RawFields, number: u64, rebuilt: bool) -> Option<u32> {
     match value {
         Some(value) => Some(value),
         None => (seen_rebuilt || !rebuilt).then_some(0),
+    }
+}
+
+#[cfg(test)]
+mod clawbot_preview_tests {
+    use super::*;
+
+    #[test]
+    fn clawbot_thread_pinned_and_muted_require_not_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("account/db_storage/contact/contact.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(include_str!("layout/contact.db.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO contact(id,username,flag,local_type,delete_flag) VALUES
+            (1,'active_bot@weclaw',2560,0,0),
+            (2,'plain_bot@weclaw',0,0,NULL),
+            (3,'deleted_bot@weclaw',2560,0,1),
+            (4,'malformed_bot@weclaw',2560,0,'bad'),
+            (5,'type1_muted_bot@weclaw',512,1,0),
+            (6,'type1_plain_bot@weclaw',0,1,0);",
+        )
+        .unwrap();
+        let reader = ProfileReader::open(
+            ProfileLocation::new(temp.path().join("account")).unwrap(),
+            KeyFile::empty("account"),
+            ReadOptions {
+                allow_plaintext: true,
+                stopped_or_consistent_snapshot: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids = [
+            "active_bot@weclaw",
+            "plain_bot@weclaw",
+            "deleted_bot@weclaw",
+            "malformed_bot@weclaw",
+            "type1_muted_bot@weclaw",
+            "type1_plain_bot@weclaw",
+        ]
+        .map(str::to_owned);
+        let pinned = reader.thread_pinned(&ids).unwrap();
+        let muted = reader.thread_muted(&ids).unwrap();
+        assert_eq!(pinned["active_bot@weclaw"], Some(true));
+        assert_eq!(muted["active_bot@weclaw"], Some(true));
+        assert_eq!(pinned["plain_bot@weclaw"], Some(false));
+        assert_eq!(muted["plain_bot@weclaw"], Some(false));
+        assert_eq!(pinned["deleted_bot@weclaw"], None);
+        assert_eq!(muted["deleted_bot@weclaw"], None);
+        assert_eq!(pinned["malformed_bot@weclaw"], None);
+        assert_eq!(muted["malformed_bot@weclaw"], None);
+        assert_eq!(pinned["type1_muted_bot@weclaw"], Some(false));
+        assert_eq!(muted["type1_muted_bot@weclaw"], Some(true));
+        assert_eq!(pinned["type1_plain_bot@weclaw"], Some(false));
+        assert_eq!(muted["type1_plain_bot@weclaw"], Some(false));
     }
 }

@@ -213,6 +213,9 @@ pub(super) enum AccountPost {
 /// no article to read.
 pub(super) fn account_post(message: &Value) -> Option<AccountPost> {
     let AccountMessage { thread_id, summary } = AccountMessage::deserialize(message).ok()?;
+    if thread_id.as_deref().is_some_and(super::clawbot) {
+        return None;
+    }
     match summary {
         AccountSummary::TemplateNotification {
             title,
