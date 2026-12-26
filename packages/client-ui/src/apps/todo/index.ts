@@ -1,9 +1,15 @@
+import { createElement } from "react";
 import { ListTodo } from "lucide-react";
 import { t } from "../../i18n.ts";
 import { messageSummary } from "../../thread-preview.ts";
-import type { AppDefinition } from "../types.ts";
+import { WorkplaceTodoView } from "../../workplace/workplace-todo-view.tsx";
+import type { AppDefinition, WorkplaceAppProps } from "../types.ts";
 import { TodoPanel } from "./todo-panel.tsx";
 import { todoStore } from "./todo-store.ts";
+
+function TodoWorkplaceEntry({ serverId, accountId, client, resolveThreadName, onBack, onOpenChat }: WorkplaceAppProps) {
+  return createElement(WorkplaceTodoView, { serverId, accountId, client, resolveThreadName, onBack, onOpenChat });
+}
 
 export const todoApp: AppDefinition = {
   id: "todo",
@@ -11,6 +17,8 @@ export const todoApp: AppDefinition = {
   label: () => t("sidePanel.apps.todos.label"),
   description: (name) => t("sidePanel.apps.todos.description", { name }),
   Panel: TodoPanel,
+  workplaceEnabled: true,
+  WorkplaceView: TodoWorkplaceEntry,
   messageAction: {
     id: "add-to-todo",
     label: () => t("todos.addAction"),

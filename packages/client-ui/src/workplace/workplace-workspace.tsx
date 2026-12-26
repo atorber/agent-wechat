@@ -1,17 +1,14 @@
 import { useState } from "react";
 import { Check, LayoutGrid, Settings } from "lucide-react";
 import type { AppsClient } from "../apps/client.ts";
-import { APP_REGISTRY } from "../apps/registry.ts";
+import { APP_REGISTRY, getApp, isAppId } from "../apps/registry.ts";
 import type { ReportDigest } from "../apps/report/report-source.ts";
-import type { AppDefinition, AppId } from "../apps/types.ts";
+import { isWorkplaceAppEnabled, type AppDefinition } from "../apps/types.ts";
+import type { Connection } from "../connection.ts";
 import { t } from "../i18n.ts";
 import { router } from "../router.ts";
 import type { ViewRoute } from "../routes.ts";
-import { WorkplaceReportView } from "./workplace-report-view.tsx";
-import { WorkplaceTodoView } from "./workplace-todo-view.tsx";
 import "./workplace-workspace.css";
-
-const WORKPLACE_ENABLED_APPS: ReadonlySet<AppId> = new Set(["todo", "report"]);
 
 type FeaturedTab = "recommended" | "all";
 
@@ -19,26 +16,39 @@ export type WorkplaceWorkspaceProps = {
   here: { server: string; account: string };
   view: Extract<ViewRoute, { name: "workplace" | "workplace-app" }>;
   client: AppsClient;
+  connection: Connection;
   resolveThreadName: (threadId: string) => string;
   onOpenChat: (threadId: string) => void;
+  onJumpToMessage: (threadId: string, messageId: string) => void;
   /** Collects every chat of the account in `[since, until)` for the workplace report. */
   collectReportDigest: (since: number, until: number) => Promise<ReportDigest>;
 };
 
 /**
- * Screenshot-inspired Workplace hub housing installed apps for the active account.
- * Todo is the first active app; other registered apps display as upcoming entries.
+ * Workplace hub housing installed apps for the active account.
+ * Apps opt in via `workplaceEnabled` and `WorkplaceView` on their `AppDefinition`.
  */
-export function WorkplaceWorkspace({ here, view, client, resolveThreadName, onOpenChat, collectReportDigest }: WorkplaceWorkspaceProps) {
+export function WorkplaceWorkspace({
+  here,
+  view,
+  client,
+  connection,
+  resolveThreadName,
+  onOpenChat,
+  onJumpToMessage,
+  collectReportDigest,
+}: WorkplaceWorkspaceProps) {
   const [featuredTab, setFeaturedTab] = useState<FeaturedTab>("recommended");
-  const activeApp = view.name === "workplace-app" && (view.app === "todo" || view.app === "report") ? view.app : null;
+  const candidateApp = view.name === "workplace-app" && isAppId(view.app) ? getApp(view.app) : undefined;
+  const activeApp = candidateApp && isWorkplaceAppEnabled(candidateApp) ? candidateApp : undefined;
+  const ActiveWorkplaceView = activeApp?.WorkplaceView;
 
   const openApp = (app: AppDefinition) => {
-    if (!WORKPLACE_ENABLED_APPS.has(app.id)) return;
+    if (!isWorkplaceAppEnabled(app)) return;
     router.push({ name: "workplace-app", ...here, app: app.id });
   };
 
-  const featuredApps = featuredTab === "recommended" ? APP_REGISTRY.filter((app) => WORKPLACE_ENABLED_APPS.has(app.id)) : APP_REGISTRY;
+  const featuredApps = featuredTab === "recommended" ? APP_REGISTRY.filter(isWorkplaceAppEnabled) : APP_REGISTRY;
 
   return (
     <main className="workspace workplace-shell" aria-label={t("workplace.title")}>
@@ -64,23 +74,16 @@ export function WorkplaceWorkspace({ here, view, client, resolveThreadName, onOp
       </header>
 
       <div className="workplace-scroll">
-        {activeApp === "todo" ? (
-          <WorkplaceTodoView
+        {ActiveWorkplaceView ? (
+          <ActiveWorkplaceView
             serverId={here.server}
             accountId={here.account}
             client={client}
+            connection={connection}
             resolveThreadName={resolveThreadName}
             onBack={() => router.push({ name: "workplace", ...here })}
             onOpenChat={onOpenChat}
-          />
-        ) : activeApp === "report" ? (
-          <WorkplaceReportView
-            serverId={here.server}
-            accountId={here.account}
-            client={client}
-            resolveThreadName={resolveThreadName}
-            onBack={() => router.push({ name: "workplace", ...here })}
-            onOpenChat={onOpenChat}
+            onJumpToMessage={onJumpToMessage}
             collectReportDigest={collectReportDigest}
           />
         ) : (
@@ -109,7 +112,7 @@ export function WorkplaceWorkspace({ here, view, client, resolveThreadName, onOp
               <div className="workplace-quick-grid">
                 {APP_REGISTRY.map((app) => {
                   const AppIcon = app.icon;
-                  const enabled = WORKPLACE_ENABLED_APPS.has(app.id);
+                  const enabled = isWorkplaceAppEnabled(app);
                   return (
                     <button
                       key={app.id}
@@ -158,7 +161,7 @@ export function WorkplaceWorkspace({ here, view, client, resolveThreadName, onOp
                 <div className="workplace-card-grid">
                   {featuredApps.map((app) => {
                     const AppIcon = app.icon;
-                    const enabled = WORKPLACE_ENABLED_APPS.has(app.id);
+                    const enabled = isWorkplaceAppEnabled(app);
                     const appLabel = app.label();
                     return (
                       <button

@@ -1,8 +1,14 @@
 use anyhow::{Context, Result};
-use apps_service::{build_router_with_data_dir, core::db::DbPool};
+use apps_service::{
+    apps::registered_apps,
+    build_router_with_runtime,
+    core::{crypto::MasterCipher, db::DbPool, llm::UnconfiguredLlmService},
+    ServiceRuntimeOptions,
+};
 use clap::Parser;
+use serde::Deserialize;
 use serde_json::json;
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, sync::Arc};
 use tokio::io::AsyncBufReadExt;
 use tokio::net::TcpListener;
 
@@ -34,11 +40,45 @@ struct Args {
     #[arg(long, conflicts_with = "token")]
     token_stdin: bool,
 
+    /// Read a JSON bootstrap object (`{"token":"...","masterKey":"..."}`) from
+    /// standard input (first line). Closing standard input also shuts down.
+    #[arg(long, conflicts_with_all = ["token", "token_stdin"])]
+    bootstrap_stdin: bool,
+
+    /// Optional 64-char hex AES-256-GCM master key for encrypting stored secrets.
+    #[arg(long, env = "APPS_SERVICE_MASTER_KEY")]
+    master_key: Option<String>,
+
     /// Optional Access-Control-Allow-Origin value for browser deployments; a
     /// comma-separated list allows several origins (for example
     /// http://127.0.0.1:5173,http://127.0.0.1:5174).
     #[arg(long, env = "APPS_SERVICE_CORS_ORIGIN")]
     cors_origin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapPayload {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    master_key: Option<String>,
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+async fn read_stdin_line() -> Result<String> {
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut line = String::new();
+    stdin
+        .read_line(&mut line)
+        .await
+        .context("read bootstrap line from stdin")?;
+    Ok(line)
 }
 
 async fn shutdown_signal(watch_stdin: bool) {
@@ -81,21 +121,36 @@ async fn shutdown_signal(watch_stdin: bool) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let token = if args.token_stdin {
-        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
-        let mut line = String::new();
-        stdin
-            .read_line(&mut line)
-            .await
-            .context("read bearer token from stdin")?;
-        let token = line.trim().to_string();
-        (!token.is_empty()).then_some(token)
+    let (token, bootstrap_master_key) = if args.bootstrap_stdin {
+        let line = read_stdin_line().await?;
+        let payload: BootstrapPayload =
+            serde_json::from_str(line.trim()).context("parse bootstrap JSON from stdin")?;
+        (non_empty(payload.token), non_empty(payload.master_key))
+    } else if args.token_stdin {
+        let line = read_stdin_line().await?;
+        (non_empty(Some(line)), None)
     } else {
-        args.token.clone()
+        (non_empty(args.token.clone()), None)
     };
+    let master_key = bootstrap_master_key.or_else(|| non_empty(args.master_key.clone()));
+    let cipher = match master_key {
+        Some(hex) => Arc::new(MasterCipher::from_hex(&hex)?),
+        None => Arc::new(MasterCipher::disabled()),
+    };
+
     let db_path = args.data_dir.join("apps.db");
     let db = DbPool::open(&db_path)?;
-    let router = build_router_with_data_dir(db, args.data_dir.clone(), token, args.cors_origin)?;
+    let router = build_router_with_runtime(
+        registered_apps(),
+        db,
+        ServiceRuntimeOptions {
+            data_dir: args.data_dir.clone(),
+            token,
+            cors_origin: args.cors_origin,
+            cipher,
+            llm: Arc::new(UnconfiguredLlmService),
+        },
+    )?;
 
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .await
@@ -108,8 +163,9 @@ async fn main() -> Result<()> {
     println!("{ready}");
     let _ = std::io::stdout().flush();
 
+    let watch_stdin = args.token_stdin || args.bootstrap_stdin;
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(args.token_stdin))
+        .with_graceful_shutdown(shutdown_signal(watch_stdin))
         .await
         .context("serve apps-service")?;
     Ok(())

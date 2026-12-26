@@ -56,7 +56,7 @@ function parseError(status: number, rawBody: string): AppsServiceError {
  * and direct HTTP fetch in browser mode. No `localStorage` fallback is used.
  */
 export class AppsClient {
-  async request<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+  async request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     const serialized = body !== undefined ? JSON.stringify(body) : undefined;
     let status: number;
     let rawBody: string;

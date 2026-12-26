@@ -232,8 +232,10 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
         here={here}
         view={view}
         client={appsClient}
+        connection={connection}
         resolveThreadName={name}
         onOpenChat={(threadId) => select(threadId, "push", false)}
+        onJumpToMessage={(threadId, messageId) => router.push({ name: "message", ...here, thread: threadId, message: messageId })}
         collectReportDigest={(since, until) => collectReportDigest(connection.session.client, state.account ?? "", since, until, { kind: "all" })}
       />
     );
@@ -289,6 +291,7 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
     state.account && state.selected
       ? {
           isGroup: state.selected.endsWith("@chatroom") || isWeComGroupId(state.selected),
+          connection,
           getRecentMessages(limit) {
             const count = Math.max(1, Math.min(80, limit));
             const selfLabel = t("messageActions.you");
@@ -310,6 +313,9 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
           insertDraft(text) {
             changeDraft(text);
             focusMessage();
+          },
+          jumpToMessage(threadId, messageId) {
+            router.push({ name: "message", ...here, thread: threadId, message: messageId });
           },
           collectReportDigest(since, until, scope) {
             return collectReportDigest(connection.session.client, state.account ?? "", since, until, {

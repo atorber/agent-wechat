@@ -306,7 +306,11 @@ impl Desktop {
     ) -> Self {
         let notifications = notifications::Notifications::from_config(&config);
         let apps_data = data.parent().unwrap_or(&data).join("apps");
-        let apps_service = apps_service::AppsServiceManager::new(apps_data, binaries.clone());
+        let apps_service = apps_service::AppsServiceManager::new(
+            apps_data,
+            binaries.clone(),
+            config.installation_id.clone(),
+        );
         Self(Arc::new(DesktopState {
             app,
             inner: Mutex::new(Inner {

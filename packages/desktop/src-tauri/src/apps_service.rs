@@ -20,11 +20,14 @@ use zeroize::Zeroizing;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const LINK_SUMMARY_TIMEOUT: Duration = Duration::from_secs(60);
+const LLM_TEST_TIMEOUT: Duration = Duration::from_secs(45);
 /// Writing a daily report is one model turn that the service allows three
 /// minutes for. The proxy has to wait longer than that, or it would drop a
 /// report the service is still generating and the user would see an error
 /// for a report that completes a moment later.
 const REPORT_GENERATION_TIMEOUT: Duration = Duration::from_secs(200);
+const MASTER_KEY_CREDENTIAL: &str = "apps-master-key";
 
 struct OwnedAppsService {
     child: Child,
@@ -38,6 +41,7 @@ struct OwnedAppsService {
 pub struct AppsServiceManager {
     data_dir: PathBuf,
     binaries: PathBuf,
+    installation_id: String,
     http: reqwest::Client,
     owned: Mutex<Option<OwnedAppsService>>,
     pid: AtomicU32,
@@ -101,15 +105,52 @@ fn validate_method(method: &str) -> Result<reqwest::Method> {
     }
 }
 
-/// How long to wait for one request. Generating a daily report runs the model
-/// inside the request, so that route gets its own, longer budget; every other
-/// route keeps the short one.
+/// How long to wait for one request. Model-backed routes get dedicated budgets
+/// that exceed their server-side timeouts; other routes keep the short one.
 fn request_timeout(path: &str) -> Duration {
     let path_only = path.split('?').next().unwrap_or(path);
     if path_only.starts_with("/v1/apps/report/reports/") && path_only.ends_with("/generate") {
         REPORT_GENERATION_TIMEOUT
+    } else if path_only.starts_with("/v1/apps/links/items/") && path_only.ends_with("/summarize") {
+        LINK_SUMMARY_TIMEOUT
+    } else if path_only == "/v1/apps/llm/test"
+        || (path_only.starts_with("/v1/apps/llm/providers/") && path_only.ends_with("/test"))
+    {
+        LLM_TEST_TIMEOUT
     } else {
         REQUEST_TIMEOUT
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapPayload<'a> {
+    token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    master_key: Option<&'a str>,
+}
+
+fn serialize_bootstrap(token: &str, master_key: Option<&str>) -> Result<Zeroizing<String>> {
+    let mut line = serde_json::to_string(&BootstrapPayload { token, master_key })
+        .context("Serialize apps-service bootstrap payload")?;
+    line.push('\n');
+    Ok(Zeroizing::new(line))
+}
+
+fn resolve_master_key(installation_id: &str) -> Option<Zeroizing<String>> {
+    match crate::credentials::read(installation_id, MASTER_KEY_CREDENTIAL) {
+        Ok(Some(key)) => Some(key),
+        Ok(None) => {
+            let key = Zeroizing::new(generate_token());
+            if crate::credentials::write(installation_id, MASTER_KEY_CREDENTIAL, key.as_str())
+                .is_ok()
+            {
+                Some(key)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
     }
 }
 
@@ -144,19 +185,23 @@ fn ensure_data_dir(data_dir: &Path) -> Result<()> {
 async fn spawn_local(
     binaries: &Path,
     data_dir: &Path,
+    installation_id: &str,
     pid: &AtomicU32,
 ) -> Result<OwnedAppsService> {
     let exe = hub::executable(binaries, "apps-service")
         .context("Bundled apps-service executable is missing; reinstall AgentWechat")?;
     ensure_data_dir(data_dir)?;
     let token = Zeroizing::new(generate_token());
+    let master_key = resolve_master_key(installation_id);
+    let bootstrap_line =
+        serialize_bootstrap(token.as_str(), master_key.as_ref().map(|k| k.as_str()))?;
 
     let mut command = Command::new(&exe);
     command
         .args(["--host", "127.0.0.1", "--port", "0"])
         .arg("--data-dir")
         .arg(data_dir)
-        .arg("--token-stdin")
+        .arg("--bootstrap-stdin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -171,14 +216,17 @@ async fn spawn_local(
     pid.store(child.id().unwrap_or(0), Ordering::Release);
     {
         let stdin = child.stdin.as_mut().context("apps-service missing stdin")?;
-        // The token goes over the pipe instead of argv, where any local process
-        // could read it. The pipe stays open for the child's lifetime: its other
-        // end reports EOF when the desktop exits, which ends the service.
+        // Secrets go over the pipe instead of argv, where any local process
+        // could read them. The pipe stays open for the child's lifetime: its
+        // other end reports EOF when the desktop exits, which ends the service.
         stdin
-            .write_all(format!("{}\n", token.as_str()).as_bytes())
+            .write_all(bootstrap_line.as_bytes())
             .await
-            .context("Send the apps-service token")?;
-        stdin.flush().await.context("Send the apps-service token")?;
+            .context("Send the apps-service bootstrap payload")?;
+        stdin
+            .flush()
+            .await
+            .context("Send the apps-service bootstrap payload")?;
     }
     let stderr_drain = spawn_stderr_drain(child.stderr.take());
     let stdout = child.stdout.take().context("apps-service missing stdout")?;
@@ -214,7 +262,7 @@ async fn spawn_local(
 }
 
 impl AppsServiceManager {
-    pub fn new(data_dir: PathBuf, binaries: PathBuf) -> Self {
+    pub fn new(data_dir: PathBuf, binaries: PathBuf, installation_id: String) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -224,6 +272,7 @@ impl AppsServiceManager {
         Self {
             data_dir,
             binaries,
+            installation_id,
             http,
             owned: Mutex::new(None),
             pid: AtomicU32::new(0),
@@ -253,7 +302,14 @@ impl AppsServiceManager {
             }
         }
 
-        let started = match spawn_local(&self.binaries, &self.data_dir, &self.pid).await {
+        let started = match spawn_local(
+            &self.binaries,
+            &self.data_dir,
+            &self.installation_id,
+            &self.pid,
+        )
+        .await
+        {
             Ok(started) => started,
             Err(error) => {
                 self.pid.store(0, Ordering::Release);
@@ -469,5 +525,34 @@ mod tests {
             request_timeout("/v1/apps/todo/reports/x/generate"),
             REQUEST_TIMEOUT
         );
+        assert_eq!(
+            request_timeout("/v1/apps/links/items/l1/summarize"),
+            LINK_SUMMARY_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout("/v1/apps/links/items/l1/summarize?x=1"),
+            LINK_SUMMARY_TIMEOUT
+        );
+        assert_eq!(request_timeout("/v1/apps/links/items/l1"), REQUEST_TIMEOUT);
+        assert_eq!(request_timeout("/v1/apps/llm/test"), LLM_TEST_TIMEOUT);
+        assert_eq!(
+            request_timeout("/v1/apps/llm/providers/p1/test"),
+            LLM_TEST_TIMEOUT
+        );
+        assert_eq!(request_timeout("/v1/apps/llm/providers"), REQUEST_TIMEOUT);
+    }
+
+    #[test]
+    fn serializes_bootstrap_payload_with_and_without_master_key() {
+        let with_key = serialize_bootstrap("tok123", Some("abcdef")).unwrap();
+        assert!(with_key.ends_with('\n'));
+        let parsed: Value = serde_json::from_str(with_key.trim()).unwrap();
+        assert_eq!(parsed["token"], "tok123");
+        assert_eq!(parsed["masterKey"], "abcdef");
+
+        let without_key = serialize_bootstrap("tok123", None).unwrap();
+        let parsed: Value = serde_json::from_str(without_key.trim()).unwrap();
+        assert_eq!(parsed["token"], "tok123");
+        assert!(parsed.get("masterKey").is_none());
     }
 }
