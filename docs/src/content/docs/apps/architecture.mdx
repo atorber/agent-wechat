@@ -3,7 +3,7 @@ title: App architecture
 description: How Workplace and right-side panel apps stay separate from the WeChat daemon and share one backend service.
 ---
 
-Workspace apps extend the client without modifying official WeChat profiles or the native WeChat daemon. Built-in apps are **AI Assistant**, **Daily report**, **Todo**, **Files**, **Links**, and **Notes**. They share one standalone Rust service (`packages/apps-service/`) and one frontend plugin registry (`packages/client-ui/src/apps/`).
+Workspace apps extend the client without modifying official WeChat profiles or the native WeChat daemon. Built-in apps are **AI Assistant** (including the Workplace **Copilot**), **Context**, **Daily report**, **Todo**, **Files**, **Links**, **Notes**, and **Push rules**. They share one standalone Rust service (`packages/apps-service/`) and one frontend plugin registry (`packages/client-ui/src/apps/`).
 
 ## System overview
 
@@ -33,10 +33,10 @@ flowchart LR
   end
 
   subgraph SVC["apps-service (Rust + axum + SQLite)"]
-    CORE["Core: auth, CORS, scope, migrations"]
+    CORE["Core: auth, CORS, scope, migrations, Work Circle & Soul"]
     INDEXER["Shared chat indexer"]
     LLM["Shared LLM service"]
-    APPS["AppModules: assistant, report, todo, files, links, notes, llm"]
+    APPS["AppModules: assistant, context, report, todo, files, links, notes, push-rules, llm"]
     DB[("apps.db (WAL)")]
     CORE --> APPS
     APPS --> DB
@@ -85,16 +85,20 @@ All registered app modules share one SQLite database (`apps.db` in WAL mode) wit
 
 A schema change adds a new migration version instead of editing one already applied. Todo v2, for example, adds due date, reminder, and priority columns. The shared `core_indexer` migration owns `indexer_thread_cursors`; Files and Links prefix their cursor thread IDs (`files:<threadId>` and `links:<threadId>`) so their history backfill watermarks stay separate.
 
+Work Circle entries, Contact / Group Soul profiles, group member personas, and the report schedule are stored in `apps.db` too. The shared `core_soul` migration set owns the Work Circle and Soul tables, so Context, Assistant, Daily report, and Push rules all read the same account-scoped rows.
+
 ## Built-in apps
 
 | App | Where it appears | What it does |
 | --- | --- | --- |
-| **AI Assistant** | Chat side panel | Answers questions about the open chat using the configured model, or a local `dsh` runtime when Advanced Agent mode is on. When unconfigured, it disables sending and offers **Open Settings**. |
-| **Daily report** | Chat side panel, Workplace | Summarizes one chat's day or all chats of the day; generating again updates the stored report. Uses the default model or the separate Daily Report model, and offers **Open Settings** when unconfigured. |
-| **Todo** | Chat side panel, Workplace, message menu | Tracks todos per chat or in Workplace, with due dates, priority, a reminder switch, and jumps to the source message. Workplace groups them into Today, Upcoming, Overdue, All pending, and Completed buckets. The desktop app checks due reminders every 30 seconds and shows each one once as an OS notification. |
+| **AI Assistant** | Chat side panel, Workplace | In a chat, answers questions about the open chat using the configured model, or a local `dsh` runtime when Advanced Agent mode is on. In Workplace it runs as the account-wide **Copilot** on the `__workplace__` scope. When unconfigured, it disables sending and offers **Open Settings**. |
+| **Context** | Chat side panel, Workplace | Manages the Work Circle (tracked customers and project groups), Contact / Group Soul profiles, group member tags, follow-ups, and a per-chat overview of the top rows from Todo, Files, Links, and Notes. |
+| **Daily report** | Chat side panel, Workplace | Summarizes one chat's day or all chats of the day; generating again updates the stored report. Stores a per-account auto-report schedule and generates missed days, and supports AI catch-up of unread messages. Uses the default model or the separate Daily Report model, and offers **Open Settings** when unconfigured. |
+| **Todo** | Chat side panel, Workplace, message menu | Tracks todos per chat or in Workplace, with due dates, priority, a reminder switch, and jumps to the source message. Workplace groups them into Today, Upcoming, Overdue, All pending, and Completed buckets. The desktop app checks due reminders and Work Circle follow-ups every 30 seconds and shows each one once as an OS notification. |
 | **Files** | Chat side panel, Workplace | Indexes shared files from live message events and history backfill. Both views support search, categories, downloads, and jumps to the original message; Workplace adds starred and archived filters. |
 | **Links** | Chat side panel, Workplace | Collects shared link cards, Official Account articles, online docs, and plain-text URLs, with search, source and tag filters, read and starred state, and Official Account article reading. AI summaries are stored on the link and need a configured provider. |
 | **Notes** | Chat side panel, Workplace, message menu | Stores Markdown notes per chat or in Workplace, with pinning, tags, search, and source-message jumps. Search uses SQLite FTS5 for plain ASCII terms and falls back to `LIKE` for CJK substrings and punctuation. |
+| **Push rules** | Desktop **Settings → Message push** | Forwards matching live incoming messages to Feishu, DingTalk, WeCom, or a generic JSON webhook, with Work Circle, selected-chat or all-chat scope, keyword and mention/file/link triggers, a test card, and a delivery log. |
 
 On desktop, the Archive action in the Files side panel and Workplace view streams a hub file into `<app_local_data_dir>/apps/archive/<account>/<YYYY-MM>/<name>` through `apps_archive_download`, then marks the indexed item archived so it can be revealed in the file manager with `apps_reveal_archived_file`. The generic `apps_archive_file` command still copies a file that already lives on this device.
 
@@ -104,13 +108,54 @@ On desktop, the Archive action in the Files side panel and Workplace view stream
 
 AI Assistant, Daily report, and Links summaries share one `LlmService` backed by the `llm` app. The engine resolves an explicit `byok` or `dsh` choice first, otherwise BYOK when a usable provider exists, otherwise a detected local `dsh` (executable plus DSH profile), otherwise unconfigured BYOK. Assistant and Daily report follow that engine; Links summaries call a configured BYOK provider and return `unavailable` when none is configured.
 
+## Work Circle, Soul and the privacy boundary
+
+The **Work Circle** is the account's whitelist of tracked customers (direct chats) and project groups. Each entry holds a display name, company, stage, pinned note, and optional next follow-up. Add or leave a chat from its header or the Context side panel, or open **Workplace → Customers & Projects** to filter by stage or due follow-up and use **Edit Work Circle** to add and remove many chats in one batch request. Leaving the Work Circle keeps the Soul you wrote.
+
+**Contact Soul** and **Group Soul** record how the AI should write in a chat: relationship, attitude and style, your role, and AI guidance. A group can tag its speakers with a role and persona note; a member who also has a 1v1 Contact Soul inherits its relationship and attitude and style, shown as **Inherited** in the editor. **Draft with AI** sends the chat's recent messages and current Soul to the configured model and returns a preview. Nothing is saved until you choose **Apply draft** and **Save Soul**.
+
+Saved Work Circle and Soul context is injected into prompts as escaped `<soul_context>` blocks:
+
+- A chat's AI Assistant turn gets only that chat's saved context when it has any; other chats' context is not included.
+- Daily report prompts get the report scope's context, and an account-wide report collects the context of every chat named in the digest.
+- Group catch-up prompts include the chat's context so decisions and requests are weighted toward decision-makers, client contacts, and management.
+
+The privacy boundary for account-wide AI is the `apps.db` Workplace tables. The `__workplace__` scope marks standalone Workplace items and Global Copilot sessions; the `<workplace_knowledge>` block built for it reads only the current account's Work Circle, Soul, Todo, Files, Links, Notes, and daily report rows. It never reads raw chat history, including chats outside the Work Circle. Notes, files, and links prefer matches for keywords from the question and then recent items; each section is capped, and the whole block stays within 12,000 characters with angle brackets escaped and a truncation marker when content is cut.
+
+## Today Cockpit and Global AI Copilot
+
+**Workplace → Today** shows one account snapshot from `GET /v1/apps/assistant/today-summary`: due and overdue todos (plus high-priority undated ones), due Work Circle follow-ups with the total Work Circle count, recent files, unread links, today's overall daily report, and yesterday's report when today's is missing. The client passes the local calendar day and timezone offset so due dates follow the device's day. **Ask your Workplace Copilot** stages the question into the Workplace **Copilot** app, which uses the `__workplace__` scope and the Workplace knowledge block above. A chat's own AI Assistant keeps its single-chat context and accepts up to 16,000 prompt characters and 80 context messages.
+
+## Daily report schedule and catch-up
+
+The Daily report side panel stores a per-account schedule through `GET` and `PATCH /v1/apps/report/schedule`. Auto-report is off by default, with time `18:30` and **Work Circle chats only** on. While an account is connected, the app checks once and then every minute: an enabled schedule generates that day's all-chats report after the set time, and when yesterday has no all-chats report yet it generates the missed day. With **Work Circle chats only** on, an empty Work Circle is skipped and no other chat is collected. Each day marker is saved only after a report is generated, so a failed or empty run tries again on the next check.
+
+**AI Catch-up** appears above the message list of a group chat, or any chat with 20 or more unread messages. It sends up to 200 recent messages from the chat (clipped to 2,000 characters each) to `POST /v1/apps/report/catch-up` and returns a summary plus mentions and actions, decisions, files and links, and suggested todos that can be added to Todo. The model answers with JSON; a plain-text answer is still shown as the summary.
+
+## Message push rules
+
+The desktop **Settings → Message push** tab manages visual routing rules through `/v1/apps/push-rules`. A rule chooses its scope (Work Circle chats by default, selected chat IDs, or all chats) and triggers: keywords, mentions of you or everyone, files, links, or no trigger to forward every in-scope incoming message. Outgoing, recalled, and system messages never match. Each rule targets a Feishu interactive card, a DingTalk or WeCom Markdown message, or a generic JSON payload, and offers a test card and a recent-delivery log.
+
+- **Webhook validation:** URLs must use HTTP or HTTPS, without embedded credentials, fragments, or control characters. Loopback and `localhost` hosts are rejected, as are metadata hosts and IP literals that are private, link-local, unspecified, multicast, broadcast, or documentation ranges. The service's HTTP client does not follow redirects and times out after 5 seconds.
+- **Stored secrets:** a webhook URL is encrypted with the apps-service master key; without a key, saving a rule fails closed instead of storing it in plaintext. Rule views return only a masked hint, and delivery errors strip the URL.
+- **Idempotent delivery:** a rule and message pair is claimed in `push_deliveries` before sending, so repeated or concurrent delivery requests send at most one card. A failed delivery can be reclaimed and retried by a later request.
+- **Desktop forwarding:** each new live incoming message is also forwarded in the background to `/v1/apps/push-rules/deliver`, independently of the single-address **Message webhook** setting and without blocking notifications.
+
+## OmniSearch Workplace scope
+
+The app's Command/Ctrl+K search bar has a **Workplace** scope. It queries the apps service in parallel for the current account's Work Circle entries, todos, files, links, and notes, then opens the matching Workplace app or jumps to the source message. A source whose app is missing or unavailable contributes no matches instead of failing the search, and **All** includes the Workplace section after the other local sections.
+
 ## Service endpoints
 
 | Route | Purpose |
 | --- | --- |
 | `GET /v1/health` | Liveness check (always exempt from bearer auth) |
 | `GET /v1/apps` | Returns the manifest list (`id`, `name`, `version`) of registered app modules |
-| `/v1/apps/{app_id}/...` | Module-owned REST routes (`assistant`, `report`, `todo`, `files`, `links`, `notes`, `llm`) |
+| `/v1/apps/{app_id}/...` | Module-owned REST routes (`assistant`, `context`, `report`, `todo`, `files`, `links`, `notes`, `push-rules`, `llm`) |
+| `GET /v1/apps/assistant/today-summary` | One-request Workplace Today snapshot for an account |
+| `/v1/apps/context/...` | Work Circle, Soul, per-chat overview, and due follow-ups |
+| `GET`/`PATCH /v1/apps/report/schedule`, `POST /v1/apps/report/catch-up` | Auto-report schedule and unread-message catch-up |
+| `/v1/apps/push-rules/...` | Routing rules, test cards, delivery log, and live-message delivery |
 | `/v1/apps/indexer/...` | Shared chat-file and link ingestion, plus per-thread backfill cursors |
 
 ## UI surfaces
@@ -119,6 +164,6 @@ A single `AppDefinition` in `APP_REGISTRY` can appear in three places without ch
 
 1. **Chat header apps menu & 4th-column side panel:** Clicking the apps grid icon in a chat header opens a dropdown menu. Selecting an app docks the full-height right-side panel beside the conversation window, scoped to that chat. Side panels receive `AppPanelProps` and an optional chat bridge with the connection, recent messages, draft insertion, message jumps, and report digest collection.
 2. **Message menu actions (`messageAction` or `messageActions`):** An app can declare one or more actions that `MessageActions` renders in every matching message's three-dot menu (for example, **Add to Todo** and **Save to Notes**).
-3. **Workplace (`/{server}/{account}/workplace`):** The left navigation rail entry below **Moments** opens the Workplace home and app routes (`/{server}/{account}/workplace/{app}`), where apps can show an account-wide view across all conversations. An app opts in by setting `workplaceEnabled` and providing a `WorkplaceView`; the workplace home discovers it from `APP_REGISTRY` without a hardcoded app list.
+3. **Workplace (`/{server}/{account}/workplace`):** The left navigation rail entry below **Moments** opens the Workplace home (**Today**) and app routes (`/{server}/{account}/workplace/{app}`), where apps can show an account-wide view across all conversations. An app opts in by setting `workplaceEnabled` and providing a `WorkplaceView`, then adding its ID to `WORKPLACE_NAVIGATION` in `workplace-workspace.tsx`; the navigation lists enabled apps from `APP_REGISTRY` in that order, and unknown or disabled app routes fall back to Today.
 
 Next, follow [Develop an app](/apps/develop/) to add a new module using Todo, Files, Links, and Notes as references.

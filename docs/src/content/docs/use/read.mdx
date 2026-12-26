@@ -66,7 +66,7 @@ Lists return `{ "items": [...], "nextCursor": "..." }`. Pass `cursor=` with the 
 <Tabs syncKey="client">
 <TabItem label="App">
 
-Press Command/Ctrl+K to search across saved friends, groups, messages, Favorites, Moments, followed Official Accounts and saved articles, or narrow the bar to one scope. Saved articles open in the built-in reader. Typing searches only saved data on your hub; to look up an exact WeChat ID on WeChat, choose **Find person** or **Find Official Account** under **On WeChat**.
+Press Command/Ctrl+K to search across saved friends, groups, messages, Favorites, Moments, followed Official Accounts and saved articles, or narrow the bar to one scope. A **Workplace** scope searches the current account's Work Circle entries, todos, files, links and notes from the apps service; choosing a result opens the matching Workplace app or jumps to the source message. Saved articles open in the built-in reader. Typing searches only saved data on your hub; to look up an exact WeChat ID on WeChat, choose **Find person** or **Find Official Account** under **On WeChat**.
 
 </TabItem>
 <TabItem label="CLI">
@@ -95,6 +95,10 @@ curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/threads/CHAT_ID/me
 </Tabs>
 
 Search ignores letter case and full-width ASCII width, and every word must match, so `invoice march` finds messages containing both words. Message search scans newest first in fixed-size windows: when `nextCursor` is returned (`scanComplete: false`), pass it with the same search to continue scanning older history, even if the current window had no matches.
+
+## Catch up on unread messages
+
+In a group chat, or any chat with 20 or more unread messages, the app shows an **AI Catch-up** banner above the message list. Choose **AI Catch-up** to summarize the chat's recent messages into a short summary plus mentions and actions, decisions, files and links, and suggested todos; each suggested todo can be added to the chat's Todo list in one click. **Dismiss** hides the banner for that chat. Catch-up uses the chat's Contact or Group Soul when one is saved, and the same model setup as AI Assistant and Daily report.
 
 ## Read a shared article
 

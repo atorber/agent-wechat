@@ -187,6 +187,12 @@ When someone pins or unpins a message, the group's history shows a notice. It do
 
 Mute or unmute a group chat with `wx chats mute` and `wx chats unmute`. These set a value, so they take no idempotency key; run the command again to retry. Over HTTP, send `PUT /accounts/$ACCOUNT/threads/GROUP_ID/notifications` with `{"muted": true}` or `{"muted": false}`.
 
+## Work Circle, Group Soul and catch-up
+
+For a project group, open the **Context** side panel, choose **Join** in the chat header or side panel, and set the group's company, stage, pinned note and next follow-up in the Work Circle. **Group Soul** records the group's relationship, tone, your role and AI guidance. Add role tags and persona notes for the group's speakers under **Group members**; a member who also has a 1v1 Contact Soul inherits its relationship and style, shown as **Inherited**. **Draft with AI** previews suggestions from recent messages and writes nothing until you choose **Apply draft** and **Save Soul**. **Workplace → Customers & Projects** batch-edits Work Circle groups and lists due follow-ups.
+
+On a busy group, the **AI Catch-up** banner above the message list summarizes the chat's recent messages into a summary, mentions and actions, decisions, files and links, and suggested todos that can be added to Todo in one click. It uses the Group Soul when one is saved.
+
 ## Mention group members
 
 Mentions need member IDs. Plain `@name` text is not a mention and does not notify anyone.

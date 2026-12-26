@@ -1,0 +1,1 @@
+This reference covers the native WeChat daemon's HTTP API. Workplace apps talk to a separate `apps-service`; its `/v1/apps/*` routes (AI Assistant, Context, Daily report, Todo, Files, Links, Notes, and Push rules) are described under [App architecture](/apps/architecture/).

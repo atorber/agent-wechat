@@ -42,6 +42,8 @@ AI Assistant, Daily report, and Links AI summaries are configured under **Settin
 
 In **Settings → Desktop settings**, save an `http://` or `https://` URL, then turn on **Message webhook**. While AgentWechat is running, each new live incoming message is POSTed there as JSON (`type: "message.committed"` plus the message). Delivery retries briefly on failure and shows status in Settings. This is separate from OS notifications and keeps working when notifications are off. See [Settings](/use/settings/#message-webhook).
 
+**Settings → Message push** also holds visual routing rules that forward matching incoming messages to Feishu, DingTalk, WeCom or a generic JSON webhook. See [Message push rules](/use/settings/#message-push-rules).
+
 
 <Aside title="Good to know">
 - The local hub runs while **This device** is selected, including when the window is closed to the tray or menu bar. It stops when you quit AgentWechat (or if the app crashes), and while another hub is selected unless **Settings → Keep this device’s hub running** is on. If a hub is left running from an earlier session, the app offers **Stop leftover hub**, which stops only a hub that uses this app's data and access key.
@@ -49,7 +51,7 @@ In **Settings → Desktop settings**, save an `http://` or `https://` URL, then 
 - If another hub, such as one from `wx daemon install`, already uses port 6174, the app leaves it alone. Pick a different port or connect to that hub instead
 - Quitting does not sign out of WeChat or delete profiles.
 - By default, workplace apps run on a bundled local apps service whose data stays in `<app_local_data_dir>/apps`. AI provider keys are encrypted with a master key kept in your system keyring; if the keyring is locked or unavailable, saving or using a key fails until you unlock it and restart the app.
-- Todo reminders are checked every 30 seconds while the desktop app is running with notifications on and the apps service active (opening any Workplace or side-panel app, or **Settings → AI Models**, starts it). Each due reminder shows one OS notification and is not shown again; a reminder due while the app was closed appears on a later check.
+- Todo and Work Circle follow-up reminders are checked every 30 seconds while the desktop app is running with notifications on and the apps service active (opening any Workplace or side-panel app, or **Settings → AI Models**, starts it). Each due reminder shows one OS notification and is not shown again; a reminder due while the app was closed appears on a later check.
 - Linux desktops need an unlocked Secret Service keyring for the hub and the AI master key.
 - A separately installed CLI does not read the desktop keyring. Create a scoped access key under **Settings → Access keys**, or use **Owner access key → Export key for CLI** there when you need the owner token (`wx tokens create` requires the owner token).
 </Aside>

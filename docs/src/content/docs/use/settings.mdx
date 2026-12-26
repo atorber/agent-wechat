@@ -19,7 +19,7 @@ Settings apply to the device, the desktop app or the selected hub account:
 | Appearance, language and temporary storage | This device |
 | Local hub, network access and opening at login | Desktop app |
 | Message notifications and notification sound | Desktop app |
-| Message webhook | Desktop app |
+| Message push rules and webhook | Desktop app |
 | Desktop connection keys | System keyring |
 | AI providers, keys and default models | Apps service (local on this device in desktop mode) |
 | Automatic downloads | Selected account on the hub |
@@ -128,6 +128,10 @@ Todo reminders use the desktop notification setting. While the desktop app is ru
 notifications on and the apps service active, it checks for due reminders every 30 seconds and
 shows one OS notification for each reminder.
 
+Work Circle follow-up reminders use the same 30-second check and notification setting. A chat
+whose next follow-up time has passed shows one OS notification for that date, and changing the
+follow-up time reminds again.
+
 ## Message webhook
 
 Desktop **Message webhook** POSTs each new live incoming message to an HTTP or
@@ -138,6 +142,25 @@ message body. Failed posts retry a few times and show their latest status in
 Settings. Successful deliveries are recorded on this device so duplicates are
 suppressed. History replay and outgoing messages are not sent. The webhook does
 not run after you quit the app.
+
+## Message push rules
+
+In the desktop app, **Settings → Message push** also manages per-account routing rules stored in
+the apps service. Add a rule with a name, scope (**Work Circle chats**, selected chat IDs, or
+all chats), optional triggers (keywords, mentions of you or everyone, files, or links), a
+target (Feishu, DingTalk, WeCom, or Generic JSON), and the target bot's incoming webhook URL.
+Leave every trigger off to forward every in-scope incoming message. Once a webhook URL is saved,
+only a masked hint is shown. **Send test card** checks the endpoint, and **Recent deliveries**
+lists sent and failed deliveries.
+
+Rules only match new live incoming messages while the desktop app is running and the apps
+service is active. Outgoing, recalled, and system messages are skipped, and a message is
+recorded once per rule so a repeated delivery request does not send the same card twice. Rules
+and the single-address **Message webhook** are independent and can both be on. Webhook URLs are
+encrypted with the apps-service master key and
+fail closed when it is unavailable; loopback, private, and metadata addresses, URL credentials,
+and fragments are rejected, and delivery requests do not follow redirects or expose the URL in
+errors.
 
 ## Automatic downloads
 
