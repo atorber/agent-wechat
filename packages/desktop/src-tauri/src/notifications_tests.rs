@@ -114,6 +114,47 @@ fn face_aliases_are_displayed_before_notification_truncation() {
     );
 }
 #[test]
+fn a_transfer_alerts_with_its_amount_instead_of_attachment() {
+    let transfer = json!({"type":49,"appMessageType":2000,"direction":"incoming","body":"<msg/>","summary":{"kind":"transfer","status":"pending","amountText":"￥0.01"}});
+    assert_eq!(
+        preview(&transfer).as_deref(),
+        Some("[Transfer] ￥0.01 · Pending confirmation")
+    );
+}
+#[test]
+fn text_and_large_forwarded_stub_app_messages_alert_with_their_text() {
+    const SUBTYPE_TEXT: u64 = 1;
+    const SUBTYPE_BIG_XML_STUB: u64 = 40;
+    let card = |subtype: u64, body: Value| {
+        json!({
+            "type": MSG_TYPE_APP,
+            "appMessageType": subtype,
+            "direction": "incoming",
+            "body": body,
+        })
+    };
+    assert_eq!(
+        preview(&card(SUBTYPE_TEXT, json!("First line\nSecond line"))).as_deref(),
+        Some("First line Second line")
+    );
+    assert_eq!(
+        preview(&card(SUBTYPE_TEXT, Value::Null)).as_deref(),
+        Some("Attachment")
+    );
+    assert_eq!(
+        preview(&card(
+            SUBTYPE_BIG_XML_STUB,
+            json!("[Chat History] Team\nAlice: preview\n[Chat history unavailable]")
+        ))
+        .as_deref(),
+        Some("[Chat History] Team Alice: preview [Chat history unavailable]")
+    );
+    assert_eq!(
+        preview(&card(SUBTYPE_BIG_XML_STUB, json!("  "))).as_deref(),
+        Some("Attachment")
+    );
+}
+#[test]
 fn previews_never_show_protocol_xml_recalled_content_or_outgoing_messages() {
     assert_eq!(
         preview(&json!({"type":49,"body":"<msg>private</msg>","direction":"incoming"})),
