@@ -5,6 +5,7 @@ import { Spinner } from "../../primitives/spinner.tsx";
 import { router } from "../../router.ts";
 import type { AppPanelProps } from "../types.ts";
 import { ReportContent } from "./report-content.tsx";
+import { ReportScheduleSettings } from "./report-schedule-settings.tsx";
 import { reportGenerationKey, reportStore } from "./report-store.ts";
 import "./report-panel.css";
 
@@ -197,6 +198,8 @@ export function ReportPanel({ scope, client, chatBridge, conversationTitle }: Ap
           placeholder(<Newspaper size={22} strokeWidth={1.6} />, t("report.emptyTitle"), t("report.emptyHint"))
         )}
       </div>
+
+      <ReportScheduleSettings client={client} serverId={serverId} accountId={accountId} />
 
       <p className="report-footnote">{t("report.footnote")}</p>
       <button type="button" className="report-link-btn report-open-all" onClick={openWorkplace}>

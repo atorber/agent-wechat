@@ -19,6 +19,9 @@ pub(super) struct DigestMessage {
     pub is_self: bool,
     pub text: String,
     pub at: i64,
+    /// The chat's thread id, when the caller names it, so the prompt can
+    /// attach each conversation's Soul profile.
+    pub thread_id: Option<String>,
 }
 
 /// Read an optional string field; a value of another type is a bad request.
@@ -66,6 +69,10 @@ pub(super) fn read_digest(body: &Value) -> Result<Vec<DigestMessage>, ApiError> 
                 return Err(ApiError::bad_request("chat kind must be direct or group"));
             }
         };
+        let thread_id = optional_string(chat.get("threadId"), "threadId")?
+            .map(str::trim)
+            .filter(|thread_id| !thread_id.is_empty())
+            .map(|thread_id| thread_id.chars().take(160).collect::<String>());
         let chat_messages = chat
             .get("messages")
             .and_then(Value::as_array)
@@ -102,6 +109,7 @@ pub(super) fn read_digest(body: &Value) -> Result<Vec<DigestMessage>, ApiError> 
                 is_self: message.get("isSelf") == Some(&Value::Bool(true)),
                 text: text.chars().take(MAX_MESSAGE_CHARS).collect(),
                 at: message_at(message.get("at")),
+                thread_id: thread_id.clone(),
             });
         }
     }
@@ -150,7 +158,7 @@ pub(super) fn optional_hour(at: i64, time_zone: Option<&str>) -> String {
 }
 
 /// Join the lines of a message so one message stays on one line of the log.
-fn collapse_line_breaks(text: &str) -> String {
+pub(super) fn collapse_line_breaks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut run = String::new();
     for ch in text.chars() {

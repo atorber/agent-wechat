@@ -29,16 +29,29 @@ const GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const REPORT_SYSTEM_PROMPT: &str =
     "You are a precise WeChat daily-report assistant. Follow the requested Markdown structure exactly and answer only with the report.";
 
-/// Run `prompt` on the effective engine: BYOK calls the configured provider,
-/// while DSH runs one-off supervisor turn. Routers without the `llm` module
-/// keep the legacy DSH-only behavior of older tests.
+/// Run `prompt` on the effective engine for a daily report: BYOK calls the
+/// configured provider, while DSH runs one-off supervisor turn.
 pub(super) async fn generate_report(
     state: &ReportState,
     prompt: String,
 ) -> Result<String, ApiError> {
+    complete(state, LlmPurpose::Report, REPORT_SYSTEM_PROMPT, prompt).await
+}
+
+/// Run one non-streaming completion on the effective engine: BYOK calls the
+/// configured provider through [`LlmService::complete`], while DSH runs a
+/// one-off supervisor turn. Routers without the `llm` module keep the legacy
+/// DSH-only behavior of older tests. `purpose` and `system_prompt` only shape
+/// the BYOK call; the DSH turn runs `user_prompt` alone.
+pub(super) async fn complete(
+    state: &ReportState,
+    purpose: LlmPurpose,
+    system_prompt: &str,
+    user_prompt: String,
+) -> Result<String, ApiError> {
     let has_llm = llm_store::tables_exist(&state.ctx.db).await?;
     if !has_llm {
-        return generate_with_dsh(state, prompt).await;
+        return run_dsh(state, user_prompt).await;
     }
     let assistant_settings = assistant_store::load_settings(&state.ctx.db).await?;
     let dsh_home = resolve_dsh_home(&state.supervisor.options);
@@ -49,29 +62,34 @@ pub(super) async fn generate_report(
     );
     let status = engine_status(&state.ctx.db, dsh_available).await?;
     match status.engine {
-        ActiveEngine::Dsh => generate_with_dsh(state, prompt).await,
+        ActiveEngine::Dsh => run_dsh(state, user_prompt).await,
         ActiveEngine::Byok => {
             if status.availability != "ready" {
                 return Err(ApiError::unavailable(UNCONFIGURED_MESSAGE));
             }
-            complete_with_byok(state, prompt).await
+            complete_with_byok(state, purpose, system_prompt, user_prompt).await
         }
     }
 }
 
-/// One BYOK report completion. `LiveLlmService` applies the report-specific
-/// provider and model settings for `LlmPurpose::Report`.
-async fn complete_with_byok(state: &ReportState, prompt: String) -> Result<String, ApiError> {
+/// One BYOK completion. `LiveLlmService` applies the provider and model the
+/// request's `purpose` names.
+async fn complete_with_byok(
+    state: &ReportState,
+    purpose: LlmPurpose,
+    system_prompt: &str,
+    user_prompt: String,
+) -> Result<String, ApiError> {
     let request = CompletionRequest {
-        purpose: LlmPurpose::Report,
+        purpose,
         messages: vec![
             LlmMessage {
                 role: LlmRole::System,
-                content: REPORT_SYSTEM_PROMPT.to_string(),
+                content: system_prompt.to_string(),
             },
             LlmMessage {
                 role: LlmRole::User,
-                content: prompt,
+                content: user_prompt,
             },
         ],
         temperature: Some(0.3),
@@ -82,13 +100,15 @@ async fn complete_with_byok(state: &ReportState, prompt: String) -> Result<Strin
     let response = state.ctx.llm.complete(request).await?;
     let content = response.text.trim();
     if content.is_empty() {
-        return Err(ApiError::unavailable("the model returned an empty report"));
+        return Err(ApiError::unavailable(
+            "the model returned an empty response",
+        ));
     }
     Ok(content.to_string())
 }
 
 /// Runs `prompt` as a one-off DSH turn and returns the Markdown it answered with.
-async fn generate_with_dsh(state: &ReportState, prompt: String) -> Result<String, ApiError> {
+pub(super) async fn run_dsh(state: &ReportState, prompt: String) -> Result<String, ApiError> {
     let settings = assistant_store::load_settings(&state.ctx.db).await?;
     let cfg = resolve_runtime_config(
         &state.ctx.data_dir,

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, ChevronRight, MessageCircleMore, Newspaper, RefreshCw, Sparkles } from "lucide-react";
 import type { AppsClient } from "../apps/client.ts";
 import { ReportContent, WORKPLACE_TODO_THREAD_ID } from "../apps/report/report-content.tsx";
+import { ReportScheduleSettings } from "../apps/report/report-schedule-settings.tsx";
 import type { ReportDigest } from "../apps/report/report-source.ts";
 import { reportGenerationKey, reportPreview, reportStore, type ReportDocument } from "../apps/report/report-store.ts";
 import { t } from "../i18n.ts";
@@ -38,8 +39,11 @@ function dayRange(day: string): [number, number] {
   return [new Date(year, month - 1, date).getTime(), new Date(year, month - 1, date + 1).getTime()];
 }
 
-function reportScopeLabel(report: ReportDocument, resolveThreadName: (threadId: string) => string): string {
-  if (!report.threadId) return t("report.scopeAll");
+function reportScopeLabel(report: ReportDocument, resolveThreadName: (threadId: string) => string, yesterday?: string): string {
+  if (!report.threadId) {
+    if (yesterday && report.day === yesterday) return t("report.yesterdayReview");
+    return t("report.scopeAll");
+  }
   const name = report.threadName?.trim() || resolveThreadName(report.threadId) || report.threadId;
   return t(report.kind === "group" ? "report.scopeGroup" : "report.scopeThread", { name });
 }
@@ -52,6 +56,7 @@ function reportScopeLabel(report: ReportDocument, resolveThreadName: (threadId: 
  */
 export function WorkplaceReportView({ serverId, accountId, client, resolveThreadName, onBack, onOpenChat, collectReportDigest }: WorkplaceReportViewProps) {
   const today = useMemo(() => localDay(new Date()), []);
+  const yesterday = useMemo(() => localDay(new Date(Date.now() - 24 * 60 * 60 * 1000)), []);
   const scope = useMemo(() => ({ serverId, accountId, threadId: "" }), [serverId, accountId]);
   const all = useSyncExternalStore(reportStore.subscribe, reportStore.snapshot);
   const account = reportStore.forScope(all, scope);
@@ -126,7 +131,7 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
             <button type="button" className="report-link-btn" onClick={() => setSelected(null)}>
               ← {t("report.backToList")}
             </button>
-            <span className="workplace-origin-tag">{reportScopeLabel(selectedReport, resolveThreadName)}</span>
+            <span className="workplace-origin-tag">{reportScopeLabel(selectedReport, resolveThreadName, yesterday)}</span>
             <span className="workplace-report-day">{selectedReport.day}</span>
             <span className="workplace-report-meta">{t("report.meta", { time: clockTime(selectedReport.updatedAt), count: selectedReport.generation })}</span>
             {selectedReport.threadId && (
@@ -200,6 +205,8 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
               <span>{actionError}</span>
             </div>
           )}
+
+          <ReportScheduleSettings client={client} serverId={serverId} accountId={accountId} />
 
           <div className="workplace-report-list-head">
             <h3>{t("report.allReports")}</h3>
@@ -279,7 +286,7 @@ export function WorkplaceReportView({ serverId, accountId, client, resolveThread
                     </span>
                     <span className="workplace-report-row-body">
                       <span className="workplace-report-row-head">
-                        <span className="workplace-report-row-title">{reportScopeLabel(report, resolveThreadName)}</span>
+                        <span className="workplace-report-row-title">{reportScopeLabel(report, resolveThreadName, yesterday)}</span>
                         <span className="workplace-report-row-day">{report.day}</span>
                       </span>
                       <span className="workplace-report-row-preview">{reportPreview(report.content)}</span>

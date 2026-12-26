@@ -1,12 +1,13 @@
 //! The HTTP routes of the daily report app.
 
 use super::{
-    digest::{optional_string, read_digest},
+    catchup::{read_catchup, run_catchup, CatchupResult},
+    digest::{optional_string, read_digest, DigestMessage},
     generate::generate_report as run_generation,
     prompt::{build_prompt, PreviousReport},
     store::{
         find_report, list_reports as query_reports, now_ms, parse_report_kind, report_scope,
-        save_report, valid_day,
+        save_report, valid_auto_time, valid_day, ReportSchedule, ReportScope,
     },
     ReportState,
 };
@@ -19,6 +20,9 @@ use crate::{
     core::{
         error::ApiError,
         llm::{service::engine_status, store as llm_store, ActiveEngine},
+        soul::{
+            format_multi_thread_soul_prompt, format_thread_soul_prompt, load_thread_soul_bundle,
+        },
     },
 };
 use axum::{
@@ -253,6 +257,7 @@ pub(super) async fn generate_report(
             content: report.content.clone(),
             generation: report.generation,
         });
+    let soul_context = load_soul_context(&state, &scope, &messages).await?;
     let prompt = build_prompt(
         &day,
         &messages,
@@ -260,6 +265,7 @@ pub(super) async fn generate_report(
         previous.as_ref(),
         scope.kind,
         scope.display_name(),
+        soul_context.as_deref(),
     );
     let content = run_generation(&state, prompt).await?;
 
@@ -276,4 +282,179 @@ pub(super) async fn generate_report(
         return Err(ApiError::internal("the report was not saved"));
     };
     Ok(Json(json!({ "report": saved })))
+}
+
+/// The Work Circle / Soul context to attach to a report prompt. A single-chat
+/// report reads that chat's own profile; an account-wide report assembles the
+/// profiles of every chat the digest names.
+async fn load_soul_context(
+    state: &ReportState,
+    scope: &ReportScope,
+    messages: &[DigestMessage],
+) -> Result<Option<String>, ApiError> {
+    if !scope.thread_id.is_empty() {
+        let server_id = scope.server_id.clone();
+        let account_id = scope.account_id.clone();
+        let thread_id = scope.thread_id.clone();
+        return state
+            .ctx
+            .db
+            .run(move |conn| {
+                let bundle = load_thread_soul_bundle(conn, &server_id, &account_id, &thread_id)?;
+                Ok(format_thread_soul_prompt(&bundle))
+            })
+            .await;
+    }
+    let mut thread_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for message in messages {
+        if let Some(thread_id) = message.thread_id.as_deref() {
+            if seen.insert(thread_id.to_string()) {
+                thread_ids.push(thread_id.to_string());
+            }
+        }
+    }
+    if thread_ids.is_empty() {
+        return Ok(None);
+    }
+    let server_id = scope.server_id.clone();
+    let account_id = scope.account_id.clone();
+    state
+        .ctx
+        .db
+        .run(move |conn| {
+            format_multi_thread_soul_prompt(conn, &server_id, &account_id, &thread_ids)
+        })
+        .await
+}
+
+/// The query of the schedule routes. Every field is read as text.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ScheduleQuery {
+    #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+/// `GET /schedule`: the auto-report schedule of one account, with sensible
+/// defaults when nothing has been saved yet.
+pub(super) async fn get_schedule(
+    State(state): State<ReportState>,
+    Query(query): Query<ScheduleQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let server_id = query.server_id.unwrap_or_default().trim().to_string();
+    let account_id = query
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|account_id| !account_id.is_empty())
+        .ok_or_else(|| ApiError::bad_request("accountId is required"))?;
+    let account_id = account_id.to_string();
+    let schedule = state
+        .ctx
+        .db
+        .run(move |conn| {
+            let loaded =
+                ReportSchedule::load(conn, &server_id, &account_id).map_err(ApiError::from)?;
+            Ok(loaded
+                .unwrap_or_else(|| ReportSchedule::defaults(server_id.clone(), account_id.clone())))
+        })
+        .await?;
+    Ok(Json(json!({ "schedule": schedule })))
+}
+
+/// `PATCH /schedule`: update any provided schedule field. `autoTime` must be a
+/// valid `HH:MM` time between `00:00` and `23:59`.
+pub(super) async fn patch_schedule(
+    State(state): State<ReportState>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("request body must be a JSON object"))?;
+    if !body.is_object() {
+        return Err(ApiError::bad_request("request body must be a JSON object"));
+    }
+    let server_id = optional_string(body.get("serverId"), "serverId")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let account_id = optional_string(body.get("accountId"), "accountId")?
+        .map(str::trim)
+        .filter(|account_id| !account_id.is_empty())
+        .ok_or_else(|| ApiError::bad_request("accountId is required"))?;
+    let account_id = account_id.to_string();
+
+    let mut schedule = state
+        .ctx
+        .db
+        .run(move |conn| {
+            let loaded =
+                ReportSchedule::load(conn, &server_id, &account_id).map_err(ApiError::from)?;
+            Ok(loaded
+                .unwrap_or_else(|| ReportSchedule::defaults(server_id.clone(), account_id.clone())))
+        })
+        .await?;
+
+    if let Some(value) = body.get("autoEnabled").and_then(Value::as_bool) {
+        schedule.auto_enabled = value;
+    }
+    if let Some(value) = optional_string(body.get("autoTime"), "autoTime")? {
+        schedule.auto_time = value.trim().to_string();
+    }
+    if let Some(value) = body.get("workCircleOnly").and_then(Value::as_bool) {
+        schedule.work_circle_only = value;
+    }
+    for (field, target) in [
+        ("lastAutoDay", &mut schedule.last_auto_day),
+        ("lastCatchupDay", &mut schedule.last_catchup_day),
+    ] {
+        match body.get(field) {
+            Some(Value::Null) => *target = None,
+            Some(Value::String(value)) => {
+                let value = value.trim();
+                *target = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                };
+            }
+            Some(_) => {
+                return Err(ApiError::bad_request(format!(
+                    "{field} must be a string or null"
+                )));
+            }
+            None => {}
+        }
+    }
+    if !valid_auto_time(&schedule.auto_time) {
+        return Err(ApiError::bad_request(
+            "autoTime must be an HH:MM time between 00:00 and 23:59",
+        ));
+    }
+    schedule.updated_at = now_ms();
+    let saved = schedule.clone();
+    state
+        .ctx
+        .db
+        .run(move |conn| saved.save(conn).map_err(ApiError::from))
+        .await?;
+    Ok(Json(json!({ "schedule": schedule })))
+}
+
+/// `POST /catch-up`: a structured catch-up summary of one chat's unread
+/// messages, weighted by the chat's Work Circle / Soul profile.
+pub(super) async fn catch_up(
+    State(state): State<ReportState>,
+    body: Bytes,
+) -> Result<Json<CatchupResult>, ApiError> {
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("request body must be a JSON object"))?;
+    if !body.is_object() {
+        return Err(ApiError::bad_request("request body must be a JSON object"));
+    }
+    let input = read_catchup(&body)?;
+    let result = run_catchup(&state, input).await?;
+    Ok(Json(result))
 }

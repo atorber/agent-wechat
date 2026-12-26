@@ -8,6 +8,7 @@
 //! hands the previous report back to the model and asks it to update that text
 //! instead of starting over.
 
+mod catchup;
 mod digest;
 mod generate;
 mod prompt;
@@ -31,9 +32,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: "CREATE TABLE report_documents (
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: "CREATE TABLE report_documents (
   server_id TEXT NOT NULL,
   account_id TEXT NOT NULL,
   thread_id TEXT NOT NULL DEFAULT '',
@@ -46,7 +48,22 @@ const MIGRATIONS: &[Migration] = &[Migration {
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (server_id, account_id, thread_id, day)
 );",
-}];
+    },
+    Migration {
+        version: 2,
+        sql: "CREATE TABLE IF NOT EXISTS report_schedules (
+  server_id        TEXT NOT NULL DEFAULT '',
+  account_id       TEXT NOT NULL,
+  auto_enabled     INTEGER NOT NULL DEFAULT 0,
+  auto_time        TEXT NOT NULL DEFAULT '18:30',
+  work_circle_only INTEGER NOT NULL DEFAULT 1,
+  last_auto_day    TEXT,
+  last_catchup_day TEXT,
+  updated_at       INTEGER NOT NULL,
+  PRIMARY KEY (server_id, account_id)
+);",
+    },
+];
 
 /// A digest is up to 600 messages of 2,000 characters each; the body limit
 /// leaves room for their UTF-8 encoding.
@@ -99,6 +116,14 @@ impl AppModule for ReportApp {
         };
         Router::new()
             .route("/status", get(routes::status))
+            .route(
+                "/schedule",
+                get(routes::get_schedule).patch(routes::patch_schedule),
+            )
+            .route(
+                "/catch-up",
+                post(routes::catch_up).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+            )
             .route("/reports", get(routes::list_reports))
             .route("/reports/{day}", get(routes::get_report))
             .route(

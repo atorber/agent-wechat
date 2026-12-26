@@ -1,4 +1,5 @@
 import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from "react";
+import { useState } from "react";
 import type { NativeThread, QuoteSendReference } from "@agent-wechat/shared";
 import type { AttachmentDraft } from "./attachment-drafts.ts";
 import { CallInlineBanners } from "./calls/call-workspace.tsx";
@@ -42,7 +43,9 @@ import { SimulatorTools } from "./simulator-tools.tsx";
 import { AppsContext } from "./apps/apps-context.ts";
 import { appsClient } from "./apps/client.ts";
 import type { AppChatBridge, AppId, AppScope } from "./apps/types.ts";
+import { CatchUpBanner } from "./apps/report/catch-up-banner.tsx";
 import { collectReportDigest } from "./apps/report/report-source.ts";
+import { useReportScheduler } from "./apps/report/report-scheduler.ts";
 import { messageSummary, threadBadgeCount } from "./thread-preview.ts";
 import { isWeComGroupId } from "./wecom.ts";
 import { SidePanel } from "./side-panel.tsx";
@@ -238,6 +241,16 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
     desktopReminderMessageHash = null,
   } = props;
 
+  useReportScheduler({
+    client: appsClient,
+    serverId: here.server,
+    accountId: state.account ?? "",
+    connection,
+    account: state.account,
+    resolveName: name,
+  });
+  const [dismissedCatchUp, setDismissedCatchUp] = useState<string | null>(null);
+
   if (view.name === "me" && state.account) {
     return <MeWorkspace connection={connection} state={state} account={account} here={here} />;
   }
@@ -383,6 +396,12 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
         }
       : undefined;
 
+  const selectedIsGroup = Boolean(state.account && state.selected && (state.selected.endsWith("@chatroom") || isWeComGroupId(state.selected)));
+  const selectedUnread = selectedThread ? threadBadgeCount(selectedThread) : 0;
+  const showCatchUpBanner = Boolean(state.account && state.selected && (selectedIsGroup || selectedUnread >= 20) && dismissedCatchUp !== state.selected);
+  const ownUsername = account?.ownUsername ?? undefined;
+  const ownName = ownUsername ? name(ownUsername) : undefined;
+
   return (
     <>
       <main className="workspace">
@@ -515,6 +534,21 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
                     )}
                     <div className="body-row">
                       <section className="conversation" aria-label={t("main.conversation")}>
+                        {showCatchUpBanner && (
+                          <CatchUpBanner
+                            serverId={here.server}
+                            accountId={state.account ?? ""}
+                            threadId={state.selected ?? ""}
+                            chatName={selectedName}
+                            isGroup={selectedIsGroup}
+                            unreadCount={selectedUnread}
+                            ownName={ownName}
+                            client={appsClient}
+                            messages={state.messages.filter((message) => message.threadId === state.selected && !message.recall)}
+                            resolveName={name}
+                            onDismiss={() => setDismissedCatchUp(state.selected)}
+                          />
+                        )}
                         <ConversationMessages
                           connection={connection}
                           session={session}
