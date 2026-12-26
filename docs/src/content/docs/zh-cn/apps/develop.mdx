@@ -1,10 +1,10 @@
 ---
 title: 应用开发
 description: 新增后端模块、右侧面板、消息菜单动作与工作台视图，并复用共享索引与 AI 服务。
-sourceHash: "ad5510f6fdc7"
+sourceHash: "f3749d3c07b0"
 ---
 
-本文以现有的 **Todo**、**Files**、**Links** 与 **Notes** 应用为参考实现，下面的示例使用虚构的 `bookmarks` 应用，避免与内置应用冲突。各模块之间的关系请先查阅 [应用架构](/zh-cn/apps/architecture/)。
+本文以现有的 **Todo**、**Files**、**Links**、**Notes** 与 **Context** 应用为参考实现，下面的示例使用虚构的 `bookmarks` 应用，避免与内置应用冲突。各模块之间的关系请先查阅 [应用架构](/zh-cn/apps/architecture/)。
 
 ## 1. 在 `packages/apps-service/` 新增后端模块 \{#1-add-a-backend-module-in-packages-apps-service}
 
@@ -65,6 +65,8 @@ sourceHash: "ad5510f6fdc7"
    所有表名和索引名必须带 `<id>_` 前缀；阻塞的 SQLite 操作统一通过 `ctx.db.run(...)` 执行；每个请求都要校验 `AppScope`，确保不同 hub、账号与会话之间严格隔离。数据库结构变化时新增迁移版本，不要修改已经应用过的迁移；Todo v2 就是通过这种方式增加截止时间、提醒与优先级字段。
 
    `AppContext` 还带有用于加密存储密钥的 `cipher`，以及用于调用已配置模型提供方的 `llm`。请直接使用它们，不要自行处理提供方密钥，也不要在响应中返回明文密钥。
+
+   Work Circle 与 Soul 数据不属于某一个应用：共享的 `core_soul` 迁移集负责 `work_circle_items`、`persona_profiles` 和 `persona_group_members`，Context 自身不添加迁移。请通过 `crate::core::soul` 读取，而不要复制表结构。
 
    如需索引聊天文件或链接，请在模块上实现 `indexer_sink()` 并返回你的 `IndexerSink`。在同一个 SQLite 事务中实现 `ingest_files`、`ingest_links` 或 `mark_recalled`；`/v1/apps/indexer/ingest` 会把每批数据分发给所有已注册的 sink。可参考 `src/apps/files/mod.rs` 与 `src/apps/links/store.rs`，并为历史回填游标使用自己的命名空间（例如 `bookmarks:<threadId>`），避免与 Files 或 Links 冲突。
 
@@ -128,15 +130,19 @@ sourceHash: "ad5510f6fdc7"
 如需让应用从左侧导航栏的 **工作台**（`/{server}/{account}/workplace/<id>`）打开：
 
 1. 在后端 `GET /items` 接口中将 `threadId` 设为可选，便于工作台按账号汇总全部会话的数据。在工作台直接创建的条目使用 `__workplace__` 作为 `threadId`（参考 `packages/apps-service/src/apps/todo/mod.rs` 与 `notes/mod.rs` 中的 `list_items`）。
-2. 创建接收 `WorkplaceAppProps`（`serverId`、`accountId`、`client`、`connection`、`resolveThreadName`、`onBack`、`onOpenChat`、`onJumpToMessage`、`collectReportDigest`）的工作台视图组件，参考 `workplace-todo-view.tsx` 或 `apps/files/workplace-files-view.tsx`。
-3. 在应用的 `AppDefinition` 上设置 `workplaceEnabled: true` 与 `WorkplaceView`。工作台首页和 `/{server}/{account}/workplace/<id>` 路由会自动从 `APP_REGISTRY` 发现该应用，无需维护硬编码的应用列表。
+2. 创建接收 `WorkplaceAppProps`（`serverId`、`accountId`、`client`、`connection`、`resolveThreadName`、`onBack`、`onOpenChat`、`onJumpToMessage`、`onOpenWorkplaceApp`、`collectReportDigest`）的工作台视图组件，参考 `workplace-todo-view.tsx` 或 `apps/files/workplace-files-view.tsx`。
+3. 在应用的 `AppDefinition` 上设置 `workplaceEnabled: true` 与 `WorkplaceView`，然后将该应用 ID 添加到 `src/workplace/workplace-workspace.tsx` 的 `WORKPLACE_NAVIGATION` 中，并按应出现在 **今日** 之后的顺序排列。导航会按该顺序显示 `APP_REGISTRY` 中已启用的应用，未知或已禁用的应用路由会回退到 **今日**。
 
 ## 4. 使用共享服务与桌面端钩子 \{#4-use-shared-services-and-desktop-hooks}
 
 - **AI 调用（BYOK）：** 直接使用 `AppContext` 中的 `ctx.llm`（`complete`、`stream`），不要自行读取提供方密钥。`llm` 应用保存 BYOK 提供方（OpenAI 兼容、Anthropic、Ollama 预设以及 Custom 端点），API Key 通过 `ctx.cipher`（AES-256-GCM）加密，永不返回明文。引擎解析顺序为：显式选择 `byok` 或 `dsh` 优先；否则存在可用提供方时使用 BYOK；否则使用检测到的本地 `dsh`；否则为未配置的 BYOK。Assistant 与 Daily report 遵循该引擎（Assistant 在本地 `dsh` 模式下仍保留工具审批与追问流程）；Links 摘要直接调用已配置的 BYOK 提供方，未配置时返回 `unavailable`。测试可使用 `StubLlmService` 或 `UnconfiguredLlmService`。详见 `src/core/llm/mod.rs` 与 `src/apps/llm/`。
+- **Work Circle 与 Soul 上下文：** `src/core/soul/mod.rs` 负责共享数据表和提示词辅助函数。`load_thread_soul_bundle` 返回某个聊天的 Work Circle 条目、Soul 画像和群成员，包括从成员的一对一直接 Soul 继承的关系与风格。`format_thread_soul_prompt` 返回转义后的 `<soul_context>` 块，在未保存任何内容时返回 `None`；`format_multi_thread_soul_prompt` 会对 thread ID 去重，并在账号级日报中最多使用 50 个。AI 应用需要使用这些上下文时，应调用这些辅助函数并把该块添加到提示词之前，而不是直接读取数据表或复制字段。
+- **隐私边界与提示词限制：** 账号级 AI 使用 `__workplace__` 作用域。全局 Copilot 知识块只读取当前账号 `apps.db` 中的工作台数据表（Work Circle、Soul、Todo、Files、Links、Notes、日报）；绝不能查询原始聊天记录。查询其他同级应用的表（以及诸如 `is_recalled` 的可选列）前，先确认表和列存在，这样最小化路由器或较旧账号会返回空结果而不是失败。提示词块要保持大小受限（`<workplace_knowledge>` 块限制在 12,000 字符，尖括号会转义，并带有截断标记），并测试其他账号、已撤回行和已完成待办不会出现。今日快照（`GET /v1/apps/assistant/today-summary`）使用相同的只读规则，并从客户端获取本地日期和时区偏移。
+- **定时任务与补看：** Daily report 将计划行保存在 `report_schedules`（迁移 v2；默认值 `autoEnabled: false`、`autoTime: "18:30"`、`workCircleOnly: true`），并提供 `GET`/`PATCH /v1/apps/report/schedule`。`src/apps/report/report-scheduler.ts` 中的客户端调度器在连接时运行一次，之后每分钟运行一次，在收集聊天前检查 Work Circle 白名单，并且只在生成日报后保存每个 `lastAutoDay`/`lastCatchupDay` 标记。调度决策应保留在导出的纯函数中，以便无需连接真实 Hub 即可测试。`POST /v1/apps/report/catch-up` 最多接受 200 条消息、每条 2,000 字符，并在模型未返回 JSON 时回退到纯文本摘要。
+- **Webhook 路由与投递：** `push-rules` 模块是出站 Webhook 的参考实现。校验每个 URL 仅使用 HTTP(S)，不包含凭据、片段或控制字符，并拒绝环回、localhost、元数据主机以及私有、链路本地、未指定、组播、广播或文档用途的 IP 字面量。使用 `ctx.cipher` 加密 URL（未加载主密钥时按失败关闭处理），在视图中只返回脱敏提示，并在投递错误中使用 `error.without_url()`。发送前为每个 `(account, rule, message)` 预留一行 `push_deliveries`，使重复请求无法发送两次；同时禁用 HTTP 客户端的重定向并设置较短超时。桌面应用会在独立后台任务中将实时入站消息转发到 `POST /v1/apps/push-rules/deliver`，与旧版的单 URL Webhook 分离。
 - **聊天索引：** Files 与 Links 展示了客户端的通用做法：实时事件监听把更新批量发送到 `/v1/apps/indexer/ingest`（500 毫秒窗口）；历史扫描分页读取更早的消息，通过 `/v1/apps/indexer/cursors` 以各自前缀（`files:` 或 `links:`）保存每会话游标，并报告进度。一批数据会在一个 SQLite 事务中分发给每个模块的 `IndexerSink`，包含撤回更新（`mark_recalled`）。完成态文件消息（49/6 与 49/130）在投影后的消息中没有 `summary` 或 `body`，因此实时与回填索引都需要从 `mediaAssets` 读取文件名与大小。请复用这一模式，不要另建独立的索引入口。
 - **Notes 搜索：** Notes 按会话或工作台保存 Markdown，支持标签与置顶，并使用 SQLite FTS5 搜索纯 ASCII 词项；对 CJK 子串与标点则回退到 `LIKE`。可参考 `src/apps/notes/mod.rs` 的迁移与查询实现。
-- **桌面端钩子：** Tauri 命令统一注册在 `packages/desktop/src-tauri/src/main.rs`。`apps_archive.rs` 通过 `apps_archive_download` 把 hub 文件流式写入按账号隔离的私有归档（随后把索引条目标记为已归档），通过 `apps_reveal_archived_file` 在文件管理器中定位，并可通过 `apps_archive_file` 复制本机已有的源文件。`todo_reminders.rs` 每 30 秒轮询到期待办，每个提醒发送一次系统通知并回写确认，避免重复提醒。仅桌面端可用的按钮需要按桌面宿主环境做限制，避免浏览器构建中出现不可用的入口。
+- **桌面端钩子：** Tauri 命令统一注册在 `packages/desktop/src-tauri/src/main.rs`。`apps_archive.rs` 通过 `apps_archive_download` 把 hub 文件流式写入按账号隔离的私有归档（随后把索引条目标记为已归档），通过 `apps_reveal_archived_file` 在文件管理器中定位，并可通过 `apps_archive_file` 复制本机已有的源文件。`todo_reminders.rs` 会在通知开启且 apps 服务处于活动状态时每 30 秒轮询到期待办和 Work Circle 跟进（`GET /v1/apps/context/due-followups`），为每个到期项目发送一次系统通知，并回写确认（`POST /v1/apps/context/work-circle/{threadId}/ack-followup`），避免重复提醒；修改跟进日期会重新触发提醒，而较旧的服务缺少该路由时会静默跳过。仅桌面端可用的按钮需要按桌面宿主环境做限制，避免浏览器构建中出现不可用的入口。
 
 ## 5. 本地联调与桌面端打包 \{#5-run-locally-and-bundle-for-desktop}
 

@@ -1,10 +1,10 @@
 ---
 title: 应用架构
 description: 工作台与右侧面板应用如何与 WeChat 守护进程解耦，并共享同一个独立后端服务。
-sourceHash: "65f2592fc0e1"
+sourceHash: "f132ba3e4604"
 ---
 
-工作台应用在不改动官方微信 Profile 和原生 WeChat 守护进程的前提下扩展客户端能力。内置应用包括 **AI Assistant**、**Daily report**、**Todo**、**Files**、**Links** 与 **Notes**。所有应用共享一个独立的 Rust 后端服务（`packages/apps-service/`）和一套前端插件注册表（`packages/client-ui/src/apps/`）。
+工作台应用在不改动官方微信 Profile 和原生 WeChat 守护进程的前提下扩展客户端能力。内置应用包括 **AI Assistant**（包括工作台的 **Copilot**）、**Context**、**Daily report**、**Todo**、**Files**、**Links**、**Notes** 与 **Push rules**。所有应用共享一个独立的 Rust 后端服务（`packages/apps-service/`）和一套前端插件注册表（`packages/client-ui/src/apps/`）。
 
 ## 系统总览 \{#system-overview}
 
@@ -34,10 +34,10 @@ flowchart LR
   end
 
   subgraph SVC["apps-service (Rust + axum + SQLite)"]
-    CORE["Core: 鉴权、CORS、Scope、迁移"]
+    CORE["Core: 鉴权、CORS、Scope、迁移、Work Circle 与 Soul"]
     INDEXER["共享聊天索引器"]
     LLM["共享 LLM 服务"]
-    APPS["AppModules: assistant, report, todo, files, links, notes, llm"]
+    APPS["AppModules: assistant, context, report, todo, files, links, notes, push-rules, llm"]
     DB[("apps.db (WAL)")]
     CORE --> APPS
     APPS --> DB
@@ -86,16 +86,20 @@ flowchart LR
 
 数据库结构变化时新增迁移版本，不要修改已经应用过的迁移。例如 Todo v2 增加了截止时间、提醒与优先级字段。共享的 `core_indexer` 迁移负责 `indexer_thread_cursors`；Files 与 Links 为游标的 thread ID 加上前缀（`files:<threadId>` 与 `links:<threadId>`），使各自的历史回填水位互不干扰。
 
+Work Circle 条目、Contact / Group Soul 画像、群成员人设和日报计划也存储在 `apps.db` 中。共享的 `core_soul` 迁移集负责 Work Circle 与 Soul 表，因此 Context、Assistant、Daily report 和 Push rules 都读取同一份按账号隔离的记录。
+
 ## 内置应用 \{#built-in-apps}
 
 | 应用 | 出现位置 | 功能 |
 | --- | --- | --- |
-| **AI Assistant** | 聊天右侧面板 | 使用已配置的模型回答关于当前会话的问题；开启高级 Agent 模式时改用本地 `dsh` 运行时。未配置时会禁用发送并提供 **Open Settings**。 |
-| **Daily report** | 聊天右侧面板、工作台 | 汇总某个会话或当天全部会话的日报；重新生成会更新已保存的日报。默认模型之外可使用独立的 Daily Report 模型，未配置时同样提供 **Open Settings**。 |
-| **Todo** | 聊天右侧面板、工作台、消息菜单 | 按会话或在工作台管理待办，支持截止时间、优先级、提醒开关与跳转原消息。工作台按 Today、Upcoming、Overdue、All pending、Completed 分组。桌面应用每 30 秒检查到期待办，每个提醒只发送一次系统通知。 |
+| **AI Assistant** | 聊天右侧面板、工作台 | 在聊天中，使用已配置的模型回答关于当前会话的问题；开启高级 Agent 模式时改用本地 `dsh` 运行时。在工作台中，它以账号级 **Copilot** 的形式运行在 `__workplace__` 作用域中。未配置时会禁用发送并提供 **Open Settings**。 |
+| **Context** | 聊天右侧面板、工作台 | 管理 Work Circle（跟踪的客户与项目群）、Contact / Group Soul 画像、群成员标签、跟进计划，以及来自 Todo、Files、Links 和 Notes 的热门条目按会话总览。 |
+| **Daily report** | 聊天右侧面板、工作台 | 汇总某个会话或当天全部会话的日报；重新生成会更新已保存的日报。保存按账号的自动日报计划并生成错过的日期，还支持对未读消息进行 AI 补看。默认模型之外可使用独立的 Daily Report 模型，未配置时同样提供 **Open Settings**。 |
+| **Todo** | 聊天右侧面板、工作台、消息菜单 | 按会话或在工作台管理待办，支持截止时间、优先级、提醒开关与跳转原消息。工作台按 Today、Upcoming、Overdue、All pending、Completed 分组。桌面应用每 30 秒检查到期待办和 Work Circle 跟进，每个提醒只发送一次系统通知。 |
 | **Files** | 聊天右侧面板、工作台 | 通过实时消息事件与历史回填增量索引共享文件。两个视图都支持搜索、文件分类、下载与跳转原消息；工作台额外提供星标与已归档筛选。 |
 | **Links** | 聊天右侧面板、工作台 | 收集共享链接卡片、公众号文章、在线文档与纯文本 URL，支持搜索、来源与标签筛选、已读/星标状态以及公众号文章阅读。AI 摘要保存在链接上，需要先配置模型提供方。 |
 | **Notes** | 聊天右侧面板、工作台、消息菜单 | 按会话或在工作台保存 Markdown 笔记，支持置顶、标签、搜索与跳转原消息。搜索对纯 ASCII 词项使用 SQLite FTS5，对 CJK 子串与标点回退到 `LIKE`。 |
+| **Push rules** | 桌面 **设置 → 消息推送** | 将匹配的实时入站消息转发到飞书、钉钉、企业微信或通用 JSON Webhook，支持 Work Circle、指定聊天或全部聊天作用范围，关键词以及 @提及/文件/链接触发条件，并提供测试卡片和投递日志。 |
 
 在桌面端，Files 右侧面板与工作台视图中的 Archive 按钮会通过 `apps_archive_download` 把 Hub 文件流式写入 `<app_local_data_dir>/apps/archive/<account>/<YYYY-MM>/<name>`，随后把索引条目标记为已归档，并可通过 `apps_reveal_archived_file` 在文件管理器中定位。通用的 `apps_archive_file` 命令则仍用于复制本机已有的源文件。
 
@@ -105,13 +109,54 @@ flowchart LR
 
 AI Assistant、Daily report 与 Links 摘要共享同一个由 `llm` 应用支撑的 `LlmService`。引擎解析顺序为：显式选择 `byok` 或 `dsh` 优先；否则存在可用提供方时使用 BYOK；否则使用检测到的本地 `dsh`（可执行文件加 DSH Profile）；否则为未配置的 BYOK。Assistant 与 Daily report 遵循该引擎；Links 摘要调用已配置的 BYOK 提供方，未配置时返回 `unavailable`。
 
+## Work Circle、Soul 与隐私边界 \{#work-circle-soul-and-the-privacy-boundary}
+
+**Work Circle** 是账号跟踪的客户（私聊）与项目群的白名单。每个条目包含显示名称、公司、阶段、置顶备注和可选的下次跟进。可以从聊天头部或 Context 侧边栏加入或移出聊天，也可以打开 **工作台 → 客户与项目** 按阶段或待跟进筛选，并使用 **编辑工作圈** 在一次批量请求中添加和移除多个聊天。移出 Work Circle 时会保留你编写的 Soul。
+
+**Contact Soul** 与 **Group Soul** 记录 AI 在聊天中应如何表达：关系定位、态度与风格、你的角色和 AI 写作指引。群聊可以为发言者标注角色和人设备注；如果某位成员同时有一对一的 Contact Soul，它会继承其关系以及态度与风格，并在编辑器中显示为 **继承**。**AI 起草** 会把该聊天最近的消息和当前 Soul 发送给已配置的模型并返回预览。在你选择 **应用草稿** 和 **保存画像** 之前不会保存任何内容。
+
+保存的 Work Circle 和 Soul 上下文会以转义后的 `<soul_context>` 块注入提示词：
+
+- 聊天的 AI Assistant 轮次只会包含该聊天已保存的上下文（如果有）；不会包含其他聊天的上下文。
+- Daily report 提示词会包含报告范围内的上下文；账号级日报会收集摘要中提到的每个聊天的上下文。
+- 群聊补看提示词会包含该聊天的上下文，使决策和请求更侧重决策者、客户联系人和管理者。
+
+账号级 AI 的隐私边界是 `apps.db` 中的工作台数据表。`__workplace__` 作用域用于标记独立的工作台条目和全局 Copilot 会话；为它构建的 `<workplace_knowledge>` 块只读取当前账号的 Work Circle、Soul、Todo、Files、Links、Notes 和日报记录。它绝不会读取原始聊天记录，包括 Work Circle 之外的聊天。Notes、文件与链接会优先匹配问题中的关键词，其次选择最近的条目；每个部分都有上限，整个块控制在 12,000 字符以内，并转义尖括号，内容被截断时会添加截断标记。
+
+## 今日驾驶舱与全局 AI Copilot \{#today-cockpit-and-global-ai-copilot}
+
+**工作台 → 今日** 展示来自 `GET /v1/apps/assistant/today-summary` 的账号快照：到期和逾期的待办（以及高优先级的无日期待办）、到期的 Work Circle 跟进及 Work Circle 总数、最近的文件、未读链接、今天的总日报，以及今天日报缺失时的昨日日报。客户端会传入本地日历日和时区偏移，使到期日期遵循设备所在日期。**询问工作台总助理** 会把问题暂存到工作台 **Copilot** 应用中，该应用使用 `__workplace__` 作用域和上述工作台知识块。聊天自身的 AI Assistant 保留单会话上下文，最多接受 16,000 个提示词字符和 80 条上下文消息。
+
+## 日报计划与补看 \{#daily-report-schedule-and-catch-up}
+
+Daily report 侧边栏通过 `GET` 和 `PATCH /v1/apps/report/schedule` 保存按账号的计划。自动日报默认关闭，时间为 `18:30`，并开启 **仅限工作圈聊天**。账号连接后，应用会检查一次，之后每分钟检查：已启用的计划会在设定时间之后生成当天的全部聊天日报；如果昨天还没有全部聊天日报，则会补生成错过的日期。开启 **仅限工作圈聊天** 时，空的 Work Circle 会被跳过，也不会收集其他聊天。每天的标记只会在日报生成后保存，因此运行失败或结果为空时会在下次检查继续重试。
+
+**AI 补看** 会显示在群聊或任何有 20 条及以上未读消息的聊天的消息列表上方。它会从该聊天发送最多 200 条最近的消息（每条截断到 2,000 字符）到 `POST /v1/apps/report/catch-up`，并返回摘要，以及提及与待办、决定、文件与链接和可添加到 Todo 的建议待办。模型以 JSON 回答；纯文本回答仍会作为摘要显示。
+
+## 消息推送规则 \{#message-push-rules}
+
+桌面的 **设置 → 消息推送** 标签页通过 `/v1/apps/push-rules` 管理可视化路由规则。规则可以选择作用范围（默认为 Work Circle 聊天、指定会话 ID 或全部聊天）和触发条件：关键词、@提到你或所有人、文件、链接，或不设置触发条件以转发范围内每条入站消息。发出的、已撤回的和系统消息永远不会匹配。每条规则的目标可以是飞书交互卡片、钉钉或企业微信 Markdown 消息，或通用 JSON 载荷，并提供测试卡片和最近投递日志。
+
+- **Webhook 校验：** URL 必须使用 HTTP 或 HTTPS，且不能包含内嵌凭据、片段或控制字符。环回地址和 `localhost` 主机都会被拒绝，元数据主机以及私有、链路本地、未指定、组播、广播或文档用途的 IP 字面量也会被拒绝。服务的 HTTP 客户端不会跟随重定向，并在 5 秒后超时。
+- **保存的密钥：** Webhook 地址使用 apps 服务主密钥加密；没有主密钥时，保存规则会按失败关闭处理，而不会以明文存储。规则视图只返回脱敏提示，投递错误会移除 URL。
+- **幂等投递：** 在发送前会先在 `push_deliveries` 中认领规则与消息对，因此重复或并发的投递请求最多只会发送一张卡片。失败的投递可以由后续请求重新认领并重试。
+- **桌面端转发：** 每条新的实时入站消息还会在后台转发到 `/v1/apps/push-rules/deliver`，独立于单地址的 **消息 Webhook** 设置，并且不会阻塞通知。
+
+## OmniSearch 工作台范围 \{#omnisearch-workplace-scope}
+
+应用的 Command/Ctrl+K 搜索栏提供 **工作台** 范围。它会并行查询 apps 服务，获取当前账号的 Work Circle 条目、待办、文件、链接和笔记，然后打开对应的工作台应用或跳转到来源消息。如果来源对应的应用缺失或不可用，它不会贡献匹配项，也不会让搜索失败；**全部** 会在其他本地分区之后包含工作台分区。
+
 ## 服务端点 \{#service-endpoints}
 
 | 路由 | 用途 |
 | --- | --- |
 | `GET /v1/health` | 健康检查（始终免 bearer token 校验） |
 | `GET /v1/apps` | 返回已注册应用模块的清单（`id`、`name`、`version`） |
-| `/v1/apps/{app_id}/...` | 各应用模块自有的 REST 路由（`assistant`、`report`、`todo`、`files`、`links`、`notes`、`llm`） |
+| `/v1/apps/{app_id}/...` | 各应用模块自有的 REST 路由（`assistant`、`context`、`report`、`todo`、`files`、`links`、`notes`、`push-rules`、`llm`） |
+| `GET /v1/apps/assistant/today-summary` | 一次请求获取账号的工作台今日快照 |
+| `/v1/apps/context/...` | Work Circle、Soul、按会话总览与到期跟进 |
+| `GET`/`PATCH /v1/apps/report/schedule`, `POST /v1/apps/report/catch-up` | 自动日报计划与未读消息补看 |
+| `/v1/apps/push-rules/...` | 路由规则、测试卡片、投递日志与实时消息投递 |
 | `/v1/apps/indexer/...` | 共享的聊天文件与链接索引写入，以及每会话回填游标 |
 
 ## UI 挂载点 \{#ui-surfaces}
@@ -120,6 +165,6 @@ AI Assistant、Daily report 与 Links 摘要共享同一个由 `llm` 应用支�
 
 1. **聊天头部应用菜单与右侧第四栏面板：** 点击聊天窗口头部的应用宫格图标展开下拉菜单，选中应用后在聊天窗口右侧并列打开通高面板，并自动绑定当前会话作用域。侧边面板接收 `AppPanelProps` 与可选的聊天桥接上下文，其中包含连接、最近消息、草稿插入、消息跳转与日报摘要收集能力。
 2. **消息菜单扩展动作（`messageAction` 或 `messageActions`）：** 应用可声明一条或多条消息操作，`MessageActions` 会自动将其渲染到匹配消息的「三个点」菜单中（例如 **Add to Todo** 与 **Save to Notes**）。
-3. **工作台（`/{server}/{account}/workplace`）：** 左侧导航栏**朋友圈**下方的入口打开工作台首页及子应用路由（`/{server}/{account}/workplace/{app}`），用于展示跨全部会话的账号级视图。应用通过设置 `workplaceEnabled` 并提供 `WorkplaceView` 加入；工作台首页会自动从 `APP_REGISTRY` 发现它，无需硬编码应用列表。
+3. **工作台（`/{server}/{account}/workplace`）：** 左侧导航栏**朋友圈**下方的入口打开工作台首页（**今日**）及子应用路由（`/{server}/{account}/workplace/{app}`），用于展示跨全部会话的账号级视图。应用通过设置 `workplaceEnabled` 并提供 `WorkplaceView` 加入，然后将自己的 ID 添加到 `workplace-workspace.tsx` 中的 `WORKPLACE_NAVIGATION`，以确定它排在今日之后的显示顺序；导航按该顺序列出 `APP_REGISTRY` 中已启用的应用，未知或已禁用的应用路由会回退到 **今日**。
 
 接下来可阅读 [应用开发](/zh-cn/apps/develop/)，以 Todo、Files、Links 与 Notes 为参考新增一款应用。

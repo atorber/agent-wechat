@@ -1,7 +1,7 @@
 ---
 title: 查找并管理联系人
 description: 在微信中查找用户，发送和通过好友申请，重命名联系人，并设置隐私选项。
-sourceHash: "c9dc6ca435ce"
+sourceHash: "5d8e22d6d0f5"
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -303,6 +303,12 @@ PATCH /v1/accounts/ACCOUNT_ID/contacts/CONTACT_ID     { "labelIds": [7, 9], "exp
 ## 个人信息 \{#profile-details}
 
 每位联系人还带有其微信个人信息中显示的详情：`gender`（性别）、`region`（地区：微信发送的国家代码、省和市）、`signature`（个性签名）、`source`（你添加对方的途径）和 `addedAt`（添加时间）。对方未设置的详情为 `null`。`wx contacts get CONTACT_ID` 会显示这些内容。升级后，待账号同步追上进度，旧版本保存的好友会分批获取其详情。
+
+## Work Circle 与 Contact Soul \{#work-circle-and-contact-soul}
+
+从聊天头部打开 **上下文** 侧边栏，即可将客户作为重点联系人进行跟进。在聊天头部或侧边栏中选择 **加入**，然后设置公司、阶段（接触中、报价中、签约中、交付中或跟进中）、置顶备注和下次跟进时间；移出 Work Circle 时会保留你已经填写的内容。在 **工作台 → 客户与项目** 中，可以使用 **编辑工作圈** 批量添加或移除多个聊天、按阶段或待跟进筛选，以及从卡片打开聊天。
+
+**Contact Soul** 记录你与这个人的关系，以及 AI 应该以什么方式与他们沟通。你可以自行填写，也可以选择 **AI 起草**，根据最近的聊天和当前 Soul 生成预览；在依次选择 **应用草稿** 和 **保存画像** 之前，不会保存任何内容。聊天的 AI Assistant 轮次会包含其已保存的 Work Circle 和 Soul 上下文，其他聊天看不到这些内容。当下次跟进时间到达时，桌面应用会为该跟进日期显示一次系统通知，修改时间会再次提醒。
 
 ## 隐私 \{#privacy}
 

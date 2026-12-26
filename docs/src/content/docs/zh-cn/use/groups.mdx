@@ -1,7 +1,7 @@
 ---
 title: 管理群聊
 description: 读取和刷新群聊，修改群名称、成员和通知设置，以及 @ 提醒群成员。
-sourceHash: "8088a2e1b9a3"
+sourceHash: "0d7828f6b9aa"
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -187,6 +187,12 @@ wx groups pins remove '123456@chatroom' PIN_ID
 ### 消息免打扰 \{#notifications}
 
 使用 `wx chats mute` 和 `wx chats unmute` 设置或取消群聊的消息免打扰。这两个命令只是设置一个值，因此不接受幂等键；如需重试，请再次运行该命令。通过 HTTP 时，发送 `PUT /accounts/$ACCOUNT/threads/GROUP_ID/notifications`，请求体为 `{"muted": true}` 或 `{"muted": false}`。
+
+## Work Circle、Group Soul 与补看 \{#work-circle-group-soul-and-catch-up}
+
+对于项目群聊，打开 **上下文** 侧边栏，在聊天头部或侧边栏中选择 **加入**，然后设置该群在 Work Circle 中的公司、阶段、置顶备注和下次跟进。**Group Soul** 记录群聊的关系定位、沟通风格、你的角色和 AI 写作指引。在 **群成员** 下为群里的发言者添加角色标签和画像备注；如果某位成员同时有一对一的 Contact Soul，它会继承该成员的关系与风格，并显示为 **继承**。**AI 起草** 会根据最近的消息生成建议预览，在你选择 **应用草稿** 和 **保存画像** 之前不会写入任何内容。**工作台 → 客户与项目** 可批量编辑 Work Circle 群聊，并列出到期的跟进。
+
+在消息较多的群聊中，消息列表上方的 **AI 补看** 横幅会把该聊天最近的消息汇总为摘要、提及与待办、决定、文件与链接，以及可一键添加到 Todo 的建议待办。如果该群保存了 Group Soul，补看会使用它。
 
 ## 提醒群成员 \{#mention-group-members}
 

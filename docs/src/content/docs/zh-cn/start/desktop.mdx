@@ -1,7 +1,7 @@
 ---
 title: 桌面应用
 description: 下载桌面应用，扫描二维码登录，并发送第一条消息。
-sourceHash: "7bb2f3e2836e"
+sourceHash: "1c02a184370f"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -37,10 +37,13 @@ import { Aside } from '@astrojs/starlight/components';
 应用的 **设置** 中还有 **安装 wx**，以及 **为其他设备开启 HTTPS 访问**，可让其他机器访问此 Hub（参见[从其他机器访问](/start/remote/)）。
 
 消息通知和通知声音可在[设置](/use/settings/#notifications)中调整。
+AI Assistant、Daily report 和 Links 的 AI 摘要都在 **设置 → AI 模型** 中配置（参见 [AI 模型](/use/settings/#ai-models)）；AI Assistant 和 Daily report 还可以使用基于本地 `dsh` 的高级 Agent 模式。
 
 ## 消息 Webhook \{#message-webhook}
 
 在 **设置 → 桌面设置** 中先保存 `http://` 或 `https://` 地址，再打开 **消息 Webhook**。AgentWechat 运行期间，每条新的实时入站消息都会以 JSON（`type: "message.committed"` 加上消息正文）POST 到该地址。投递失败会短暂重试，并在设置中显示状态。该功能与系统通知互相独立，即使关闭通知也仍然有效。详见[设置](/use/settings/#message-webhook)。
+
+**设置 → 消息推送** 还提供可视化路由规则，可将匹配的入站消息转发到飞书、钉钉、企业微信或通用 JSON Webhook。参见[消息推送规则](/use/settings/#message-push-rules)。
 
 
 <Aside title="注意事项">
@@ -48,6 +51,8 @@ import { Aside } from '@astrojs/starlight/components';
 - 如果应用打开期间本地 Hub 停止或崩溃，它会保持停止，而不会静默重启。选择 **此设备** 时，聊天界面会显示 **故障排查** 链接；**设置 → 故障排查** 会显示它的状态，并可让你启动、重启或停止它。
 - 如果其他 Hub（例如通过 `wx daemon install` 安装的）已占用端口 6174，应用不会去动它。你可以换一个端口，或改为连接那个 Hub。
 - 退出应用不会退出微信登录，也不会删除 Profile。
-- Linux 桌面需要已解锁的 Secret Service 密钥环。
+- 默认情况下，工作台应用运行在内置的本地 apps 服务上，其数据保存在 `<app_local_data_dir>/apps`。AI 提供方密钥使用保存在系统密钥环中的主密钥加密；如果密钥环被锁定或不可用，保存或使用密钥会失败，直到你解锁密钥环并重启应用。
+- Todo 和 Work Circle 跟进提醒每 30 秒检查一次，前提是桌面应用正在运行、通知已开启且 apps 服务处于活动状态（打开任意工作台或侧边栏应用，或打开 **设置 → AI 模型**，都会启动该服务）。每个到期的提醒会显示一次系统通知，且不会重复显示；应用关闭期间到期的提醒会在之后的检查中显示。
+- Linux 桌面需要已解锁的 Secret Service 密钥环，供 Hub 和 AI 主密钥使用。
 - 单独安装的 CLI 无法读取桌面应用的密钥环。请在 **设置 → 访问密钥** 中创建受限访问密钥，或在需要所有者令牌时使用其中的 **所有者访问密钥 → 导出 CLI 密钥**（`wx tokens create` 需要所有者令牌）。
 </Aside>

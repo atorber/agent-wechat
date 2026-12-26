@@ -1,7 +1,7 @@
 ---
 title: 阅读与关注聊天
 description: 列出和搜索聊天与消息，阅读分享的文章，查找小程序，置顶和折叠聊天，关注新消息的到达，将聊天标记为已读，阅读和整理收藏，以及阅读朋友圈及其通知。
-sourceHash: "1020ccbb6a2d"
+sourceHash: "59c8bfe132dd"
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -67,7 +67,7 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 <Tabs syncKey="client">
 <TabItem label="App">
 
-按 Command/Ctrl+K 搜索已保存的好友、群聊、消息、收藏、朋友圈、已关注的公众号和已保存的文章，也可以将搜索栏缩小到某一个范围。已保存的文章会在内置阅读器中打开。输入的内容只会搜索你的 Hub 上已保存的数据；若要在微信中按准确的微信号查找，请在**在微信上**下选择**查找联系人**或**查找公众号**。
+按 Command/Ctrl+K 搜索已保存的好友、群聊、消息、收藏、朋友圈、已关注的公众号和已保存的文章，也可以将搜索栏缩小到某一个范围。**工作台**范围会从 apps 服务搜索当前账号的 Work Circle 条目、待办、文件、链接和笔记；选择结果会打开对应的工作台应用，或跳转到来源消息。已保存的文章会在内置阅读器中打开。输入的内容只会搜索你的 Hub 上已保存的数据；若要在微信中按准确的微信号查找，请在**在微信上**下选择**查找联系人**或**查找公众号**。
 
 </TabItem>
 <TabItem label="CLI">
@@ -96,6 +96,10 @@ curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/threads/CHAT_ID/me
 </Tabs>
 
 搜索不区分大小写，也不区分全角和半角的英文字符，且每个词都必须匹配。因此搜索 `invoice march` 会找到同时包含这两个词的消息。消息搜索会从最新的消息开始，按固定大小的窗口逐段扫描。当返回 `nextCursor`（`scanComplete: false`）时，请使用相同的搜索条件传入它，以继续扫描更早的历史记录，即使当前窗口没有匹配的消息也是如此。
+
+## 补看未读消息 \{#catch-up-on-unread-messages}
+
+在群聊或任何有 20 条及以上未读消息的聊天中，应用会在消息列表上方显示 **AI 补看** 横幅。选择 **AI 补看** 后，应用会将该聊天最近的消息汇总为简短摘要，以及提及与待办、决定、文件与链接和建议待办；每条建议待办都可以一键添加到该聊天的 Todo 列表。**关闭** 会隐藏该聊天的横幅。如有保存，补看会使用该聊天的 Contact Soul 或 Group Soul，并沿用与 AI Assistant 和 Daily report 相同的模型设置。
 
 ## 阅读分享的文章 \{#read-a-shared-article}
 
