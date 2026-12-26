@@ -90,7 +90,7 @@
   cursor: pointer;
 }
 
-.report-link-btn:hover {
+.report-link-btn:hover:not(:disabled) {
   text-decoration: underline;
 }
 
@@ -239,7 +239,7 @@
   cursor: pointer;
 }
 
-.workplace-report-row:hover {
+.workplace-report-row:hover:not(:disabled) {
   border-color: var(--muted);
 }
 
@@ -427,4 +427,71 @@
 .report-todo-add.added {
   border-color: var(--line);
   color: var(--muted);
+}
+
+.report-setup-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, var(--line));
+  background: color-mix(in srgb, var(--ink) 4%, var(--canvas));
+  color: var(--ink);
+}
+
+.report-setup-notice-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--accent-soft, color-mix(in srgb, var(--ink) 8%, transparent));
+  color: var(--accent-ink, var(--ink));
+}
+
+.report-setup-notice-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.report-setup-notice-body strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.report-setup-notice-body small {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.report-setup-cta {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--accent-ink, var(--ink));
+}
+
+.dark .report-setup-notice {
+  background: color-mix(in srgb, #ffffff 6%, var(--canvas));
+  border-color: color-mix(in srgb, #ffffff 12%, var(--line));
+  color: var(--ink);
+}
+
+.dark .report-setup-notice-body small {
+  color: var(--muted);
+}
+
+.dark .report-setup-cta {
+  color: var(--accent-ink, var(--ink));
+}
+
+.dark .report-setup-cta:hover:not(:disabled) {
+  background: var(--surface);
 }

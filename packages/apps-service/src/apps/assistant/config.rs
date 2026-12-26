@@ -394,11 +394,10 @@ pub fn parse_cordis_patch_yaml(content: &str) -> ExtractedDshCatalog {
     }
 }
 
-pub fn extract_cordis_llm_patch(
-    dsh_home: &Path,
-    out_patch_path: &Path,
-) -> Result<ExtractedDshCatalog> {
-    let source = ["web", "desktop", "sdk"]
+/// The DSH profile patch the service reads, choosing the same profiles in the
+/// same order as [`extract_cordis_llm_patch`].
+fn find_profile_patch(dsh_home: &Path) -> Option<PathBuf> {
+    ["web", "desktop", "sdk"]
         .iter()
         .map(|profile| {
             dsh_home
@@ -406,7 +405,24 @@ pub fn extract_cordis_llm_patch(
                 .join(profile)
                 .join("cordis.patch.yml")
         })
-        .find(|path| path.is_file());
+        .find(|path| path.is_file())
+}
+
+/// Whether a usable local `dsh`: a detected executable and a saved DSH profile
+/// are both present, so an engine turn could actually start.
+pub fn has_usable_dsh(
+    options: &AssistantRuntimeOptions,
+    saved_dsh_path: Option<&str>,
+    dsh_home: &Path,
+) -> bool {
+    discover_dsh_binary(saved_dsh_path, options).is_some() && find_profile_patch(dsh_home).is_some()
+}
+
+pub fn extract_cordis_llm_patch(
+    dsh_home: &Path,
+    out_patch_path: &Path,
+) -> Result<ExtractedDshCatalog> {
+    let source = find_profile_patch(dsh_home);
 
     let content = match source {
         Some(path) => fs::read_to_string(&path)

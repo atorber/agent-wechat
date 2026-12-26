@@ -1,6 +1,9 @@
 pub mod app;
 pub mod auth;
 pub mod cors;
+pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod indexer;
+pub mod llm;
 pub mod scope;

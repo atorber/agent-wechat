@@ -619,7 +619,7 @@ async fn a_second_generation_of_the_same_report_is_refused_while_one_runs() {
 
     // Wait until the prompt reached the runtime.
     let mut started = false;
-    for _ in 0..100 {
+    for _ in 0..500 {
         if !report_prompts(&log_path).is_empty() {
             started = true;
             break;

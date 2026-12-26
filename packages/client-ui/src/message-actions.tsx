@@ -32,6 +32,7 @@ import { MessageMenu } from "./message-menu.tsx";
 import { waitStickerJob } from "./stickers.tsx";
 import { useApps } from "./apps/apps-context.ts";
 import { APP_REGISTRY } from "./apps/registry.ts";
+import { getAppMessageActions } from "./apps/types.ts";
 
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_READING_SNAPSHOT = () => EMPTY_READING_ENTRY;
@@ -58,7 +59,13 @@ export function MessageActions({ message, connection }: { message: NativeMessage
   const forwardable = !!forward?.enabled && canForwardMessage(message);
   const selectable = !!forward && (forward.enabled || forward.downloadEnabled || !!forward.recallEnabled) && forward.canSelect(message);
   const favoritable = isFavoritableMessage(message);
-  const appActions = apps?.scope ? APP_REGISTRY.filter((app) => app.messageAction?.canApply(message)) : [];
+  const appActions = apps?.scope
+    ? APP_REGISTRY.flatMap((app) =>
+        getAppMessageActions(app)
+          .filter((action) => action.canApply(message))
+          .map((action) => ({ app, action })),
+      )
+    : [];
   const remindable = Boolean(reminderActions && connection.messageReminders && canRemindMessage(message));
   const momentShare = momentComposer ? prefillFromMessage(message) : null;
   const activeTranslation = effectiveTranslation(message, readingEntry);
@@ -248,13 +255,12 @@ export function MessageActions({ message, connection }: { message: NativeMessage
                   </button>
                 )}
                 {apps?.scope &&
-                  appActions.map((app) => {
-                    const action = app.messageAction;
+                  appActions.map(({ app, action }) => {
                     const scope = apps.scope;
-                    if (!action || !scope) return null;
+                    if (!scope) return null;
                     return (
                       <button
-                        key={`app-action-${action.id}`}
+                        key={`app-action-${app.id}-${action.id}`}
                         type="button"
                         role="menuitem"
                         onClick={() => {

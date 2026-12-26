@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod apps_archive;
 mod apps_service;
 mod call_notifications;
 mod calls;
@@ -14,6 +15,7 @@ mod macos_notifications;
 mod media_stream;
 mod notification_sound;
 mod notifications;
+mod todo_reminders;
 mod transport;
 mod updates;
 mod webhooks;
@@ -306,7 +308,11 @@ impl Desktop {
     ) -> Self {
         let notifications = notifications::Notifications::from_config(&config);
         let apps_data = data.parent().unwrap_or(&data).join("apps");
-        let apps_service = apps_service::AppsServiceManager::new(apps_data, binaries.clone());
+        let apps_service = apps_service::AppsServiceManager::new(
+            apps_data,
+            binaries.clone(),
+            config.installation_id.clone(),
+        );
         Self(Arc::new(DesktopState {
             app,
             inner: Mutex::new(Inner {
@@ -1532,6 +1538,7 @@ fn main() {
             notifications::start(app.handle().clone())?;
             webhooks::start(app.handle().clone());
             updates::start(app.handle().clone());
+            todo_reminders::start(app.handle().clone());
             let show = tauri::menu::MenuItem::with_id(
                 app,
                 MENU_SHOW,
@@ -1654,7 +1661,10 @@ fn main() {
             transport::http_cancel,
             apps_service::apps_service_request,
             apps_service::apps_service_config,
-            apps_service::apps_service_set_remote
+            apps_service::apps_service_set_remote,
+            apps_archive::apps_archive_file,
+            apps_archive::apps_archive_download,
+            apps_archive::apps_reveal_archived_file
         ])
         .build(tauri::generate_context!())
         .expect("Cannot initialize AgentWechat")
@@ -1672,6 +1682,7 @@ fn main() {
             tauri::RunEvent::Exit => {
                 let desktop = app.state::<Desktop>();
                 desktop.calls.cancel_now();
+                todo_reminders::cancel_now();
                 desktop.apps_service.stop_now();
                 desktop.stop_hub_now();
             }

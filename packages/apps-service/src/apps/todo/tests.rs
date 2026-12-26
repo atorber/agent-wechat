@@ -226,3 +226,238 @@ async fn list_items_without_thread_returns_all_threads_for_account() {
     assert_eq!(items.len(), 2);
     assert!(items.iter().all(|item| item["accountId"] == "acc-1"));
 }
+
+const V1_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS todo_items (
+  id                 TEXT PRIMARY KEY,
+  server_id          TEXT NOT NULL DEFAULT '',
+  account_id         TEXT NOT NULL,
+  thread_id          TEXT NOT NULL,
+  text               TEXT NOT NULL,
+  completed          INTEGER NOT NULL DEFAULT 0,
+  source_message_id  TEXT,
+  source_sender_name TEXT,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_todo_items_scope_created
+  ON todo_items (server_id, account_id, thread_id, created_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_todo_items_source_message
+  ON todo_items (server_id, account_id, thread_id, source_message_id)
+  WHERE source_message_id IS NOT NULL;
+"#;
+
+#[tokio::test]
+async fn v1_database_upgrades_to_v2_preserving_rows() {
+    let db = DbPool::open_in_memory().unwrap();
+    // Simulate a database already on migration v1: create the v1 schema,
+    // record v1 as applied, and insert a legacy row.
+    db.run(|conn| {
+        conn.execute_batch(V1_SQL)?;
+        conn.execute(
+            "INSERT INTO app_migrations (app_id, version, applied_at) VALUES ('todo', 1, 0)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO todo_items \
+             (id, server_id, account_id, thread_id, text, completed, \
+              source_message_id, source_sender_name, created_at, updated_at) \
+             VALUES ('old-1', 'srv-1', 'acc-1', 't1', 'Legacy row', 0, NULL, NULL, 1, 2)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Building the router applies migration v2 on top.
+    let app = build_router(db, None, None).unwrap();
+
+    let (status, list) = send(
+        &app,
+        Method::GET,
+        "/v1/apps/todo/items?serverId=srv-1&accountId=acc-1&threadId=t1",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "old-1");
+    assert_eq!(items[0]["text"], "Legacy row");
+    assert_eq!(items[0]["completed"], false);
+    assert_eq!(items[0]["priority"], "normal");
+    assert_eq!(items[0].get("dueAt"), None);
+    assert_eq!(items[0].get("remindAt"), None);
+}
+
+#[tokio::test]
+async fn todo_due_remind_priority_and_clearing() {
+    let db = DbPool::open_in_memory().unwrap();
+    let app = build_router(db, None, None).unwrap();
+
+    let (_, created) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/todo/items",
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "t1",
+            "text": "Ship it",
+            "priority": "high",
+            "dueAt": 1000,
+            "remindAt": 900
+        })),
+    )
+    .await;
+    let id = created["item"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["item"]["priority"], "high");
+    assert_eq!(created["item"]["dueAt"], 1000);
+    assert_eq!(created["item"]["remindAt"], 900);
+    assert_eq!(created["item"].get("remindedAt"), None);
+
+    // An explicit null clears the due date; omitting remindAt leaves it intact.
+    let (_, updated) = send(
+        &app,
+        Method::PATCH,
+        &format!("/v1/apps/todo/items/{id}"),
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "t1",
+            "dueAt": null
+        })),
+    )
+    .await;
+    assert_eq!(updated["item"].get("dueAt"), None);
+    assert_eq!(updated["item"]["remindAt"], 900);
+
+    // Change the priority.
+    let (_, updated) = send(
+        &app,
+        Method::PATCH,
+        &format!("/v1/apps/todo/items/{id}"),
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "t1",
+            "priority": "low"
+        })),
+    )
+    .await;
+    assert_eq!(updated["item"]["priority"], "low");
+}
+
+#[tokio::test]
+async fn due_reminders_ack_and_rearm() {
+    let db = DbPool::open_in_memory().unwrap();
+    let app = build_router(db, None, None).unwrap();
+
+    let (_, due) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/todo/items",
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "t1",
+            "text": "Remind me",
+            "remindAt": 100
+        })),
+    )
+    .await;
+    let due_id = due["item"]["id"].as_str().unwrap().to_string();
+    let (_, _) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/todo/items",
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "t1",
+            "text": "No reminder"
+        })),
+    )
+    .await;
+
+    // Nothing is due before its remindAt.
+    let (_, before) = send(
+        &app,
+        Method::GET,
+        "/v1/apps/todo/due-reminders?now=50",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(before["items"].as_array().unwrap().len(), 0);
+
+    // Due at its remindAt (inclusive).
+    let (_, due_list) = send(
+        &app,
+        Method::GET,
+        "/v1/apps/todo/due-reminders?now=100",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(due_list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(due_list["items"][0]["id"], due_id);
+
+    // Acknowledging it stops it from being delivered again.
+    let (status, ack) = send(
+        &app,
+        Method::POST,
+        &format!(
+            "/v1/apps/todo/items/{due_id}/ack-reminder?serverId=srv-1&accountId=acc-1&threadId=t1"
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ack["acknowledged"], true);
+
+    let (_, after) = send(
+        &app,
+        Method::GET,
+        "/v1/apps/todo/due-reminders?now=200",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(after["items"].as_array().unwrap().len(), 0);
+
+    // Editing remindAt re-arms the reminder.
+    let (_, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/v1/apps/todo/items/{due_id}"),
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "threadId": "t1",
+            "remindAt": 150
+        })),
+    )
+    .await;
+    let (_, rearmed) = send(
+        &app,
+        Method::GET,
+        "/v1/apps/todo/due-reminders?now=200",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(rearmed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rearmed["items"][0]["id"], due_id);
+}

@@ -1,0 +1,41 @@
+.workplace-todo-due {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+  color: var(--accent-ink, var(--ink));
+}
+
+.workplace-todo-due.overdue {
+  background: var(--danger-soft, rgba(217, 48, 37, 0.12));
+  border-color: var(--danger, #d93025);
+  color: var(--danger, #d93025);
+}
+
+.workplace-todo-priority {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.workplace-todo-priority.p-high {
+  background: var(--danger-soft, rgba(217, 48, 37, 0.12));
+  color: var(--danger, #d93025);
+}
+
+.workplace-todo-priority.p-low {
+  background: var(--canvas);
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+
+.dark .workplace-todo-priority.p-low {
+  background: var(--surface, #1e1e1e);
+}

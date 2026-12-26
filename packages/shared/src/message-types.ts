@@ -68,6 +68,25 @@ export function isPatMessage(message: Pick<NativeMessage, "type" | "appMessageTy
   return message.type === WECHAT_MESSAGE_TYPE.APP && message.appMessageType === WECHAT_APP_SUBTYPE.PAT;
 }
 
+/** Whether a stored message is a non-recalled file attachment (type 49, subtype 6 or 130). */
+export function isFileMessage(message: Pick<NativeMessage, "type" | "appMessageType" | "recall">): boolean {
+  if (message.recall) return false;
+  return (
+    message.type === WECHAT_MESSAGE_TYPE.APP &&
+    (message.appMessageType === WECHAT_APP_SUBTYPE.FILE || message.appMessageType === WECHAT_APP_SUBTYPE.FILE_VARIANT)
+  );
+}
+
+/** Whether a stored message is a non-recalled shared link or video-link card. */
+export function isLinkCardMessage(message: Pick<NativeMessage, "type" | "appMessageType" | "link" | "recall">): boolean {
+  if (message.recall) return false;
+  return (
+    (message.type === WECHAT_MESSAGE_TYPE.APP &&
+      (message.appMessageType === WECHAT_APP_SUBTYPE.LINK || message.appMessageType === WECHAT_APP_SUBTYPE.VIDEO_LINK)) ||
+    Boolean(message.link)
+  );
+}
+
 /** Whether a WeChat message type code represents a system notice (`>= 10000`). */
 export function isSystemMessageType(type: number): boolean {
   return type >= WECHAT_MESSAGE_TYPE.SYSTEM_MIN;

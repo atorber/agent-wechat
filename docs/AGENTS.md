@@ -37,7 +37,7 @@ Find the page that owns the topic and add to it.
 | Contacts, friend requests, privacy | `use/contacts` |
 | Groups, members, mentions | `use/groups` |
 | Voice and video calls from the CLI or app | `use/calls` |
-| Language, notifications, automatic downloads | `use/settings` |
+| Language, notifications, automatic downloads, AI models | `use/settings` |
 | Backups, upgrades, sign out or remove a profile, tokens, data location | `use/maintain` |
 | Upgrading from the old container | `use/migrate` |
 | Something doesn't work | `use/troubleshooting` |

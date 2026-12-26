@@ -149,6 +149,133 @@ test("assistantStore stages quote via messageAction, creates session, sends prom
   assert.equal(assistantStore.forScope(assistantStore.snapshot(), otherScope).events.length, 0);
 });
 
+test("AssistantTimeline shows a friendly setup CTA for BYOK unconfigured and keeps existing history visible", () => {
+  const scope = { serverId: "srv-2", accountId: "acc-2", threadId: "chat-2" };
+  const client = createFakeClient(() => ({}));
+  const runtime = {
+    availability: "unconfigured",
+    engine: "byok",
+    dshHome: "/tmp/.dsh",
+    workspaceDir: "/tmp/ws",
+    provider: "",
+    model: "",
+    providers: [],
+    runtimeActive: false,
+    settings: {},
+  };
+  const emptyHtml = renderToStaticMarkup(
+    createElement(AssistantTimeline, {
+      scope,
+      client,
+      conversationTitle: "Project Room",
+      events: [],
+      running: false,
+      loading: false,
+      runtime,
+      resolvingRequestIds: [],
+      onQuickPrompt: () => {},
+      onRetryStatus: () => {},
+    }),
+  );
+  assert.match(emptyHtml, /Set up AI models to use the assistant/);
+  assert.match(emptyHtml, /Open Settings/);
+  assert.match(emptyHtml, /assistant-setup-empty/);
+  assert.doesNotMatch(emptyHtml, /DSH runtime unavailable/);
+  assert.doesNotMatch(emptyHtml, /Install @deepseek-ai\/dsh/);
+
+  const historyHtml = renderToStaticMarkup(
+    createElement(AssistantTimeline, {
+      scope,
+      client,
+      conversationTitle: "Project Room",
+      events: [
+        {
+          sessionId: "sess-9",
+          seq: 1,
+          kind: "user_message",
+          payload: { text: "Summarize yesterday" },
+          createdAt: 1,
+        },
+        {
+          sessionId: "sess-9",
+          seq: 2,
+          kind: "assistant_message",
+          payload: { text: "Yesterday shipped the settings tab." },
+          createdAt: 2,
+        },
+      ],
+      running: false,
+      loading: false,
+      runtime,
+      resolvingRequestIds: [],
+      onQuickPrompt: () => {},
+      onRetryStatus: () => {},
+    }),
+  );
+  assert.match(historyHtml, /Yesterday shipped the settings tab\./);
+  assert.match(historyHtml, /assistant-setup-banner/);
+  assert.match(historyHtml, /Open Settings/);
+  assert.doesNotMatch(historyHtml, /DSH runtime unavailable/);
+});
+
+test("AssistantTimeline renders a ready BYOK state and the panel exposes provider/model controls", () => {
+  const scope = { serverId: "srv-2", accountId: "acc-2", threadId: "chat-2" };
+  const client = createFakeClient(() => ({}));
+  const provider = { id: "p1", displayName: "DeepSeek", models: ["deepseek-chat", "deepseek-reasoner"] };
+  const runtime = {
+    availability: "ready",
+    engine: "byok",
+    dshHome: "/tmp/.dsh",
+    workspaceDir: "/tmp/ws",
+    provider: "p1",
+    model: "deepseek-chat",
+    providers: [provider],
+    runtimeActive: false,
+    settings: {},
+  };
+  const emptyHtml = renderToStaticMarkup(
+    createElement(AssistantTimeline, {
+      scope,
+      client,
+      conversationTitle: "Project Room",
+      events: [],
+      running: false,
+      loading: false,
+      runtime,
+      resolvingRequestIds: [],
+      onQuickPrompt: () => {},
+      onRetryStatus: () => {},
+    }),
+  );
+  assert.match(emptyHtml, /AI Assistant/);
+  assert.doesNotMatch(emptyHtml, /assistant-setup-empty/);
+  assert.doesNotMatch(emptyHtml, /Set up AI models/);
+
+  const chatBridge = { isGroup: true, getRecentMessages: () => [], insertDraft: () => {} };
+  const promptHtml = renderToStaticMarkup(
+    createElement(AssistantTimeline, {
+      scope,
+      client,
+      chatBridge,
+      conversationTitle: "Project Room",
+      events: [],
+      running: false,
+      loading: false,
+      runtime,
+      resolvingRequestIds: [],
+      onQuickPrompt: () => {},
+      onRetryStatus: () => {},
+    }),
+  );
+  assert.match(promptHtml, /Summarize chat/);
+  assert.doesNotMatch(promptHtml, /assistant-setup-empty/);
+
+  const panelSrc = readFileSync(fileURLToPath(new URL("../src/apps/assistant/assistant-panel.tsx", import.meta.url)), "utf8");
+  assert.match(panelSrc, /provider\.displayName.*model/);
+  assert.match(panelSrc, /value=\{selectedModelValue\}/);
+  assert.match(panelSrc, /assistantStore\.updateModel\(client, provider, model\)/);
+});
+
 test("AssistantTimeline renders unavailable state, quick chips, and approval cards safely", () => {
   const scope = { serverId: "srv-1", accountId: "acc-1", threadId: "chat-1" };
   const client = createFakeClient(() => ({}));

@@ -1,6 +1,8 @@
 import type { AppsClient } from "../client.ts";
 import type { AppScope } from "../types.ts";
 
+export type TodoPriority = "low" | "normal" | "high";
+
 export type TodoItem = {
   id: string;
   serverId: string;
@@ -12,6 +14,10 @@ export type TodoItem = {
   sourceSenderName?: string;
   createdAt: number;
   updatedAt: number;
+  dueAt?: number;
+  remindAt?: number;
+  remindedAt?: number;
+  priority: TodoPriority;
 };
 
 export type TodoThreadState = {
@@ -23,6 +29,24 @@ export type TodoThreadState = {
 export type AddTodoResult = {
   item: TodoItem;
   alreadyExists: boolean;
+};
+
+export type AddTodoOptions = {
+  messageId?: string;
+  senderName?: string;
+  dueAt?: number;
+  remindAt?: number;
+  priority?: TodoPriority;
+};
+
+export type TodoPatch = {
+  completed?: boolean;
+  text?: string;
+  /** `null` clears the due date; a number sets it. */
+  dueAt?: number | null;
+  /** `null` clears the reminder; a number sets (and re-arms) it. */
+  remindAt?: number | null;
+  priority?: TodoPriority;
 };
 
 const EMPTY_ITEMS: TodoItem[] = [];
@@ -47,6 +71,43 @@ function scopeQuery(scope: AppScope): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Optimistically applies a patch to a todo, turning null date clears into undefined fields. */
+function applyPatch(item: TodoItem, patch: TodoPatch): TodoItem {
+  const next: TodoItem = { ...item };
+  if (patch.completed !== undefined) next.completed = patch.completed;
+  if (patch.text !== undefined) next.text = patch.text;
+  if (patch.dueAt !== undefined) next.dueAt = patch.dueAt ?? undefined;
+  if (patch.remindAt !== undefined) {
+    next.remindAt = patch.remindAt ?? undefined;
+    next.remindedAt = undefined;
+  }
+  if (patch.priority !== undefined) next.priority = patch.priority;
+  return next;
+}
+
+export type TodoBucket = "today" | "upcoming" | "overdue" | "pending" | "completed";
+
+function startOfDay(ms: number): number {
+  const date = new Date(ms);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+function endOfDayLocal(ms: number): number {
+  const date = new Date(ms);
+  date.setHours(23, 59, 59, 999);
+  return date.getTime();
+}
+
+/** Bucket a todo by its due date relative to `now`. */
+export function classifyTodo(item: TodoItem, now: number): TodoBucket {
+  if (item.completed) return "completed";
+  if (item.dueAt == null) return "pending";
+  if (item.dueAt < startOfDay(now)) return "overdue";
+  if (item.dueAt <= endOfDayLocal(now)) return "today";
+  return "upcoming";
 }
 
 let state: Record<string, TodoThreadState> = {};
@@ -117,16 +178,21 @@ export const todoStore = {
     return work;
   },
 
-  async add(client: AppsClient, scope: AppScope, text: string, source?: { messageId?: string; senderName?: string }): Promise<AddTodoResult> {
+  async add(client: AppsClient, scope: AppScope, text: string, options?: AddTodoOptions): Promise<AddTodoResult> {
     const trimmed = text.trim();
-    const res = await client.request<AddTodoResult>("POST", "/v1/apps/todo/items", {
+    const payload: Record<string, unknown> = {
       serverId: scope.serverId,
       accountId: scope.accountId,
       threadId: scope.threadId,
       text: trimmed,
-      ...(source?.messageId ? { sourceMessageId: source.messageId } : {}),
-      ...(source?.senderName ? { sourceSenderName: source.senderName } : {}),
-    });
+    };
+    if (options?.messageId) payload.sourceMessageId = options.messageId;
+    if (options?.senderName) payload.sourceSenderName = options.senderName;
+    if (options?.dueAt !== undefined) payload.dueAt = options.dueAt;
+    if (options?.remindAt !== undefined) payload.remindAt = options.remindAt;
+    if (options?.priority !== undefined) payload.priority = options.priority;
+
+    const res = await client.request<AddTodoResult>("POST", "/v1/apps/todo/items", payload);
 
     const key = scopeKey(scope);
     const current = state[key] ?? IDLE_STATE;
@@ -137,6 +203,35 @@ export const todoStore = {
       items: exists ? current.items.map((item) => (item.id === res.item.id ? res.item : item)) : [res.item, ...current.items],
     });
     return res;
+  },
+
+  async update(client: AppsClient, scope: AppScope, id: string, patch: TodoPatch): Promise<void> {
+    const key = scopeKey(scope);
+    const prev = state[key] ?? IDLE_STATE;
+    setThreadState(key, {
+      ...prev,
+      error: null,
+      items: prev.items.map((item) => (item.id === id ? applyPatch(item, patch) : item)),
+    });
+    try {
+      const res = await client.request<{ item: TodoItem }>("PATCH", `/v1/apps/todo/items/${encodeURIComponent(id)}`, {
+        serverId: scope.serverId,
+        accountId: scope.accountId,
+        threadId: scope.threadId,
+        ...patch,
+      });
+      const latest = state[key] ?? IDLE_STATE;
+      setThreadState(key, {
+        status: "ready",
+        error: null,
+        items: latest.items.map((item) => (item.id === id ? res.item : item)),
+      });
+    } catch (err) {
+      setThreadState(key, {
+        ...prev,
+        error: errorMessage(err),
+      });
+    }
   },
 
   async toggle(client: AppsClient, scope: AppScope, id: string, nextCompleted: boolean): Promise<void> {

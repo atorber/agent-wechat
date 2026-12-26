@@ -1,16 +1,16 @@
 ---
-title: Change language, notifications and downloads
-description: Set the app language, desktop notifications and the size limit for automatic downloads.
+title: Change settings and AI models
+description: Set the app language, AI model providers, desktop notifications and the size limit for automatic downloads.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
 Open **Settings** in the app to manage device preferences under **General** (appearance,
-language, chat font size, call devices and preview, and desktop notifications), per-account
-settings under **Accounts** (account name, automatic downloads, per-account notifications and
-local cache), scoped [API tokens](/api/tokens/) and the hub owner key under **Access keys**,
-and hub connections under **Hubs**. Automatic downloads can also be set from the
-CLI or HTTP API.
+language, chat font size, call devices and preview, and desktop notifications), your own AI
+providers and model defaults under **AI Models**, per-account settings under **Accounts**
+(account name, automatic downloads, per-account notifications and local cache), scoped
+[API tokens](/api/tokens/) and the hub owner key under **Access keys**, and hub connections
+under **Hubs**. Automatic downloads can also be set from the CLI or HTTP API.
 
 Settings apply to the device, the desktop app or the selected hub account:
 
@@ -21,9 +21,63 @@ Settings apply to the device, the desktop app or the selected hub account:
 | Message notifications and notification sound | Desktop app |
 | Message webhook | Desktop app |
 | Desktop connection keys | System keyring |
+| AI providers, keys and default models | Apps service (local on this device in desktop mode) |
 | Automatic downloads | Selected account on the hub |
 
 See [Desktop app](/start/desktop/) for local/network connections, certificates and CLI setup. Independent CLI clients keep their own protected token files.
+
+## AI models
+
+Open **Settings → AI Models** to connect your own model provider. The tab offers presets for
+DeepSeek, DashScope/Qwen, Moonshot/Kimi, Volcengine Ark/Doubao, OpenAI, Claude/Anthropic, Ollama,
+and Custom. Ollama runs locally and does not need an API key.
+
+1. Under **Add a provider**, choose a preset. Enter a display name, API key (if required) and
+   model. Open **Advanced: endpoint and models** when you need to set the base URL or a
+   comma-separated model list; the selected model is always included.
+2. Choose **Test connection** to check the endpoint and key before or after saving. A successful
+   test shows the model and latency; a failure shows the reason.
+3. Choose **Save provider**. Saved providers show only a masked key hint, never the full key. To
+   replace a saved key, edit the provider and enter a new key; leave the field blank to keep the
+   current key. Deleting a provider also clears the default settings that pointed to it.
+
+Under **Default model**, choose the provider and model used by the assistant and, unless you
+set a separate one, Daily report. Under **Daily Report model**, choose a different provider or
+model just for reports, or leave **Use default**. Changes save as soon as you pick them.
+
+### Default engine and Advanced Agent mode
+
+The app uses your own API keys (BYOK) by default. It picks the engine in this order:
+
+1. An explicit choice from **Advanced → Advanced Agent mode (dsh)**: on selects the local `dsh`
+   agent runtime, off selects BYOK.
+2. Otherwise BYOK when at least one saved provider is enabled with an endpoint and a model.
+3. Otherwise a detected local `dsh` (an executable and a DSH profile).
+4. Otherwise BYOK, shown as unconfigured.
+
+The collapsible **Advanced** section shows the current engine and whether a local `dsh` was
+detected, including its path. With **Advanced Agent mode (dsh)** on, AI Assistant turns and
+Daily reports use the local `dsh` runtime, including Assistant tool approvals and follow-up
+questions; with it off, they call the configured model directly. When the active engine is
+unconfigured, AI Assistant disables its composer and both it and Daily report show **Open
+Settings**.
+
+AI Assistant and Daily report follow the active engine and use the default model, with Daily
+report using its separate model when set. Links AI summaries do not use the local `dsh`
+runtime; they call a configured BYOK provider (the default provider and model when chosen),
+regardless of the Daily Report model setting. If no usable provider is configured, summarizing
+returns unavailable and the link stays unchanged.
+
+:::note[Good to know]
+- Provider keys are encrypted at rest with AES-256-GCM. On desktop, the master key is kept in your
+  system keyring; if the keyring is locked or unavailable, saving or using a key fails instead of
+  storing it in plaintext. Unlock the keyring and restart the app.
+- The interface only receives a masked hint for a saved key; plaintext keys are never returned to
+  the interface.
+- AI providers and defaults belong to the apps service this client talks to, not to one hub
+  account. In desktop local mode that is this device; with a remote apps service they are shared
+  by clients using it.
+:::
 
 ## Language
 
@@ -69,6 +123,10 @@ duplicate messages stay silent. You can also turn notifications on or off per ac
 Turn **Notification sound** on or off separately. Bursts of messages play at most one sound every three
 seconds. Turning **Notification sound** off also silences incoming call alerts while the window is in the
 background. Your system's notification and quiet-hours settings still apply.
+
+Todo reminders use the desktop notification setting. While the desktop app is running with
+notifications on and the apps service active, it checks for due reminders every 30 seconds and
+shows one OS notification for each reminder.
 
 ## Message webhook
 
