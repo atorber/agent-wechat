@@ -164,7 +164,7 @@ for (const scene of scenes) {
         const requests = trackRequests(page);
         const sim = seeder(stack, { templates: hubs.templates });
         const world = await scene.setup(sim);
-        await scene.prepare?.({ page, world });
+        await scene.prepare?.({ page, world, stack });
         const route = { name: scene.route, server: stack.hub.serverId, ...scene.target(world) };
         if (scene.start) {
           await page.goto(`${ui.origin}/${formatRoute({ name: scene.start, server: stack.hub.serverId, ...scene.target(world) })}`);
