@@ -1,5 +1,20 @@
 # @agent-wechat/client-ui
 
+## 0.22.0
+
+### Minor Changes
+
+- [#1558](https://github.com/thisnick/agent-wechat/pull/1558) [`714a209`](https://github.com/thisnick/agent-wechat/commit/714a209080b98a31c356ae414fdbfe1e90d975b5) Thanks [@thisnick](https://github.com/thisnick)! - Show WeChat ClawBot chats (`*@weclaw`) and send them text, images, videos (normal quality), files up to 25 MB and voice notes (contributed by @zzojin). Texts, images, videos and files can be forwarded to them one by one, and the chats can be read, marked unread, pinned and muted. Desktop notifications cover them too and show the text of the message. Other kinds of message (including quotes, combined forwards, media sets, files over 25 MB and original-quality video) are refused with `clawbot_send_unsupported`, and OpenClaw agents never answer a ClawBot. In every chat, sending a text over 64 KiB now says that it is too long.
+
+  `wechat-protocol` adds the `clawbot` module, the ClawBot methods of `NativeClient` and `AsyncAccountRequest`, `Service::ClawBot`, `push::CLAWBOT_NOTICE`, `push::CLAWBOT_CONTACT_NOTICE`, and the `MediaQuality::Voice` variant, and marks `MediaQuality` as `#[non_exhaustive]`. Code that matches `MediaQuality` exhaustively needs an arm for `MediaQuality::Voice` and a wildcard arm.
+
+### Patch Changes
+
+- [#1564](https://github.com/thisnick/agent-wechat/pull/1564) [`78ecaa6`](https://github.com/thisnick/agent-wechat/commit/78ecaa6d00480806838d3cf30955498b987b8b8b) Thanks [@thisnick](https://github.com/thisnick)! - Keep marking chats read or unread fast on accounts with large contact lists while the contact catalog is reloading: refresh only the affected chat after marking unread, avoid dropping single-thread readback updates on mid-flight contact events, decouple thread-list refreshes from multi-page contact catalog reloads, let callers awaiting a refresh settle after their own pass, and coalesce repeated contact reloads without aborting or starving active passes.
+
+- Updated dependencies [[`714a209`](https://github.com/thisnick/agent-wechat/commit/714a209080b98a31c356ae414fdbfe1e90d975b5)]:
+  - @agent-wechat/shared@3.15.0
+
 ## 0.21.0
 
 ### Minor Changes
