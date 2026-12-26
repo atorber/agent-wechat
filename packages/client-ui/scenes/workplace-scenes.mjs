@@ -311,8 +311,108 @@ export const LLM_FIXTURE = {
   },
 };
 
+export const TODAY_SUMMARY_FIXTURE = {
+  serverId: ACCOUNT.id,
+  accountId: ACCOUNT.id,
+  dueTodos: [
+    {
+      id: "todo-due-1",
+      serverId: ACCOUNT.id,
+      accountId: ACCOUNT.id,
+      threadId: "sim_daniel",
+      text: "Read the draft before the weekend",
+      completed: false,
+      sourceSenderName: "Daniel Park",
+      dueAt: AT_TODAY,
+      priority: "normal",
+      updatedAt: AT_TODAY,
+    },
+    {
+      id: "todo-due-2",
+      serverId: ACCOUNT.id,
+      accountId: ACCOUNT.id,
+      threadId: "sim_mei",
+      text: "Confirm the final headcount for Saturday's lunch",
+      completed: false,
+      sourceSenderName: "Mei Chen",
+      dueAt: AT_YESTERDAY,
+      priority: "high",
+      updatedAt: AT_YESTERDAY,
+    },
+  ],
+  overdueCount: 1,
+  dueFollowups: [
+    {
+      serverId: ACCOUNT.id,
+      accountId: ACCOUNT.id,
+      threadId: "sim_mei",
+      kind: "direct",
+      displayName: "Mei Chen",
+      company: "Northwind Studio",
+      stage: "Follow-up",
+      pinnedNote: "Confirm Saturday lunch headcount",
+      nextFollowupAt: AT_TODAY,
+    },
+  ],
+  workCircleCount: 3,
+  recentFiles: FILES_FIXTURE.map(({ id, threadId, fileName, fileExt, category, senderName, messageAt }) => ({
+    id,
+    threadId,
+    fileName,
+    fileExt,
+    category,
+    senderName,
+    messageAt,
+  })),
+  unreadLinks: LINKS_FIXTURE.filter((link) => !link.isRead).map(
+    ({ id, threadId, url, domain, sourceKind, title, description, senderName, aiSummary, isStarred, messageAt }) => ({
+      id,
+      threadId,
+      url,
+      domain,
+      sourceKind,
+      title,
+      description,
+      senderName,
+      aiSummary,
+      isStarred,
+      messageAt,
+    }),
+  ),
+  todayReport: OVERALL_TODAY,
+  yesterdayReport: OVERALL_YESTERDAY,
+};
+
+export const ASSISTANT_FIXTURE = {
+  runtime: {
+    availability: "ready",
+    engine: "byok",
+    dshHome: "/tmp/.dsh",
+    workspaceDir: "/tmp/ws",
+    provider: "prov-alpha",
+    model: "model-one",
+    providers: [{ id: "prov-alpha", displayName: "Provider Alpha", models: ["model-one", "model-two"] }],
+    runtimeActive: false,
+    settings: { provider: "prov-alpha", model: "model-one" },
+  },
+  sessions: [],
+};
+
 /** Answers the apps-service routes the Workplace screens read, and nothing else. */
-export async function serveAppsService(page, { reports = REPORTS, todos = [], files = [], links = [], notes = [], llm = null, cursors = [] } = {}) {
+export async function serveAppsService(
+  page,
+  {
+    reports = REPORTS,
+    todos = [],
+    files = [],
+    links = [],
+    notes = [],
+    llm = null,
+    cursors = [],
+    todaySummary = TODAY_SUMMARY_FIXTURE,
+    assistant = ASSISTANT_FIXTURE,
+  } = {},
+) {
   const savedCursors = new Map(cursors.map((cursor) => [`${cursor.serverId}:${cursor.accountId}:${cursor.threadId}`, cursor]));
   await page.route(`${APPS_SERVICE}/**`, async (route) => {
     const request = route.request();
@@ -334,6 +434,15 @@ export async function serveAppsService(page, { reports = REPORTS, todos = [], fi
     }
     if (method === "GET" && pathname === "/v1/apps/report/reports/today") {
       return json(200, { report: OVERALL_TODAY });
+    }
+    if (method === "GET" && pathname === "/v1/apps/assistant/today-summary") {
+      return json(200, todaySummary);
+    }
+    if (method === "GET" && pathname === "/v1/apps/assistant/status") {
+      return json(200, assistant.runtime);
+    }
+    if (method === "GET" && pathname === "/v1/apps/assistant/sessions") {
+      return json(200, { sessions: assistant.sessions });
     }
     if (method === "GET" && pathname === "/v1/apps/todo/items") {
       return json(200, { items: todos });
@@ -430,24 +539,61 @@ export const workplaceScenes = [
   {
     name: "workplace-home",
     route: "workplace",
-    description:
-      "The Workplace hub with its banner, the enabled quick-app tiles and the disabled AI Assistant marked as coming soon, and the featured apps tabs.",
+    description: "The Today cockpit with Workplace Copilot quick ask, due actions, daily report, recent files, unread links and enabled Workplace apps.",
     viewports: ["desktop", "narrow"],
     setup: world,
     prepare: ({ page }) => serveAppsService(page),
     target: () => ({ account: ACCOUNT.id }),
     ready: async ({ page, expect }) => {
-      await expect(page.getByRole("heading", { name: "Your Workplace" })).toBeVisible();
-      const quick = page.getByRole("region", { name: "Quick apps" });
-      await expect(quick.getByRole("button", { name: /Daily report/ })).toBeEnabled();
-      await expect(quick.getByRole("button", { name: /Todo/ })).toBeEnabled();
-      await expect(quick.getByRole("button", { name: /Files/ })).toBeEnabled();
-      await expect(quick.getByRole("button", { name: /Links/ })).toBeEnabled();
-      await expect(quick.getByRole("button", { name: /Notes/ })).toBeEnabled();
-      await expect(quick.getByRole("button", { name: /AI Assistant/ })).toBeDisabled();
-      await expect(quick.getByText("Coming soon").first()).toBeVisible();
-      await expect(page.getByRole("heading", { name: "Featured Apps" })).toBeVisible();
-      await expect(page.getByRole("tab", { name: "Recommended" })).toHaveAttribute("aria-selected", "true");
+      const today = page.getByRole("region", { name: "Today", exact: true });
+      await expect(today.getByRole("heading", { name: "Today", exact: true })).toBeVisible();
+      await expect(today.getByText("What needs your attention, all in one place")).toBeVisible();
+
+      const quickAsk = page.getByRole("region", { name: "Ask Workplace Copilot" });
+      await expect(quickAsk.getByRole("heading", { name: "Ask your Workplace Copilot" })).toBeVisible();
+      await expect(quickAsk.getByText("Ask across every chat, todo, report, file, link, and note.")).toBeVisible();
+      await expect(quickAsk.getByRole("textbox", { name: "What needs your attention today?" })).toBeVisible();
+      await expect(quickAsk.getByRole("button", { name: "Ask Copilot" })).toBeDisabled();
+
+      const actions = page.getByRole("region", { name: "Today’s actions", exact: true });
+      await expect(actions.locator(".today-metric.danger")).toHaveText("1 overdue");
+      await expect(actions.getByText("3 in your work circle")).toBeVisible();
+      await expect(actions.getByRole("button", { name: "All todos" })).toBeEnabled();
+      await expect(actions.locator(".today-todo-row")).toHaveCount(2);
+      await expect(actions.locator(".today-todo-row.overdue")).toHaveCount(1);
+      await expect(actions.getByText("Read the draft before the weekend")).toBeVisible();
+      await expect(actions.getByText("Confirm the final headcount for Saturday's lunch")).toBeVisible();
+      await expect(actions.getByText("From Daniel Park")).toBeVisible();
+      await expect(actions.getByText("From Mei Chen")).toBeVisible();
+      await expect(actions.getByText("High", { exact: true })).toBeVisible();
+      await expect(actions.getByText("Customer follow-ups")).toBeVisible();
+      const followup = actions.locator(".today-followup-row");
+      await expect(followup).toHaveCount(1);
+      await expect(followup.locator(".today-followup-name")).toContainText("Mei Chen");
+      await expect(followup.locator(".today-followup-company")).toHaveText("Northwind Studio");
+      await expect(followup.getByText("Follow-up", { exact: true })).toBeVisible();
+
+      const report = page.getByRole("region", { name: "Daily report" });
+      await expect(report.getByRole("button", { name: "Open Daily Report" })).toBeEnabled();
+      await expect(report.locator(".today-report-row")).toContainText("Today's overall report");
+      await expect(report.locator(".today-report-row")).toContainText("2023-11-14");
+
+      const assets = page.getByRole("region", { name: "Recent assets" });
+      await expect(assets.getByText("Recent files", { exact: true })).toBeVisible();
+      await expect(assets.getByText("Unread links", { exact: true })).toBeVisible();
+      await expect(assets.getByRole("button", { name: "All files" })).toBeEnabled();
+      await expect(assets.getByRole("button", { name: "All links" })).toBeEnabled();
+      await expect(assets.locator(".today-file-row")).toHaveCount(2);
+      await expect(assets.locator(".today-link-row")).toHaveCount(1);
+      await expect(assets.getByText("trip-itinerary.pdf")).toBeVisible();
+      await expect(assets.getByText("weekend-budget.xlsx")).toBeVisible();
+      await expect(assets.getByText("Morning light on the ridge path")).toBeVisible();
+      await expect(assets.getByText("Weekend trail guide")).toHaveCount(0);
+
+      const apps = page.getByRole("region", { name: "Workplace apps" });
+      await expect(apps.locator(".today-app-tile")).toHaveCount(7);
+      await expect(page.getByText("Coming soon")).toHaveCount(0);
+      await expect(page.getByRole("alert")).toHaveCount(0);
     },
   },
   {
@@ -510,8 +656,7 @@ export const workplaceScenes = [
   {
     name: "workplace-todo",
     route: "workplace-app",
-    description:
-      "The Todo app in Workplace listing todos collected from chats beside the ones added here, with the add field and the all, open and completed filters.",
+    description: "The Todo app in Workplace defaulting to the Today due-date bucket with todo counts, source details and an add field.",
     viewports: ["desktop", "narrow"],
     setup: world,
     prepare: ({ page }) =>
@@ -525,6 +670,8 @@ export const workplaceScenes = [
             text: "Read the draft before the weekend",
             completed: false,
             sourceSenderName: "Daniel Park",
+            dueAt: AT_TODAY,
+            priority: "normal",
             createdAt: Date.parse(`${TODAY}T08:00:00Z`),
             updatedAt: Date.parse(`${TODAY}T08:00:00Z`),
           },
@@ -544,10 +691,46 @@ export const workplaceScenes = [
     ready: async ({ page, expect }) => {
       await expect(page.getByRole("heading", { name: "Todo" })).toBeVisible();
       await expect(page.getByRole("textbox", { name: "Add a Workplace todo…" })).toBeVisible();
-      await expect(page.getByRole("tab", { name: "All (2)" })).toHaveAttribute("aria-selected", "true");
-      await expect(page.locator(".workplace-todo-row")).toHaveCount(2);
+      await expect(page.getByRole("tab", { name: "Today (1)" })).toHaveAttribute("aria-selected", "true");
+      await expect(page.getByRole("tab", { name: "Upcoming (0)" })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Overdue (0)" })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "All pending (1)" })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Completed (1)" })).toBeVisible();
+      await expect(page.locator(".workplace-todo-row")).toHaveCount(1);
       await expect(page.getByText("Read the draft before the weekend")).toBeVisible();
       await expect(page.getByText("From Daniel Park")).toBeVisible();
+      await expect(page.locator(".workplace-todo-due")).toHaveText("Today");
+    },
+  },
+  {
+    name: "workplace-copilot",
+    route: "workplace-app",
+    description: "The full-page Global AI Copilot with a ready assistant runtime, account-wide empty state, suggested prompts and composer.",
+    viewports: ["desktop", "narrow"],
+    setup: world,
+    prepare: ({ page }) => serveAppsService(page),
+    target: () => ({ account: ACCOUNT.id, app: "assistant" }),
+    ready: async ({ page, expect }) => {
+      const copilot = page.getByRole("region", { name: "Workplace Copilot", exact: true });
+      await expect(copilot.getByRole("heading", { name: "Workplace Copilot", exact: true })).toBeVisible();
+      await expect(copilot.getByText("Ask anything across all chats, todos, reports, files, links, and notes.")).toBeVisible();
+      await expect(copilot.getByRole("button", { name: "Back to Workplace" })).toBeVisible();
+
+      await expect(copilot.getByRole("heading", { name: "Your Workplace Copilot" })).toBeVisible();
+      await expect(copilot.getByText("Ask across customers, todos, reports, files, links, and notes from all chats.")).toBeVisible();
+
+      await expect(copilot.getByRole("combobox", { name: "Select assistant conversation" })).toBeVisible();
+      await expect(copilot.getByRole("combobox", { name: "Select model" })).toBeEnabled();
+
+      const prompts = copilot.getByRole("region", { name: "Suggested questions" });
+      for (const label of ["Key customers", "Recent files", "Plan my day"]) {
+        await expect(prompts.getByRole("button", { name: label })).toBeEnabled();
+      }
+
+      await expect(copilot.getByRole("textbox", { name: "Ask the assistant…" })).toBeVisible();
+      await expect(copilot.getByRole("button", { name: "Send prompt" })).toBeDisabled();
+      await expect(copilot.locator(".assistant-quick-prompts")).toHaveCount(0);
+      await expect(copilot.getByRole("alert")).toHaveCount(0);
     },
   },
 ];
