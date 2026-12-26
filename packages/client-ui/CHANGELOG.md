@@ -1,5 +1,34 @@
 # @agent-wechat/client-ui
 
+## 0.22.0
+
+### Minor Changes
+
+- [#1558](https://github.com/thisnick/agent-wechat/pull/1558) [`714a209`](https://github.com/thisnick/agent-wechat/commit/714a209080b98a31c356ae414fdbfe1e90d975b5) Thanks [@thisnick](https://github.com/thisnick)! - Show WeChat ClawBot chats (`*@weclaw`) and send them text, images, videos (normal quality), files up to 25 MB and voice notes (contributed by @zzojin). Texts, images, videos and files can be forwarded to them one by one, and the chats can be read, marked unread, pinned and muted. Desktop notifications cover them too and show the text of the message. Other kinds of message (including quotes, combined forwards, media sets, files over 25 MB and original-quality video) are refused with `clawbot_send_unsupported`, and OpenClaw agents never answer a ClawBot. In every chat, sending a text over 64 KiB now says that it is too long.
+
+  `wechat-protocol` adds the `clawbot` module, the ClawBot methods of `NativeClient` and `AsyncAccountRequest`, `Service::ClawBot`, `push::CLAWBOT_NOTICE`, `push::CLAWBOT_CONTACT_NOTICE`, and the `MediaQuality::Voice` variant, and marks `MediaQuality` as `#[non_exhaustive]`. Code that matches `MediaQuality` exhaustively needs an arm for `MediaQuality::Voice` and a wildcard arm.
+
+- [`4528843`](https://github.com/thisnick/agent-wechat/commit/4528843fe768eadf45509658b164deeb55234c3c) Thanks [@atorber](https://github.com/atorber)! - Add the M1 personal-workplace features: BYOK multi-provider AI settings with OpenAI-compatible, Anthropic and Ollama presets, a connection test, and the Advanced dsh mode switch; an incremental chat file index with the Files app and desktop local archiving; a Links app with Official Account article reading and persisted AI summaries; and a Notes app plus Todo due dates, priorities, and desktop reminders. Assistant and Daily report use configured BYOK providers and point unconfigured users to AI settings.
+
+- [`7dc7c45`](https://github.com/thisnick/agent-wechat/commit/7dc7c45643b48a7a48c3f61baf4c595af76f826c) Thanks [@atorber](https://github.com/atorber)! - Add the M2 Workplace integration: Today cockpit and account-wide AI Copilot, Customers & Projects Work Circle with Contact/Group Soul context, group catch-up and Soul-weighted daily reports with auto-report schedules, Workplace OmniSearch across work circle, todos, files, links and notes, and message-push rule management with webhook delivery.
+
+- [`e655ec6`](https://github.com/thisnick/agent-wechat/commit/e655ec65a840c196870360eb7e7c3862c4586098) Thanks [@atorber](https://github.com/atorber)! - Move the desktop message webhook settings out of General into their own Message push settings tab in the settings sidebar.
+
+- [`7cc8445`](https://github.com/thisnick/agent-wechat/commit/7cc8445d8dca3aecb3f00ffe154198bed9310b48) Thanks [@atorber](https://github.com/atorber)! - Add the workplace daily-report app: an account-wide report of one day's chats in the Workplace hub and a per-chat report in the chat side panel, with structured summary, key-point and todo sections and a one-click hand-off of suggested todos to the Todo app.
+
+### Patch Changes
+
+- [`4521926`](https://github.com/thisnick/agent-wechat/commit/4521926097ce19ab54d11576fb40e7d3edced2f9) Thanks [@atorber](https://github.com/atorber)! - Add Simplified Chinese (`zh-CN`) translations for the Daily report app in Workplace and the chat side panel.
+
+- [`13b6d57`](https://github.com/thisnick/agent-wechat/commit/13b6d57df791597d58ff84f5e268b52ae898ad61) Thanks [@atorber](https://github.com/atorber)! - Harden the desktop app's background delivery and local state. The notification stream keeps its cursor when an alert fails and retries transient errors, webhooks retry without dropping queued deliveries, apps-service reads its token from stdin and exits with the desktop, and the settings page keeps unsaved webhook edits. Switching to this device restores the previous hub when it fails, reconnects announce conference invitations that arrived while the socket was down, and keyring and clipboard calls no longer run under the desktop state lock. A saved local hub's badge now reflects its actual state, switching welcome-screen modes clears the previous message, a missing local TLS certificate is rebuilt from the saved key, a reloaded page drops its unfinished uploads, and fields written by a newer desktop build survive a settings save.
+
+- [#1564](https://github.com/thisnick/agent-wechat/pull/1564) [`78ecaa6`](https://github.com/thisnick/agent-wechat/commit/78ecaa6d00480806838d3cf30955498b987b8b8b) Thanks [@thisnick](https://github.com/thisnick)! - Keep marking chats read or unread fast on accounts with large contact lists while the contact catalog is reloading: refresh only the affected chat after marking unread, avoid dropping single-thread readback updates on mid-flight contact events, decouple thread-list refreshes from multi-page contact catalog reloads, let callers awaiting a refresh settle after their own pass, and coalesce repeated contact reloads without aborting or starving active passes.
+
+- [`048b333`](https://github.com/thisnick/agent-wechat/commit/048b333258f8fe9d67e1dda267e0fcebc77111be) Thanks [@atorber](https://github.com/atorber)! - Keep the conversation name visible on narrow screens while a video call is popped out.
+
+- Updated dependencies [[`714a209`](https://github.com/thisnick/agent-wechat/commit/714a209080b98a31c356ae414fdbfe1e90d975b5)]:
+  - @agent-wechat/shared@3.15.0
+
 ## 0.21.0
 
 ### Minor Changes
