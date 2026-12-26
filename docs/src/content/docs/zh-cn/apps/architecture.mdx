@@ -1,10 +1,10 @@
 ---
 title: 应用架构
 description: 工作台与右侧面板应用如何与 WeChat 守护进程解耦，并共享同一个独立后端服务。
-sourceHash: "3b2bd432f985"
+sourceHash: "65f2592fc0e1"
 ---
 
-工作台应用（首个落地应用为 **Todo**）在不改动官方微信 profile 和原生 WeChat 守护进程的前提下扩展客户端能力。所有应用共享一个独立的 Rust 后端服务（`packages/apps-service/`）和一套前端统一注册表（`packages/client-ui/src/apps/`）。
+工作台应用在不改动官方微信 Profile 和原生 WeChat 守护进程的前提下扩展客户端能力。内置应用包括 **AI Assistant**、**Daily report**、**Todo**、**Files**、**Links** 与 **Notes**。所有应用共享一个独立的 Rust 后端服务（`packages/apps-service/`）和一套前端插件注册表（`packages/client-ui/src/apps/`）。
 
 ## 系统总览 \{#system-overview}
 
@@ -28,46 +28,50 @@ flowchart LR
   subgraph DESKTOP["Tauri 桌面端"]
     IPC["apps_service_request IPC 代理"]
     BIN["externalBin: apps-service"]
+    KEY["系统钥匙串主密钥"]
     IPC --> BIN
+    KEY --> BIN
   end
 
   subgraph SVC["apps-service (Rust + axum + SQLite)"]
     CORE["Core: 鉴权、CORS、Scope、迁移"]
-    TODO["AppModule: todo"]
-    MORE["后续扩展的 AppModule"]
+    INDEXER["共享聊天索引器"]
+    LLM["共享 LLM 服务"]
+    APPS["AppModules: assistant, report, todo, files, links, notes, llm"]
     DB[("apps.db (WAL)")]
-    CORE --> TODO
-    CORE --> MORE
-    TODO --> DB
-    MORE --> DB
+    CORE --> APPS
+    APPS --> DB
+    INDEXER --> DB
+    LLM --> DB
   end
 
-  CLIENT -->|"桌面端"| IPC
-  CLIENT -->|"浏览器或远程多端同步"| CORE
+  CLIENT -->|"桌面应用"| IPC
+  CLIENT -->|"浏览器或远程同步"| CORE
 ```
 
 ## 为什么应用独立于守护进程 \{#why-apps-run-outside-the-daemon}
 
-- **清晰的存储边界：** 微信消息、联系人与群组等已落定状态属于官方 profile（`wechat-profile`），守护进程运行态记录属于 `wechat-store`。待办等扩展应用数据独立保存在 `apps-service` 管理的 `apps.db` 中。
+- **清晰的存储边界：** 微信消息、联系人与群组等已落定状态属于官方 Profile（`wechat-profile`），Daemon 运行态记录属于 `wechat-store`。待办、日报、笔记、已索引的文件与链接以及 AI 设置等应用数据独立保存在 `apps-service` 管理的 `apps.db` 中。
 - **独立的生命周期：** 重启、升级或回滚 `apps-service` 不会影响微信登录态、凭据代际或登出围栏。
 - **零 OpenSSL 依赖：** `packages/apps-service/` 是独立的 Rust workspace，使用 `axum` 和内嵌 SQLite 的 `rusqlite`，可在 macOS、Windows 和 Linux 上编译为单个轻量可执行文件。
+- **加密保存模型凭据：** 保存的提供方 API Key 在 `apps-service` 内加密，永不返回给界面；桌面应用启动服务时通过标准输入传入来自系统钥匙串的主密钥。
 
 ## 部署模式 \{#deployment-modes}
 
 | 模式 | 运行方式 | 通信方式 | 数据位置 |
 | --- | --- | --- | --- |
-| **桌面端本地模式** | Tauri 自动拉起内置的 `externalBin`（`binaries/apps-service`），监听 `127.0.0.1:0` 并使用随机 32 字节 bearer token | 通过 Rust IPC 代理调用 `invoke("apps_service_request")`，无需放宽 WebView 的严格 CSP | `<app_local_data_dir>/apps/apps.db` |
-| **远程 / 多端同步模式** | 将同一个 `apps-service` 二进制部署到服务器或容器，配置 `--token` 与可选的 `--cors-origin` | 浏览器直接走 HTTP（`VITE_APPS_SERVICE_URL`），桌面端通过 `apps_service_set_remote` 配置远程地址后仍经 IPC 代理转发 | 服务端 `--data-dir/apps.db` |
+| **桌面端本地模式** | Tauri 拉起内置的 `externalBin`（`binaries/apps-service`），监听 `127.0.0.1:0` 并使用随机 32 字节 bearer token，同时通过标准输入发送 token 与系统钥匙串主密钥 | 通过 Rust IPC 代理调用 `invoke("apps_service_request")`，无需放宽 WebView 的严格 CSP | `<app_local_data_dir>/apps/apps.db` |
+| **远程 / 多端同步模式** | 将同一个 `apps-service` 二进制部署到服务器或容器，配置 bearer token、可选的 CORS 源站，以及用于保存提供方密钥的主密钥 | 浏览器直接走 HTTP（`VITE_APPS_SERVICE_URL`），桌面端调用 `apps_service_set_remote` 后仍经 IPC 代理转发 | 服务端 `--data-dir/apps.db` |
 
 应用数据**不会**保存在 `localStorage` 中，所有读写均经由 `AppsClient` 访问 `apps-service`。
 
 :::note[使用提示]
-将 `apps-service` 打包进每台桌面端后，各台设备默认各自维护本地的 `apps.db`。如需多设备同步，请将多台桌面端（或浏览器构建）指向同一个远程 `apps-service` 地址与 token。
+将 `apps-service` 打包进每台桌面端后，各台设备默认各自维护本地的 `apps.db`。如需多设备同步，请将多台桌面端（或浏览器构建）指向同一个远程 `apps-service` 地址与 token，并在重启之间为该服务保持同一个主密钥。没有主密钥时，保存带密钥的提供方会失败并返回不可用，而不会回退为明文保存。
 :::
 
 ## 数据隔离与迁移 \{#data-scoping-and-migrations}
 
-所有应用共用同一套作用域三元组，避免不同 hub、账号或会话之间串数据：
+所有应用共用同一套作用域三元组，避免不同 Hub、账号或会话之间串数据：
 
 | 字段 | 含义 |
 | --- | --- |
@@ -80,20 +84,42 @@ flowchart LR
 - **表名前缀：** 每个应用模块的表名与索引名必须带上自身应用 ID 前缀（例如 `todo_items`）。
 - **按应用记录迁移：** 核心表 `app_migrations(app_id, version, applied_at)` 按 `app_id` 独立跟踪每个模块的数据库迁移版本。
 
-## 公共接口约定 \{#service-endpoints}
+数据库结构变化时新增迁移版本，不要修改已经应用过的迁移。例如 Todo v2 增加了截止时间、提醒与优先级字段。共享的 `core_indexer` 迁移负责 `indexer_thread_cursors`；Files 与 Links 为游标的 thread ID 加上前缀（`files:<threadId>` 与 `links:<threadId>`），使各自的历史回填水位互不干扰。
+
+## 内置应用 \{#built-in-apps}
+
+| 应用 | 出现位置 | 功能 |
+| --- | --- | --- |
+| **AI Assistant** | 聊天右侧面板 | 使用已配置的模型回答关于当前会话的问题；开启高级 Agent 模式时改用本地 `dsh` 运行时。未配置时会禁用发送并提供 **Open Settings**。 |
+| **Daily report** | 聊天右侧面板、工作台 | 汇总某个会话或当天全部会话的日报；重新生成会更新已保存的日报。默认模型之外可使用独立的 Daily Report 模型，未配置时同样提供 **Open Settings**。 |
+| **Todo** | 聊天右侧面板、工作台、消息菜单 | 按会话或在工作台管理待办，支持截止时间、优先级、提醒开关与跳转原消息。工作台按 Today、Upcoming、Overdue、All pending、Completed 分组。桌面应用每 30 秒检查到期待办，每个提醒只发送一次系统通知。 |
+| **Files** | 聊天右侧面板、工作台 | 通过实时消息事件与历史回填增量索引共享文件。两个视图都支持搜索、文件分类、下载与跳转原消息；工作台额外提供星标与已归档筛选。 |
+| **Links** | 聊天右侧面板、工作台 | 收集共享链接卡片、公众号文章、在线文档与纯文本 URL，支持搜索、来源与标签筛选、已读/星标状态以及公众号文章阅读。AI 摘要保存在链接上，需要先配置模型提供方。 |
+| **Notes** | 聊天右侧面板、工作台、消息菜单 | 按会话或在工作台保存 Markdown 笔记，支持置顶、标签、搜索与跳转原消息。搜索对纯 ASCII 词项使用 SQLite FTS5，对 CJK 子串与标点回退到 `LIKE`。 |
+
+在桌面端，Files 右侧面板与工作台视图中的 Archive 按钮会通过 `apps_archive_download` 把 Hub 文件流式写入 `<app_local_data_dir>/apps/archive/<account>/<YYYY-MM>/<name>`，随后把索引条目标记为已归档，并可通过 `apps_reveal_archived_file` 在文件管理器中定位。通用的 `apps_archive_file` 命令则仍用于复制本机已有的源文件。
+
+### 共享索引与 AI \{#shared-indexing-and-ai}
+
+`/v1/apps/indexer` 接收来自实时事件监听与历史回填的批次数据，在一个 SQLite 事务中分发给所有已注册的 `IndexerSink`（Files 与 Links）。一批数据可以更新文件与链接，并传播消息撤回；游标路由则保存各应用的回填水位。
+
+AI Assistant、Daily report 与 Links 摘要共享同一个由 `llm` 应用支撑的 `LlmService`。引擎解析顺序为：显式选择 `byok` 或 `dsh` 优先；否则存在可用提供方时使用 BYOK；否则使用检测到的本地 `dsh`（可执行文件加 DSH Profile）；否则为未配置的 BYOK。Assistant 与 Daily report 遵循该引擎；Links 摘要调用已配置的 BYOK 提供方，未配置时返回 `unavailable`。
+
+## 服务端点 \{#service-endpoints}
 
 | 路由 | 用途 |
 | --- | --- |
 | `GET /v1/health` | 健康检查（始终免 bearer token 校验） |
 | `GET /v1/apps` | 返回已注册应用模块的清单（`id`、`name`、`version`） |
-| `/v1/apps/{app_id}/...` | 各应用模块自有的 REST 路由（例如 `/v1/apps/todo/items`） |
+| `/v1/apps/{app_id}/...` | 各应用模块自有的 REST 路由（`assistant`、`report`、`todo`、`files`、`links`、`notes`、`llm`） |
+| `/v1/apps/indexer/...` | 共享的聊天文件与链接索引写入，以及每会话回填游标 |
 
 ## UI 挂载点 \{#ui-surfaces}
 
 在 `APP_REGISTRY` 中登记的一个 `AppDefinition` 可自动出现在三处界面，无需修改宿主框架代码：
 
-1. **聊天头部应用菜单与右侧第四栏面板：** 点击聊天窗口头部的应用宫格图标展开下拉菜单，选中应用后在聊天窗口右侧并列打开通高面板，并自动绑定当前会话作用域。
-2. **消息菜单扩展动作（`messageAction`）：** 应用可声明一条消息操作，`MessageActions` 会自动将其渲染到匹配消息的「三个点」菜单中（例如 **Add to Todo / 加入 Todo**）。
-3. **工作台（`/{server}/{account}/workplace`）：** 左侧导航栏**朋友圈**下方的入口打开工作台首页及子应用路由（`/{server}/{account}/workplace/{app}`），用于展示跨全部会话的账号级视图。
+1. **聊天头部应用菜单与右侧第四栏面板：** 点击聊天窗口头部的应用宫格图标展开下拉菜单，选中应用后在聊天窗口右侧并列打开通高面板，并自动绑定当前会话作用域。侧边面板接收 `AppPanelProps` 与可选的聊天桥接上下文，其中包含连接、最近消息、草稿插入、消息跳转与日报摘要收集能力。
+2. **消息菜单扩展动作（`messageAction` 或 `messageActions`）：** 应用可声明一条或多条消息操作，`MessageActions` 会自动将其渲染到匹配消息的「三个点」菜单中（例如 **Add to Todo** 与 **Save to Notes**）。
+3. **工作台（`/{server}/{account}/workplace`）：** 左侧导航栏**朋友圈**下方的入口打开工作台首页及子应用路由（`/{server}/{account}/workplace/{app}`），用于展示跨全部会话的账号级视图。应用通过设置 `workplaceEnabled` 并提供 `WorkplaceView` 加入；工作台首页会自动从 `APP_REGISTRY` 发现它，无需硬编码应用列表。
 
-接下来可阅读 [应用开发](/zh-cn/apps/develop/)，以 **Todo** 为模板新增一款应用。
+接下来可阅读 [应用开发](/zh-cn/apps/develop/)，以 Todo、Files、Links 与 Notes 为参考新增一款应用。

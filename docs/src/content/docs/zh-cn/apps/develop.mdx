@@ -1,14 +1,14 @@
 ---
 title: 应用开发
-description: 以 Todo 为模板，一步步新增后端模块、右侧面板、消息菜单动作与工作台视图。
-sourceHash: "e8f8970f62d3"
+description: 新增后端模块、右侧面板、消息菜单动作与工作台视图，并复用共享索引与 AI 服务。
+sourceHash: "ad5510f6fdc7"
 ---
 
-本文以现有的 **Todo** 应用（`todo`）为参考实现，演示如何新增一款应用（例如 `notes`）。各模块之间的关系请先查阅 [应用架构](/zh-cn/apps/architecture/)。
+本文以现有的 **Todo**、**Files**、**Links** 与 **Notes** 应用为参考实现，下面的示例使用虚构的 `bookmarks` 应用，避免与内置应用冲突。各模块之间的关系请先查阅 [应用架构](/zh-cn/apps/architecture/)。
 
 ## 1. 在 `packages/apps-service/` 新增后端模块 \{#1-add-a-backend-module-in-packages-apps-service}
 
-1. 新建 `packages/apps-service/src/apps/<id>/mod.rs`，实现 `src/core/app.rs` 中的 `AppModule` trait：
+1. 新建 `packages/apps-service/src/apps/bookmarks/mod.rs`，实现 `src/core/app.rs` 中的 `AppModule` trait：
 
    ```rust
    use crate::core::{
@@ -21,7 +21,7 @@ sourceHash: "e8f8970f62d3"
    const MIGRATIONS: &[Migration] = &[Migration {
        version: 1,
        sql: r#"
-   CREATE TABLE IF NOT EXISTS notes_items (
+   CREATE TABLE IF NOT EXISTS bookmarks_items (
      id         TEXT PRIMARY KEY,
      server_id  TEXT NOT NULL DEFAULT '',
      account_id TEXT NOT NULL,
@@ -30,22 +30,22 @@ sourceHash: "e8f8970f62d3"
      created_at INTEGER NOT NULL,
      updated_at INTEGER NOT NULL
    );
-   CREATE INDEX IF NOT EXISTS idx_notes_items_scope_created
-     ON notes_items (server_id, account_id, thread_id, created_at DESC);
+   CREATE INDEX IF NOT EXISTS idx_bookmarks_items_scope_created
+     ON bookmarks_items (server_id, account_id, thread_id, created_at DESC);
    "#,
    }];
 
-   pub struct NotesApp;
+   pub struct BookmarksApp;
 
-   impl AppModule for NotesApp {
+   impl AppModule for BookmarksApp {
        fn id(&self) -> &'static str {
-           "notes"
+           "bookmarks"
        }
 
        fn manifest(&self) -> AppManifest {
            AppManifest {
-               id: "notes",
-               name: "Notes",
+               id: "bookmarks",
+               name: "Bookmarks",
                version: "0.1.0",
            }
        }
@@ -62,56 +62,60 @@ sourceHash: "e8f8970f62d3"
    }
    ```
 
-   所有表名和索引名必须带 `<id>_` 前缀；阻塞的 SQLite 操作统一通过 `ctx.db.run(...)` 执行；每个请求都要校验 `AppScope`，确保不同 hub、账号与会话之间严格隔离。
+   所有表名和索引名必须带 `<id>_` 前缀；阻塞的 SQLite 操作统一通过 `ctx.db.run(...)` 执行；每个请求都要校验 `AppScope`，确保不同 hub、账号与会话之间严格隔离。数据库结构变化时新增迁移版本，不要修改已经应用过的迁移；Todo v2 就是通过这种方式增加截止时间、提醒与优先级字段。
+
+   `AppContext` 还带有用于加密存储密钥的 `cipher`，以及用于调用已配置模型提供方的 `llm`。请直接使用它们，不要自行处理提供方密钥，也不要在响应中返回明文密钥。
+
+   如需索引聊天文件或链接，请在模块上实现 `indexer_sink()` 并返回你的 `IndexerSink`。在同一个 SQLite 事务中实现 `ingest_files`、`ingest_links` 或 `mark_recalled`；`/v1/apps/indexer/ingest` 会把每批数据分发给所有已注册的 sink。可参考 `src/apps/files/mod.rs` 与 `src/apps/links/store.rs`，并为历史回填游标使用自己的命名空间（例如 `bookmarks:<threadId>`），避免与 Files 或 Links 冲突。
 
 2. 在 `packages/apps-service/src/apps/mod.rs` 注册该模块：
 
    ```rust
-   pub mod notes;
+   pub mod bookmarks;
    pub mod todo;
 
    pub fn registered_apps() -> Vec<Box<dyn AppModule>> {
-       vec![Box::new(todo::TodoApp), Box::new(notes::NotesApp)]
+       vec![Box::new(todo::TodoApp), Box::new(bookmarks::BookmarksApp)]
    }
    ```
 
-   `build_router` 会自动执行该模块的数据库迁移、将其 manifest 暴露在 `GET /v1/apps`，并把路由挂载到 `/v1/apps/<id>`。
+   保留内置模块在 `registered_apps()` 中的注册。`build_router` 会自动执行各模块的迁移、把 manifest 暴露在 `GET /v1/apps`，并将路由挂载到 `/v1/apps/<id>`。
 
-3. 参考 `src/apps/todo/tests.rs`，在 `packages/apps-service/src/apps/<id>/tests.rs` 中使用 `DbPool::open_in_memory()` 与 `build_router(...)` 补充 CRUD、去重、作用域隔离与鉴权测试。
+3. 参考 `src/apps/todo/tests.rs`，在 `packages/apps-service/src/apps/<id>/tests.rs` 中使用 `DbPool::open_in_memory()` 与 `build_router(...)` 补充 CRUD、去重、作用域隔离与鉴权测试。需要加密或假模型服务的测试可使用 `build_router_with_runtime(...)`，配合 `MasterCipher` 与 `StubLlmService` 或 `UnconfiguredLlmService`。
 
 ## 2. 在 `packages/client-ui/src/apps/` 新增前端模块 \{#2-add-a-frontend-module-in-packages-client-ui-src-apps}
 
-1. 参考 `src/apps/todo/` 创建 `packages/client-ui/src/apps/<id>/` 目录：
+1. 参考 `src/apps/todo/` 与 `src/apps/notes/` 创建 `packages/client-ui/src/apps/bookmarks/` 目录：
    - **`<id>-store.ts`：** 基于 `useSyncExternalStore` 的内存 store，按 `${serverId}:${accountId}:${threadId}` 缓存状态，并通过 `AppsClient` 调用 `/v1/apps/<id>/...`。不要使用 `localStorage` 持久化应用数据。
-   - **`<id>-panel.tsx` 与 `<id>-panel.css`：** 右侧面板组件，接收 `AppPanelProps`（`{ scope, conversationTitle, client }`）。样式使用主题变量（`--surface`、`--canvas`、`--line`、`--ink`、`--muted`、`--accent`），适配 `.dark` 模式，并完整处理加载态（`Spinner`）、空状态与错误/重试状态。
+   - **`<id>-panel.tsx` 与 `<id>-panel.css`：** 右侧面板组件，接收 `AppPanelProps`（`{ scope, conversationTitle, client, chatBridge }`）。样式使用主题变量（`--surface`、`--canvas`、`--line`、`--ink`、`--muted`、`--accent`），适配 `.dark` 模式，并完整处理加载态（`Spinner`）、空状态与错误/重试状态。可选的 `chatBridge` 提供连接、最近消息、草稿插入、消息跳转与日报摘要收集能力。
    - **`index.ts`：** 导出 `AppDefinition` 对象：
 
    ```ts
-   import { NotebookPen } from "lucide-react";
+   import { Bookmark } from "lucide-react";
    import { t } from "../../i18n.ts";
    import type { AppDefinition } from "../types.ts";
-   import { NotesPanel } from "./notes-panel.tsx";
+   import { BookmarksPanel } from "./bookmarks-panel.tsx";
 
-   export const notesApp: AppDefinition = {
-     id: "notes",
-     icon: NotebookPen,
-     label: () => t("sidePanel.apps.notes.label"),
-     description: (name) => t("sidePanel.apps.notes.description", { name }),
-     Panel: NotesPanel,
+   export const bookmarksApp: AppDefinition = {
+     id: "bookmarks",
+     icon: Bookmark,
+     label: () => t("sidePanel.apps.bookmarks.label"),
+     description: (name) => t("sidePanel.apps.bookmarks.description", { name }),
+     Panel: BookmarksPanel,
      messageAction: {
-       id: "save-to-notes",
-       label: () => t("notes.addAction"),
+       id: "save-to-bookmarks",
+       label: () => t("bookmarks.saveAction"),
        canApply: (message) => !message.recall,
        async execute({ scope, message, client, openApp }) {
-         // 通过 client.request("POST", "/v1/apps/notes/items", ...) 保存。
+         // Save through client.request("POST", "/v1/apps/bookmarks/items", ...).
          openApp();
-         return t("notes.added");
+         return t("bookmarks.saved");
        },
      },
    };
    ```
 
-   调用 `t("...")` 时务必使用字面量 key，确保 TypeScript 和 `pnpm i18n check` 能够静态校验。
+   当一个应用需要多个消息菜单动作时，请使用 `messageActions` 而不是 `messageAction`。调用 `t("...")` 时务必使用字面量 key，确保 TypeScript 和 `pnpm i18n check` 能够静态校验。
 
 2. 若新增了全新的应用 ID，请将其加入 `packages/client-ui/src/apps/types.ts` 的 `AppId` 联合类型。
 3. 在 `packages/client-ui/src/apps/registry.ts` 的 `APP_REGISTRY` 中注册导出的 `AppDefinition`。
@@ -123,19 +127,30 @@ sourceHash: "e8f8970f62d3"
 
 如需让应用从左侧导航栏的 **工作台**（`/{server}/{account}/workplace/<id>`）打开：
 
-1. 在后端 `GET /items` 接口中将 `threadId` 设为可选，便于工作台按账号汇总全部会话的数据（参考 `packages/apps-service/src/apps/todo/mod.rs` 的 `list_items`）。
-2. 参考 `workplace-todo-view.tsx`，创建 `packages/client-ui/src/workplace/workplace-<id>-view.tsx`。
-3. 将应用 ID 加入 `packages/client-ui/src/workplace/workplace-workspace.tsx` 的 `WORKPLACE_ENABLED_APPS`，并在 `view.name === "workplace-app" && view.app === "<id>"` 时渲染该视图。
+1. 在后端 `GET /items` 接口中将 `threadId` 设为可选，便于工作台按账号汇总全部会话的数据。在工作台直接创建的条目使用 `__workplace__` 作为 `threadId`（参考 `packages/apps-service/src/apps/todo/mod.rs` 与 `notes/mod.rs` 中的 `list_items`）。
+2. 创建接收 `WorkplaceAppProps`（`serverId`、`accountId`、`client`、`connection`、`resolveThreadName`、`onBack`、`onOpenChat`、`onJumpToMessage`、`collectReportDigest`）的工作台视图组件，参考 `workplace-todo-view.tsx` 或 `apps/files/workplace-files-view.tsx`。
+3. 在应用的 `AppDefinition` 上设置 `workplaceEnabled: true` 与 `WorkplaceView`。工作台首页和 `/{server}/{account}/workplace/<id>` 路由会自动从 `APP_REGISTRY` 发现该应用，无需维护硬编码的应用列表。
 
-## 4. 本地联调与桌面端打包 \{#4-run-locally-and-bundle-for-desktop}
+## 4. 使用共享服务与桌面端钩子 \{#4-use-shared-services-and-desktop-hooks}
+
+- **AI 调用（BYOK）：** 直接使用 `AppContext` 中的 `ctx.llm`（`complete`、`stream`），不要自行读取提供方密钥。`llm` 应用保存 BYOK 提供方（OpenAI 兼容、Anthropic、Ollama 预设以及 Custom 端点），API Key 通过 `ctx.cipher`（AES-256-GCM）加密，永不返回明文。引擎解析顺序为：显式选择 `byok` 或 `dsh` 优先；否则存在可用提供方时使用 BYOK；否则使用检测到的本地 `dsh`；否则为未配置的 BYOK。Assistant 与 Daily report 遵循该引擎（Assistant 在本地 `dsh` 模式下仍保留工具审批与追问流程）；Links 摘要直接调用已配置的 BYOK 提供方，未配置时返回 `unavailable`。测试可使用 `StubLlmService` 或 `UnconfiguredLlmService`。详见 `src/core/llm/mod.rs` 与 `src/apps/llm/`。
+- **聊天索引：** Files 与 Links 展示了客户端的通用做法：实时事件监听把更新批量发送到 `/v1/apps/indexer/ingest`（500 毫秒窗口）；历史扫描分页读取更早的消息，通过 `/v1/apps/indexer/cursors` 以各自前缀（`files:` 或 `links:`）保存每会话游标，并报告进度。一批数据会在一个 SQLite 事务中分发给每个模块的 `IndexerSink`，包含撤回更新（`mark_recalled`）。完成态文件消息（49/6 与 49/130）在投影后的消息中没有 `summary` 或 `body`，因此实时与回填索引都需要从 `mediaAssets` 读取文件名与大小。请复用这一模式，不要另建独立的索引入口。
+- **Notes 搜索：** Notes 按会话或工作台保存 Markdown，支持标签与置顶，并使用 SQLite FTS5 搜索纯 ASCII 词项；对 CJK 子串与标点则回退到 `LIKE`。可参考 `src/apps/notes/mod.rs` 的迁移与查询实现。
+- **桌面端钩子：** Tauri 命令统一注册在 `packages/desktop/src-tauri/src/main.rs`。`apps_archive.rs` 通过 `apps_archive_download` 把 hub 文件流式写入按账号隔离的私有归档（随后把索引条目标记为已归档），通过 `apps_reveal_archived_file` 在文件管理器中定位，并可通过 `apps_archive_file` 复制本机已有的源文件。`todo_reminders.rs` 每 30 秒轮询到期待办，每个提醒发送一次系统通知并回写确认，避免重复提醒。仅桌面端可用的按钮需要按桌面宿主环境做限制，避免浏览器构建中出现不可用的入口。
+
+## 5. 本地联调与桌面端打包 \{#5-run-locally-and-bundle-for-desktop}
 
 浏览器开发模式下，启动 `apps-service` 并为前端源站开启 CORS：
 
 ```bash
-cargo run --manifest-path packages/apps-service/Cargo.toml -- --cors-origin http://localhost:5173
+cargo run --manifest-path packages/apps-service/Cargo.toml -- --cors-origin http://127.0.0.1:5173,http://127.0.0.1:5174
 ```
 
+源站地址必须与浏览器地址栏中的地址完全一致：`pnpm client:dev` 提供 `http://127.0.0.1:5173`，`pnpm --filter @agent-wechat/client-ui connect` 使用 `CLIENT_UI_PORT` 指定的端口。同时运行两个前端时，用逗号分隔多个源站。未在列表中的源站不会收到 `Access-Control-Allow-Origin` 响应头，因此浏览器会拦截请求。
+
 若服务地址不是默认的 `http://127.0.0.1:6180`，可通过环境变量 `VITE_APPS_SERVICE_URL`（以及可选的 `VITE_APPS_SERVICE_TOKEN`）覆盖。
+
+如需在开发数据库中保存提供方 API Key，请通过 `--master-key` 或 `APPS_SERVICE_MASTER_KEY` 设置稳定的 64 位十六进制主密钥，并在该数据目录中始终复用同一个值。没有主密钥时，加密密钥的写入会失败并返回不可用。
 
 Tauri 桌面端打包前，先编译 release 二进制并复制到 `packages/desktop/src-tauri/binaries/`（或运行 `packages/desktop/scripts/prepare-sidecars.mjs`）：
 
@@ -143,7 +158,7 @@ Tauri 桌面端打包前，先编译 release 二进制并复制到 `packages/des
 cargo build --release --manifest-path packages/apps-service/Cargo.toml
 ```
 
-## 5. 提交前验证 \{#5-verify-before-opening-a-pr}
+## 6. 提交前验证 \{#6-verify-before-opening-a-pr}
 
 ```bash
 cargo test --manifest-path packages/apps-service/Cargo.toml
