@@ -321,6 +321,16 @@ impl AppsServiceManager {
         Ok(result)
     }
 
+    /// Whether the bundled apps-service is running right now. Background work
+    /// (like the todo reminder poller) uses this to avoid booting the sidecar
+    /// on its own when nothing has asked for it yet.
+    pub async fn local_active(&self) -> bool {
+        match self.owned.lock().await.as_mut() {
+            Some(owned) => matches!(owned.child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
     pub async fn stop_local(&self) {
         let mut guard = self.owned.lock().await;
         self.pid.store(0, Ordering::Release);

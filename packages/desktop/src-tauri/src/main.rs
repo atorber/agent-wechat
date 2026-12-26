@@ -14,6 +14,7 @@ mod macos_notifications;
 mod media_stream;
 mod notification_sound;
 mod notifications;
+mod todo_reminders;
 mod transport;
 mod updates;
 mod webhooks;
@@ -1536,6 +1537,7 @@ fn main() {
             notifications::start(app.handle().clone())?;
             webhooks::start(app.handle().clone());
             updates::start(app.handle().clone());
+            todo_reminders::start(app.handle().clone());
             let show = tauri::menu::MenuItem::with_id(
                 app,
                 MENU_SHOW,
@@ -1676,6 +1678,7 @@ fn main() {
             tauri::RunEvent::Exit => {
                 let desktop = app.state::<Desktop>();
                 desktop.calls.cancel_now();
+                todo_reminders::cancel_now();
                 desktop.apps_service.stop_now();
                 desktop.stop_hub_now();
             }

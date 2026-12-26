@@ -1,13 +1,48 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { Check, ListTodo, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Bell, Check, ListTodo, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { emojiText } from "../../emoji-text.ts";
 import { t } from "../../i18n.ts";
 import { IconButton } from "../../primitives/icon-button.tsx";
 import { Spinner } from "../../primitives/spinner.tsx";
 import type { AppsClient } from "../client.ts";
 import type { AppPanelProps, AppScope } from "../types.ts";
-import { todoStore, type TodoItem } from "./todo-store.ts";
+import { todoStore, type TodoItem, type TodoPriority } from "./todo-store.ts";
 import "./todo-panel.css";
+
+function endOfDay(ms: number): number {
+  const date = new Date(ms);
+  date.setHours(23, 59, 59, 999);
+  return date.getTime();
+}
+
+function plusDays(ms: number, days: number): number {
+  const date = new Date(ms);
+  date.setDate(date.getDate() + days);
+  return date.getTime();
+}
+
+function thisFriday(ms: number): number {
+  const date = new Date(ms);
+  const target = (5 - date.getDay() + 7) % 7;
+  date.setDate(date.getDate() + target);
+  return date.getTime();
+}
+
+function toLocalInputValue(ms: number): string {
+  const date = new Date(ms);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromLocalInputValue(value: string): number {
+  return new Date(value).getTime();
+}
+
+function sameDay(a: number, b: number): boolean {
+  const da = new Date(a);
+  const db = new Date(b);
+  return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+}
 
 /** Right-side panel app listing and managing todos stored in `apps-service`. */
 export function TodoPanel({ scope, conversationTitle, client }: AppPanelProps) {
@@ -133,6 +168,26 @@ export function TodoPanel({ scope, conversationTitle, client }: AppPanelProps) {
 }
 
 function TodoRow({ item, client, scope }: { item: TodoItem; client: AppsClient; scope: AppScope }) {
+  const [customDue, setCustomDue] = useState(false);
+  const now = Date.now();
+
+  const applyDuePreset = (value: string) => {
+    if (value === "today") void todoStore.update(client, scope, item.id, { dueAt: endOfDay(now) });
+    else if (value === "tomorrow") void todoStore.update(client, scope, item.id, { dueAt: endOfDay(plusDays(now, 1)) });
+    else if (value === "friday") void todoStore.update(client, scope, item.id, { dueAt: endOfDay(thisFriday(now)) });
+    else if (value === "clear") void todoStore.update(client, scope, item.id, { dueAt: null });
+    else if (value === "custom") setCustomDue(true);
+  };
+
+  const dueLabel = (ms: number) =>
+    sameDay(ms, now)
+      ? t("todos.dueToday")
+      : sameDay(ms, plusDays(now, 1))
+        ? t("todos.dueTomorrow")
+        : new Date(ms).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+
+  const reminderOn = item.remindAt != null;
+
   return (
     <li className={`todo-row${item.completed ? " completed" : ""}`}>
       <label className="todo-checkbox-wrap">
@@ -149,7 +204,62 @@ function TodoRow({ item, client, scope }: { item: TodoItem; client: AppsClient; 
       </label>
       <div className="todo-row-body">
         <span className="todo-row-text">{emojiText(item.text)}</span>
-        {item.sourceSenderName && <span className="todo-row-meta">{t("todos.fromSender", { name: emojiText(item.sourceSenderName) })}</span>}
+        <div className="todo-row-meta-line">
+          {item.sourceSenderName && <span className="todo-row-meta">{t("todos.fromSender", { name: emojiText(item.sourceSenderName) })}</span>}
+          {item.dueAt != null && <span className="todo-row-due">{dueLabel(item.dueAt)}</span>}
+        </div>
+        {!item.completed && (
+          <div className="todo-row-controls">
+            <select
+              className="todo-priority-select"
+              value={item.priority}
+              aria-label={t("todos.priorityLabel")}
+              onChange={(event) => void todoStore.update(client, scope, item.id, { priority: event.target.value as TodoPriority })}
+            >
+              <option value="low">{t("todos.priorityLow")}</option>
+              <option value="normal">{t("todos.priorityNormal")}</option>
+              <option value="high">{t("todos.priorityHigh")}</option>
+            </select>
+            <select className="todo-due-select" value="" aria-label={t("todos.dueLabel")} onChange={(event) => applyDuePreset(event.target.value)}>
+              <option value="">{item.dueAt != null ? t("todos.dueSetLabel", { date: dueLabel(item.dueAt) }) : t("todos.dueSet")}</option>
+              <option value="today">{t("todos.dueToday")}</option>
+              <option value="tomorrow">{t("todos.dueTomorrow")}</option>
+              <option value="friday">{t("todos.dueFriday")}</option>
+              <option value="custom">{t("todos.dueCustom")}</option>
+              {item.dueAt != null && <option value="clear">{t("todos.dueClear")}</option>}
+            </select>
+            <label className={`todo-remind${reminderOn ? " on" : ""}`}>
+              <input
+                type="checkbox"
+                checked={reminderOn}
+                aria-label={t("todos.remind")}
+                onChange={(event) => {
+                  if (event.target.checked) {
+                    void todoStore.update(client, scope, item.id, { remindAt: item.dueAt ?? now + 3_600_000 });
+                  } else {
+                    void todoStore.update(client, scope, item.id, { remindAt: null });
+                  }
+                }}
+              />
+              <Bell size={12} strokeWidth={1.8} aria-hidden="true" />
+              <span>{t("todos.remind")}</span>
+            </label>
+          </div>
+        )}
+        {customDue && (
+          <input
+            type="datetime-local"
+            className="todo-datetime-input"
+            aria-label={t("todos.dueCustom")}
+            value={item.dueAt != null ? toLocalInputValue(item.dueAt) : toLocalInputValue(plusDays(now, 1))}
+            onChange={(event) => {
+              if (event.target.value) {
+                void todoStore.update(client, scope, item.id, { dueAt: fromLocalInputValue(event.target.value) });
+              }
+              setCustomDue(false);
+            }}
+          />
+        )}
       </div>
       <IconButton size="xs" className="todo-row-delete" label={t("todos.deleteItem")} onClick={() => void todoStore.remove(client, scope, item.id)}>
         <Trash2 size={14} strokeWidth={1.7} />

@@ -6,7 +6,7 @@ use crate::core::{
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{delete, get, patch},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use rusqlite::{params, Row};
@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: r#"
 CREATE TABLE IF NOT EXISTS todo_items (
   id                 TEXT PRIMARY KEY,
   server_id          TEXT NOT NULL DEFAULT '',
@@ -37,7 +38,52 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_todo_items_source_message
   ON todo_items (server_id, account_id, thread_id, source_message_id)
   WHERE source_message_id IS NOT NULL;
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        sql: r#"
+ALTER TABLE todo_items ADD COLUMN due_at INTEGER;
+ALTER TABLE todo_items ADD COLUMN remind_at INTEGER;
+ALTER TABLE todo_items ADD COLUMN reminded_at INTEGER;
+ALTER TABLE todo_items ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';
+
+CREATE INDEX IF NOT EXISTS idx_todo_items_due
+  ON todo_items (server_id, account_id, completed, due_at);
+
+CREATE INDEX IF NOT EXISTS idx_todo_items_reminders
+  ON todo_items (completed, reminded_at, remind_at)
+  WHERE remind_at IS NOT NULL AND reminded_at IS NULL;
+"#,
+    },
+];
+
+/// The urgency of a todo, shown as a colored badge in the panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl TodoPriority {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+
+    fn from_db(value: &str) -> Self {
+        match value {
+            "low" => Self::Low,
+            "high" => Self::High,
+            _ => Self::Normal,
+        }
+    }
+}
 
 pub struct TodoApp;
 
@@ -63,6 +109,8 @@ impl AppModule for TodoApp {
             .route("/items", get(list_items).post(create_item))
             .route("/items/completed", delete(clear_completed))
             .route("/items/{id}", patch(update_item).delete(delete_item))
+            .route("/items/{id}/ack-reminder", post(ack_reminder))
+            .route("/due-reminders", get(due_reminders))
             .with_state(ctx)
     }
 }
@@ -82,6 +130,13 @@ pub struct TodoItem {
     pub source_sender_name: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminded_at: Option<i64>,
+    pub priority: TodoPriority,
 }
 
 #[derive(Serialize)]
@@ -111,6 +166,12 @@ struct CreateTodoRequest {
     source_message_id: Option<String>,
     #[serde(default)]
     source_sender_name: Option<String>,
+    #[serde(default)]
+    due_at: Option<i64>,
+    #[serde(default)]
+    remind_at: Option<i64>,
+    #[serde(default)]
+    priority: TodoPriority,
 }
 
 #[derive(Serialize)]
@@ -131,6 +192,19 @@ struct UpdateTodoRequest {
     completed: Option<bool>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    due_at: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    remind_at: Option<Option<i64>>,
+    #[serde(default)]
+    priority: Option<TodoPriority>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DueRemindersQuery {
+    #[serde(default)]
+    now: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -143,6 +217,23 @@ struct ClearCompletedResponse {
     deleted: u64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AckReminderResponse {
+    acknowledged: bool,
+    at: i64,
+}
+
+/// Reads `null` as "clear the field" and a value as "set it", while an omitted
+/// field stays `None` so the caller can tell the three states apart.
+fn deserialize_optional_i64<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<i64>::deserialize(deserializer)?;
+    Ok(Some(value))
+}
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -152,6 +243,7 @@ fn now_millis() -> i64 {
 
 fn map_row(row: &Row<'_>) -> rusqlite::Result<TodoItem> {
     let completed: i64 = row.get(5)?;
+    let priority: String = row.get(13)?;
     Ok(TodoItem {
         id: row.get(0)?,
         server_id: row.get(1)?,
@@ -163,6 +255,10 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<TodoItem> {
         source_sender_name: row.get(7)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        due_at: row.get(10)?,
+        remind_at: row.get(11)?,
+        reminded_at: row.get(12)?,
+        priority: TodoPriority::from_db(&priority),
     })
 }
 
@@ -177,8 +273,9 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
     })
 }
 
-const SELECT_COLS: &str =
-    "id, server_id, account_id, thread_id, text, completed, source_message_id, source_sender_name, created_at, updated_at";
+const SELECT_COLS: &str = "id, server_id, account_id, thread_id, text, completed, \
+     source_message_id, source_sender_name, created_at, updated_at, \
+     due_at, remind_at, reminded_at, priority";
 
 async fn list_items(
     State(ctx): State<AppContext>,
@@ -275,21 +372,29 @@ async fn create_item(
                 source_sender_name,
                 created_at: now,
                 updated_at: now,
+                due_at: body.due_at,
+                remind_at: body.remind_at,
+                reminded_at: None,
+                priority: body.priority,
             };
             conn.execute(
                 "INSERT INTO todo_items \
-                 (id, server_id, account_id, thread_id, text, completed, source_message_id, source_sender_name, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                 (id, server_id, account_id, thread_id, text, completed, source_message_id, \
+                  source_sender_name, created_at, updated_at, due_at, remind_at, reminded_at, priority) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
                 params![
-                    item.id,
-                    item.server_id,
-                    item.account_id,
-                    item.thread_id,
-                    item.text,
-                    item.source_message_id,
-                    item.source_sender_name,
+                    &item.id,
+                    &item.server_id,
+                    &item.account_id,
+                    &item.thread_id,
+                    &item.text,
+                    &item.source_message_id,
+                    &item.source_sender_name,
                     item.created_at,
                     item.updated_at,
+                    item.due_at,
+                    item.remind_at,
+                    item.priority.as_str(),
                 ],
             )?;
             Ok((item, false))
@@ -321,8 +426,15 @@ async fn update_item(
         thread_id: body.thread_id,
     }
     .normalized()?;
-    if body.completed.is_none() && body.text.is_none() {
-        return Err(ApiError::bad_request("completed or text is required"));
+    if body.completed.is_none()
+        && body.text.is_none()
+        && body.due_at.is_none()
+        && body.remind_at.is_none()
+        && body.priority.is_none()
+    {
+        return Err(ApiError::bad_request(
+            "completed, text, dueAt, remindAt or priority is required",
+        ));
     }
     let next_text = match body.text {
         Some(text) => {
@@ -362,19 +474,36 @@ async fn update_item(
             if let Some(text) = next_text {
                 current.text = text;
             }
+            if let Some(due_at) = body.due_at {
+                current.due_at = due_at;
+            }
+            if let Some(remind_at) = body.remind_at {
+                current.remind_at = remind_at;
+                // Editing the reminder re-arms it so it can fire again.
+                current.reminded_at = None;
+            }
+            if let Some(priority) = body.priority {
+                current.priority = priority;
+            }
             current.updated_at = now_millis();
 
             conn.execute(
-                "UPDATE todo_items SET text = ?1, completed = ?2, updated_at = ?3 \
-                 WHERE id = ?4 AND server_id = ?5 AND account_id = ?6 AND thread_id = ?7",
+                "UPDATE todo_items \
+                 SET text = ?1, completed = ?2, due_at = ?3, remind_at = ?4, reminded_at = ?5, \
+                     priority = ?6, updated_at = ?7 \
+                 WHERE id = ?8 AND server_id = ?9 AND account_id = ?10 AND thread_id = ?11",
                 params![
-                    current.text,
+                    &current.text,
                     i64::from(current.completed),
+                    current.due_at,
+                    current.remind_at,
+                    current.reminded_at,
+                    current.priority.as_str(),
                     current.updated_at,
-                    current.id,
-                    current.server_id,
-                    current.account_id,
-                    current.thread_id,
+                    &current.id,
+                    &current.server_id,
+                    &current.account_id,
+                    &current.thread_id,
                 ],
             )?;
             Ok(current)
@@ -424,6 +553,66 @@ async fn clear_completed(
         })
         .await?;
     Ok(Json(ClearCompletedResponse { deleted }))
+}
+
+async fn due_reminders(
+    State(ctx): State<AppContext>,
+    Query(query): Query<DueRemindersQuery>,
+) -> Result<Json<ListResponse>, ApiError> {
+    let now = query.now.unwrap_or_else(now_millis);
+    let items = ctx
+        .db
+        .run(move |conn| {
+            let sql = format!(
+                "SELECT {SELECT_COLS} FROM todo_items \
+                 WHERE completed = 0 AND remind_at IS NOT NULL AND remind_at <= ?1 \
+                   AND reminded_at IS NULL \
+                 ORDER BY remind_at ASC, rowid ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![now], map_row)?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            Ok(items)
+        })
+        .await?;
+    Ok(Json(ListResponse { items }))
+}
+
+async fn ack_reminder(
+    State(ctx): State<AppContext>,
+    Path(id): Path<String>,
+    Query(scope): Query<AppScope>,
+) -> Result<Json<AckReminderResponse>, ApiError> {
+    let scope = scope.normalized()?;
+    let now = now_millis();
+    let updated = ctx
+        .db
+        .run(move |conn| {
+            let count = conn.execute(
+                "UPDATE todo_items SET reminded_at = ?1, updated_at = ?2 \
+                 WHERE id = ?3 AND server_id = ?4 AND account_id = ?5 AND thread_id = ?6",
+                params![
+                    now,
+                    now,
+                    id,
+                    scope.server_id,
+                    scope.account_id,
+                    scope.thread_id
+                ],
+            )?;
+            Ok(count)
+        })
+        .await?;
+    if updated == 0 {
+        return Err(ApiError::not_found("todo not found"));
+    }
+    Ok(Json(AckReminderResponse {
+        acknowledged: true,
+        at: now,
+    }))
 }
 
 #[cfg(test)]
