@@ -2,6 +2,7 @@
 //! live incoming messages are POSTed as JSON to the configured HTTP address.
 //! Delivery runs off the notification listen loop, retries a few times on
 //! failure, and never initiates a WeChat lookup or media transfer.
+use crate::apps_service::AppsServiceRequest;
 use crate::{config, Active, Desktop};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -288,11 +289,10 @@ pub async fn enqueue(
     let desktop = app.state::<Desktop>();
     let (server_id, connection_id) = {
         let inner = desktop.inner.lock().await;
-        if !inner.config.webhook_active()
-            || inner
-                .active
-                .as_ref()
-                .is_none_or(|current| !Arc::ptr_eq(active, current))
+        if inner
+            .active
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(active, current))
         {
             return;
         }
@@ -313,6 +313,38 @@ pub async fn enqueue(
     let Some(cursor) = event["cursor"].as_str().filter(|value| !value.is_empty()) else {
         return;
     };
+
+    // Best-effort forward to the apps-service push-rules engine. This is
+    // independent of the legacy single-URL webhook and runs detached so it can
+    // never delay or fail the notification listen loop.
+    {
+        let forward_app = app.clone();
+        let forward_server = server_id.clone();
+        let forward_account = account.to_string();
+        let forward_message_id = message_id.to_string();
+        let forward_cursor = cursor.to_string();
+        let forward_message = message.clone();
+        tauri::async_runtime::spawn(async move {
+            forward_to_push_rules(
+                &forward_app,
+                &forward_server,
+                &forward_account,
+                &forward_message_id,
+                &forward_cursor,
+                &forward_message,
+            )
+            .await;
+        });
+    }
+
+    // The legacy single-URL webhook stays gated on its own setting.
+    {
+        let inner = desktop.inner.lock().await;
+        if !inner.config.webhook_active() {
+            return;
+        }
+    }
+
     let job = Job {
         account: account.into(),
         server_id,
@@ -342,6 +374,60 @@ pub async fn enqueue(
             *desktop.webhooks.status.lock().await = "Webhook worker stopped".into();
         }
     }
+}
+
+fn remote_from_config(cfg: &config::Config) -> Option<(String, Option<String>)> {
+    cfg.apps_service_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ep| (ep.to_string(), cfg.apps_service_token.clone()))
+}
+
+/// Builds the compact deliver request for the apps-service push-rules engine.
+fn push_rules_deliver_request(
+    server_id: &str,
+    account: &str,
+    message_id: &str,
+    cursor: &str,
+    message: &Value,
+) -> AppsServiceRequest {
+    let body = json!({
+        "serverId": server_id,
+        "accountId": account,
+        "messageId": message_id,
+        "cursor": cursor,
+        "message": message,
+    });
+    AppsServiceRequest {
+        method: "POST".to_string(),
+        path: "/v1/apps/push-rules/deliver".to_string(),
+        body: Some(body.to_string()),
+    }
+}
+
+/// Best-effort forward of one live incoming message to the apps-service
+/// push-rules engine. It runs in the background and swallows every error, so a
+/// missing or failing apps-service can never block or kill the legacy webhook
+/// loop or the notification listen loop.
+async fn forward_to_push_rules(
+    app: &tauri::AppHandle,
+    server_id: &str,
+    account: &str,
+    message_id: &str,
+    cursor: &str,
+    message: &Value,
+) {
+    let desktop = app.state::<Desktop>();
+    let remote = {
+        let inner = desktop.inner.lock().await;
+        remote_from_config(&inner.config)
+    };
+    if remote.is_none() && !desktop.apps_service.local_active().await {
+        return;
+    }
+    let request = push_rules_deliver_request(server_id, account, message_id, cursor, message);
+    let _ = desktop.apps_service.forward(remote, request).await;
 }
 
 pub async fn status(desktop: &Desktop) -> String {
@@ -403,5 +489,25 @@ mod tests {
     #[test]
     fn http_client_builds_with_locked_down_policy() {
         assert!(http_client().is_ok());
+    }
+
+    #[test]
+    fn push_rules_deliver_request_serializes_compact_payload() {
+        let message = json!({
+            "id": "msg-1",
+            "accountId": "acc",
+            "direction": "incoming",
+            "threadId": "g@chatroom",
+            "body": "hello"
+        });
+        let request = push_rules_deliver_request("srv", "acc", "msg-1", "c-9", &message);
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/apps/push-rules/deliver");
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["serverId"], "srv");
+        assert_eq!(body["accountId"], "acc");
+        assert_eq!(body["messageId"], "msg-1");
+        assert_eq!(body["cursor"], "c-9");
+        assert_eq!(body["message"]["body"], "hello");
     }
 }

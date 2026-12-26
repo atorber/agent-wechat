@@ -1,14 +1,23 @@
+import { PushRulesManager } from "./apps/push-rules/push-rules-manager.tsx";
 import { t } from "./i18n.ts";
 import type { DesktopSettingsStore } from "./settings-desktop-store.ts";
 import { DesktopWebhookSettings } from "./settings-webhook.tsx";
 
-/** Settings tab that owns the desktop message-push webhook preferences. */
-export function SettingsMessagePushTab({ store }: { store: DesktopSettingsStore }) {
+/** Settings tab that owns the desktop message-push webhook preferences and the
+ * visual push-rules manager. `serverId`/`accountId` scope the per-account push
+ * rules and default to empty (rules unavailable) when no account is open. */
+export function SettingsMessagePushTab({ store, serverId = "", accountId = "" }: { store: DesktopSettingsStore; serverId?: string; accountId?: string }) {
   return (
     <div className="settings-pane-stack">
       <div className="settings-pane-head">
         <div>
           <h3>{t("settings.tabMessagePush")}</h3>
+        </div>
+      </div>
+
+      <div className="settings-group">
+        <div className="settings-card">
+          <PushRulesManager serverId={serverId} accountId={accountId} />
         </div>
       </div>
 

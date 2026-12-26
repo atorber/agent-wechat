@@ -1,0 +1,250 @@
+.push-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.push-rules .settings-group-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+}
+
+.push-rules .settings-group-heading h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.push-rules .settings-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.push-rules-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  color: var(--muted);
+}
+
+.push-rules-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.push-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.push-rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.push-rule-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.push-rule-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.push-rule-name {
+  font-size: 14px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.push-rule-meta,
+.push-rule-triggers {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.push-rule-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.push-rules-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+}
+
+.push-test-ok {
+  font-size: 12px;
+  color: var(--accent-ink);
+}
+
+.push-test-failed {
+  font-size: 12px;
+  color: var(--danger, #d33);
+}
+
+.push-rule-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+
+.push-rule-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.push-rule-form input[type="text"],
+.push-rule-form input[type="url"],
+.push-rule-form select {
+  width: 100%;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+}
+
+.push-rule-form input:focus,
+.push-rule-form select:focus {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.push-rule-form small {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.push-rules-checkgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.push-rules-checkgroup legend {
+  padding: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.push-rules-checkgroup label {
+  gap: 4px;
+}
+
+.push-rules-check-help {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.push-check {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+  color: var(--ink) !important;
+}
+
+.push-rule-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.push-deliveries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.push-delivery {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.push-delivery-sent {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.push-delivery-failed {
+  color: var(--danger, #d33);
+  font-weight: 600;
+}
+
+.push-delivery-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.push-delivery-time {
+  flex-shrink: 0;
+}
+
+.icon-button-only {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.icon-button-only:not(:disabled):hover {
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.icon-button-only:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

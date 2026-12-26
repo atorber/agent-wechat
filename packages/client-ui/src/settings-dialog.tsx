@@ -292,7 +292,7 @@ export function SettingsDialog({
               onPeekingChange={setPeeking}
             />
           )}
-          {section === "message-push" && <SettingsMessagePushTab store={desktopStore} />}
+          {section === "message-push" && <SettingsMessagePushTab store={desktopStore} serverId={connection.serverId} accountId={account?.id ?? ""} />}
           {section === "accounts" && (
             <SettingsAccountsTab
               connection={connection}
