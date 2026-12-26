@@ -104,32 +104,42 @@ fn template_notification_body(summary: &Value) -> Option<String> {
     {
         parts.push(subtitle);
     }
-    parts.extend(template_fields(summary));
+    if let Ok(fields) = Vec::<NoticeField>::deserialize(&summary["fields"]) {
+        parts.extend(notice_fields(&fields));
+    }
     (!parts.is_empty())
         .then(|| clean_notification_text(&parts.join(" · "), 180))
         .flatten()
 }
 
 /// Each field of a notice as `label: value`.
-fn template_fields(summary: &Value) -> Vec<String> {
+fn notice_fields(fields: &[NoticeField]) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(fields) = summary["fields"].as_array() {
-        for field in fields {
-            let label = field["label"]
-                .as_str()
-                .and_then(|raw| clean_notification_text(raw, 60));
-            let value = field["value"]
-                .as_str()
-                .and_then(|raw| clean_notification_text(raw, 180));
-            match (label, value) {
-                (Some(label), Some(value)) => parts.push(format!("{label}: {value}")),
-                (None, Some(value)) => parts.push(value),
-                (Some(label), None) => parts.push(label),
-                (None, None) => {}
-            }
+    for field in fields {
+        let label = field
+            .label
+            .as_deref()
+            .and_then(|raw| clean_notification_text(raw, 60));
+        let value = field
+            .value
+            .as_deref()
+            .and_then(|raw| clean_notification_text(raw, 180));
+        match (label, value) {
+            (Some(label), Some(value)) => parts.push(format!("{label}: {value}")),
+            (None, Some(value)) => parts.push(value),
+            (Some(label), None) => parts.push(label),
+            (None, None) => {}
         }
     }
     parts
+}
+
+/// The fields of a message needed to classify an Official Account post.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountMessage {
+    thread_id: Option<String>,
+    summary: AccountSummary,
 }
 
 /// The daemon's summaries of what an Official Account posts.
@@ -145,15 +155,47 @@ enum AccountSummary {
         #[serde(default)]
         items: Vec<ArticleItem>,
     },
-    TemplateNotification,
+    TemplateNotification {
+        title: Option<String>,
+        subtitle: Option<String>,
+        #[serde(default)]
+        fields: Vec<NoticeField>,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArticleItem {
     title: Option<String>,
+    url: Option<String>,
     #[serde(default)]
     article_readable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoticeField {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+/// Whether a link points to a published Official Account article (`/s` or `/s/...`
+/// on `mp.weixin.qq.com`), rather than another page on that host.
+fn is_article_url(raw: &str) -> bool {
+    if raw.len() > 8192 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str() == Some("mp.weixin.qq.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && (url.path() == "/s" || url.path().starts_with("/s/"))
 }
 
 /// What an Official Account posted, a Service Account included.
@@ -170,15 +212,25 @@ pub(super) enum AccountPost {
 /// message counts too. A notice can come in the same shape as articles, but has
 /// no article to read.
 pub(super) fn account_post(message: &Value) -> Option<AccountPost> {
-    let summary = &message["summary"];
-    match AccountSummary::deserialize(summary).ok()? {
-        AccountSummary::TemplateNotification => Some(AccountPost::Notice(notice_text(summary))),
+    let AccountMessage { thread_id, summary } = AccountMessage::deserialize(message).ok()?;
+    match summary {
+        AccountSummary::TemplateNotification {
+            title,
+            subtitle,
+            fields,
+        } => Some(AccountPost::Notice(notice_text(
+            title.as_deref(),
+            subtitle.as_deref(),
+            &fields,
+        ))),
         AccountSummary::OfficialAccountArticles { account_id, items } => {
-            let chat = message["threadId"].as_str()?;
+            let chat = thread_id.as_deref()?;
             if !chat.starts_with("gh_") && account_id.as_deref() != Some(chat) {
                 return None;
             }
-            if items.iter().any(|item| item.article_readable) {
+            if items.iter().any(|item| {
+                item.article_readable && item.url.as_deref().is_some_and(is_article_url)
+            }) {
                 return Some(AccountPost::Articles);
             }
             let mut titles = items.into_iter().filter_map(|item| item.title);
@@ -191,17 +243,20 @@ pub(super) fn account_post(message: &Value) -> Option<AccountPost> {
 
 /// The title and details of a notice. Its subtitle repeats the fields as one
 /// text, so it is used only without them.
-fn notice_text(summary: &Value) -> Option<String> {
-    let part = |key: &str, limit| {
-        summary[key]
-            .as_str()
-            .and_then(|value| clean_notification_text(value, limit))
-    };
-    let mut details = template_fields(summary);
+fn notice_text(
+    title: Option<&str>,
+    subtitle: Option<&str>,
+    fields: &[NoticeField],
+) -> Option<String> {
+    let mut details = notice_fields(fields);
     if details.is_empty() {
-        details.extend(part("subtitle", 180));
+        details.extend(subtitle.and_then(|value| clean_notification_text(value, 180)));
     }
-    let parts: Vec<_> = part("title", 100).into_iter().chain(details).collect();
+    let parts: Vec<_> = title
+        .and_then(|value| clean_notification_text(value, 100))
+        .into_iter()
+        .chain(details)
+        .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 

@@ -733,31 +733,89 @@ fn service_notification_mute_settings_dedupe_and_click_target_behave_safely() {
 #[test]
 fn official_accounts_alert_for_notices_but_not_for_articles() {
     let message = |kind: u32, body: &str, summary: Value| json!({"threadId":"gh_000000000001","direction":"incoming","type":kind,"appMessageType":5,"body":body,"summary":summary});
-    let articles = |publisher: &str, readable: bool| json!({"kind":"official_account_articles","accountId":publisher,"items":[{"index":0,"title":"Weekly news","articleReadable":readable}]});
-    let own = articles("gh_000000000001", true);
-    assert_eq!(preview(&message(49, "Weekly news", own)), None);
-    // A notice in the same shape has no article to read.
-    let notice = articles("gh_000000000001", false);
+    let articles = |publisher: &str, url: Option<&str>, readable: bool| {
+        json!({
+            "kind": "official_account_articles",
+            "accountId": publisher,
+            "items": [{
+                "index": 0,
+                "title": "Weekly news",
+                "url": url,
+                "articleReadable": readable,
+            }]
+        })
+    };
+    let query_article = "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc";
+    let short_article = "https://mp.weixin.qq.com/s/AbCd123";
+    assert_eq!(
+        preview(&message(
+            49,
+            "Weekly news",
+            articles("gh_000000000001", Some(query_article), true)
+        )),
+        None
+    );
+    assert_eq!(
+        preview(&message(
+            49,
+            "Weekly news",
+            articles("gh_000000000001", Some(short_article), true)
+        )),
+        None
+    );
+    // A notice in the same shape has no readable article, or links to a non-article page on mp.weixin.qq.com.
+    let notice = articles("gh_000000000001", None, false);
     assert_eq!(
         preview(&message(49, "", notice)).as_deref(),
         Some("Weekly news")
     );
-    let mut untitled = articles("gh_000000000001", false);
+    for non_article_url in [
+        Some("https://mp.weixin.qq.com/mp/wapredirect?url=https%3A%2F%2Fexample.com"),
+        Some("https://mp.weixin.qq.com/subscribe"),
+        Some("https://mp.weixin.qq.com/s/../mp/profile_ext"),
+        Some("https://example.com/s/123"),
+        None,
+    ] {
+        let mp_notice = articles("gh_000000000001", non_article_url, true);
+        assert_eq!(
+            preview(&message(49, "", mp_notice)).as_deref(),
+            Some("Weekly news")
+        );
+    }
+    let mut untitled = articles("gh_000000000001", None, false);
     untitled["items"] = json!([{"title":""},{"title":"Second"}]);
     let untitled = preview(&message(49, "", untitled));
     assert_eq!(untitled.as_deref(), Some("Second"));
     // An older account, whose ID does not start with `gh_`.
-    let older = |publisher: &str| json!({"threadId":"examplenews","direction":"incoming","type":49,"appMessageType":5,"summary":articles(publisher, true)});
+    let older = |publisher: &str| {
+        json!({
+            "threadId": "examplenews",
+            "direction": "incoming",
+            "type": 49,
+            "appMessageType": 5,
+            "summary": articles(publisher, Some(query_article), true),
+        })
+    };
     assert_eq!(preview(&older("examplenews")), None);
     // Articles of another account, passed on in a chat, still alert.
     let passed_on = preview(&older("gh_000000000001"));
     assert_eq!(passed_on.as_deref(), Some("Shared link"));
 
-    // A payment receipt, titled with the account that sent it.
+    // A payment receipt, titled with the account that sent it, still alerts even if it links to an article.
     let receipt = message(
         49,
         "[Notification] Payment received",
-        json!({"kind":"template_notification","title":"Payment received","subtitle":"Amount 1.00\nStatus Done","accountName":"Example Pay","fields":[{"label":"Amount","value":"1.00"},{"label":"Status","value":"Done"}]}),
+        json!({
+            "kind": "template_notification",
+            "title": "Payment received",
+            "subtitle": "Amount 1.00\nStatus Done",
+            "accountName": "Example Pay",
+            "url": short_article,
+            "fields": [
+                {"label": "Amount", "value": "1.00"},
+                {"label": "Status", "value": "Done"}
+            ]
+        }),
     );
     assert_eq!(
         preview(&receipt).as_deref(),
@@ -768,8 +826,12 @@ fn official_accounts_alert_for_notices_but_not_for_articles() {
         notification_heading(&thread, &receipt, None),
         ("Example Pay".into(), None)
     );
-    let plain =
-        json!({"kind":"template_notification","title":"Parcel","subtitle":"Out for delivery"});
+    let plain = json!({
+        "kind": "template_notification",
+        "title": "Parcel",
+        "subtitle": "Out for delivery",
+        "url": query_article
+    });
     assert_eq!(
         preview(&message(49, "", plain)).as_deref(),
         Some("Parcel · Out for delivery")
