@@ -23,6 +23,7 @@ const IDLE_THREAD_STATE: AssistantThreadState = {
   events: EMPTY_EVENTS,
   latestSeq: 0,
   stagedQuote: null,
+  stagedPrompt: null,
   attachChatContext: true,
   sending: false,
   stopping: false,
@@ -319,6 +320,15 @@ export const assistantStore = {
     updateThread(scopeKey(scope), { stagedQuote: null });
   },
 
+  /** Holds a prompt for the next Workplace Copilot visit. */
+  stagePrompt(scope: AppScope, prompt: string): void {
+    updateThread(scopeKey(scope), { stagedPrompt: prompt });
+  },
+
+  clearPrompt(scope: AppScope): void {
+    updateThread(scopeKey(scope), { stagedPrompt: null });
+  },
+
   setAttachChatContext(scope: AppScope, attach: boolean): void {
     updateThread(scopeKey(scope), { attachChatContext: attach });
   },
@@ -356,6 +366,7 @@ export const assistantStore = {
         status: "ready",
         sending: false,
         stagedQuote: null,
+        stagedPrompt: null,
         sessions: upsertSession(latest.sessions, res.session),
         events,
         latestSeq: Math.max(latest.latestSeq, res.event.seq),

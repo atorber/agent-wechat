@@ -3,6 +3,7 @@ import { t } from "../../i18n.ts";
 import { messageSummary } from "../../thread-preview.ts";
 import type { AppDefinition } from "../types.ts";
 import { AssistantPanel } from "./assistant-panel.tsx";
+import { WorkplaceAssistantEntry } from "./workplace-assistant-view.tsx";
 import { assistantStore } from "./assistant-store.ts";
 
 export const assistantApp: AppDefinition = {
@@ -11,6 +12,8 @@ export const assistantApp: AppDefinition = {
   label: () => t("sidePanel.apps.assistant.label"),
   description: (name) => t("sidePanel.apps.assistant.description", { name }),
   Panel: AssistantPanel,
+  workplaceEnabled: true,
+  WorkplaceView: WorkplaceAssistantEntry,
   messageAction: {
     id: "ask-assistant",
     label: () => t("assistant.askAction"),

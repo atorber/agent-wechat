@@ -867,3 +867,147 @@ async fn byok_turn_can_be_stopped_and_settles_idle() {
     assert!(kinds.contains(&"status"), "events: {kinds:?}");
     assert!(!kinds.contains(&"assistant_message"), "events: {kinds:?}");
 }
+
+#[tokio::test]
+async fn dsh_prompts_inject_soul_for_work_circle_only_and_workplace_knowledge_for_global_copilot() {
+    let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("dsh-knowledge.log");
+    let mock_bin = write_mock_dsh(&dir, &log_path, "hang_then_reply");
+    let dsh_home = dir.path().join("dsh-home");
+    fs::create_dir_all(&dsh_home).unwrap();
+    let options = AssistantRuntimeOptions {
+        dsh_bin: Some(mock_bin),
+        dsh_home: Some(dsh_home),
+        default_provider: Some("deepseek-official".to_string()),
+        default_model: Some("deepseek-chat".to_string()),
+    };
+    let db = DbPool::open_in_memory().unwrap();
+    let app = build_router_with_modules(
+        vec![Box::new(AssistantApp::with_options(options))],
+        db.clone(),
+        dir.path().join("data"),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Seed Work Circle + Soul and a todo through the same apps.db the router owns.
+    db.run(|conn| {
+        conn.execute_batch(
+            r#"
+            INSERT INTO work_circle_items
+              (server_id, account_id, thread_id, kind, display_name, company, stage, pinned_note,
+               next_followup_at, followup_reminded_at, created_at, updated_at)
+            VALUES
+              ('srv-1', 'acc-1', 'chat-1', 'direct', 'Alice Chen', 'Acme', 'renewal',
+               'Prefers a short executive summary', NULL, NULL, 100, 100),
+              ('srv-1', 'acc-1', 'chat-2', 'direct', 'Bob Li', 'Contoso', 'proposal',
+               'Follow up on pricing', NULL, NULL, 100, 100);
+            INSERT INTO persona_profiles
+              (server_id, account_id, thread_id, kind, relationship, attitude_and_style,
+               my_role, ai_guidance, updated_at)
+            VALUES
+              ('srv-1', 'acc-1', 'chat-1', 'direct', 'Long-term customer', 'Direct and pragmatic',
+               'Account owner', 'Lead with the decision', 100);
+            CREATE TABLE todo_items (
+              id TEXT PRIMARY KEY, server_id TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL,
+              thread_id TEXT NOT NULL, text TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0,
+              source_message_id TEXT, source_sender_name TEXT, created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL, due_at INTEGER, remind_at INTEGER, reminded_at INTEGER,
+              priority TEXT NOT NULL DEFAULT 'normal'
+            );
+            INSERT INTO todo_items
+              (id, server_id, account_id, thread_id, text, completed, created_at, updated_at,
+               due_at, priority)
+            VALUES
+              ('todo-wc', 'srv-1', 'acc-1', 'chat-1', 'Send Alice renewal options', 0,
+               100, 100, 1700000000000, 'high');
+            "#,
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Helper: create a scoped session, submit one turn, and wait for the idle session.
+    async fn run_turn(app: &Router, log_path: &Path, thread_id: &str, text: &str) -> String {
+        let (status, created) = send(
+            app,
+            Method::POST,
+            "/v1/apps/assistant/sessions",
+            Some(json!({
+                "serverId": "srv-1", "accountId": "acc-1", "threadId": thread_id
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "create body: {created}");
+        let sid = created["session"]["id"].as_str().unwrap().to_string();
+        let (status, queued) = send(
+            app,
+            Method::POST,
+            &format!("/v1/apps/assistant/sessions/{sid}/messages"),
+            Some(json!({
+                "serverId": "srv-1", "accountId": "acc-1", "threadId": thread_id,
+                "text": text
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "queued body: {queued}");
+        let mut after_seq = queued["event"]["seq"].as_i64().unwrap();
+        for _ in 0..20 {
+            let (_, polled) = send(
+                app,
+                Method::GET,
+                &format!(
+                    "/v1/apps/assistant/sessions/{sid}/events?serverId=srv-1&accountId=acc-1&threadId={thread_id}&afterSeq={after_seq}&waitMs=1000"
+                ),
+                None,
+            )
+            .await;
+            after_seq = polled["latestSeq"].as_i64().unwrap();
+            if polled["session"]["status"] == "idle" {
+                break;
+            }
+        }
+        // DSH receives the knowledge prefix in the session/query content block.
+        let raw = fs::read_to_string(log_path).unwrap();
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame["method"] == "session/query")
+            .filter_map(|frame| {
+                frame["params"]["contentBlocks"][0]["text"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .rfind(|prompt| prompt.contains(text))
+            .expect("session/query prompt should be logged")
+    }
+
+    // Single chat in the Work Circle gets its own <soul_context>.
+    let work_circle_prompt = run_turn(&app, &log_path, "chat-1", "First turn").await;
+    assert!(work_circle_prompt.contains("<soul_context>"));
+    assert!(work_circle_prompt.contains("Alice Chen"));
+    assert!(work_circle_prompt.contains("Long-term customer"));
+    assert!(work_circle_prompt.contains("Lead with the decision"));
+    assert!(!work_circle_prompt.contains("<workplace_knowledge>"));
+    assert!(
+        !work_circle_prompt.contains("Bob Li"),
+        "other threads never leak into a chat"
+    );
+
+    // A regular chat outside the Work Circle gets no injected context.
+    let outside_prompt = run_turn(&app, &log_path, "chat-outside", "Outside turn").await;
+    assert!(!outside_prompt.contains("<soul_context>"));
+    assert!(!outside_prompt.contains("<workplace_knowledge>"));
+    assert!(outside_prompt.contains("Outside turn"));
+
+    // Global Copilot gets Workplace tables but not raw chats or single-chat Soul blocks.
+    let global_prompt = run_turn(&app, &log_path, "__workplace__", "Prepare my morning").await;
+    assert!(global_prompt.contains("<workplace_knowledge>"));
+    assert!(global_prompt.contains("</workplace_knowledge>"));
+    assert!(global_prompt.contains("Alice Chen"));
+    assert!(global_prompt.contains("Bob Li"));
+    assert!(global_prompt.contains("Send Alice renewal options"));
+    assert!(global_prompt.contains("Prepare my morning"));
+    assert!(!global_prompt.contains("<soul_context>"));
+}

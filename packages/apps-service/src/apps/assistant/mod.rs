@@ -3,6 +3,7 @@ pub mod protocol;
 pub mod routes;
 pub mod runtime;
 pub mod store;
+pub mod workplace_context;
 
 use crate::{
     apps::assistant::{
@@ -113,6 +114,7 @@ impl AppModule for AssistantApp {
         };
         Router::new()
             .route("/status", get(routes::get_status))
+            .route("/today-summary", get(workplace_context::today_summary))
             .route("/settings", patch(routes::update_settings))
             .route(
                 "/sessions",

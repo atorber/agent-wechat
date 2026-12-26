@@ -58,8 +58,8 @@ test("APP_REGISTRY enables Workplace views via app definitions for every workpla
   assert.equal(isWorkplaceAppEnabled(getApp("files")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("links")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("notes")), true);
-  assert.equal(isWorkplaceAppEnabled(getApp("assistant")), false);
-  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 6);
+  assert.equal(isWorkplaceAppEnabled(getApp("assistant")), true);
+  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 7);
   assert.equal(APP_REGISTRY[0].id, "context");
 });
 

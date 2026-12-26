@@ -20,6 +20,10 @@ export type AssistantTimelineProps = {
   resolvingRequestIds: string[];
   onQuickPrompt: (prompt: string) => void;
   onRetryStatus: () => void;
+  /** Optional Workplace-specific heading for the empty timeline. */
+  emptyTitle?: string;
+  /** Optional Workplace-specific hint for the empty timeline. */
+  emptyHint?: string;
 };
 
 /** Renders the AI Assistant conversation timeline, tool activity, and inline approval cards. */
@@ -35,6 +39,8 @@ export function AssistantTimeline({
   resolvingRequestIds,
   onQuickPrompt,
   onRetryStatus,
+  emptyTitle,
+  emptyHint,
 }: AssistantTimelineProps) {
   const resolvedApprovals = new Map<string, ApprovalOutcome>();
   const resolvedQuestions = new Set<string>();
@@ -98,8 +104,8 @@ export function AssistantTimeline({
         <span className="side-panel-placeholder-icon" aria-hidden="true">
           <Sparkles size={22} strokeWidth={1.6} />
         </span>
-        <h3>{t("assistant.emptyTitle")}</h3>
-        <p>{t("assistant.emptyHint", { name: conversationTitle })}</p>
+        <h3>{emptyTitle ?? t("assistant.emptyTitle")}</h3>
+        <p>{emptyHint ?? t("assistant.emptyHint", { name: conversationTitle })}</p>
         {chatBridge && (
           <div className="assistant-quick-prompts">
             <button type="button" className="assistant-chip-btn" onClick={() => onQuickPrompt(t("assistant.promptSummarize"))}>

@@ -149,6 +149,8 @@ export type AssistantThreadState = {
   events: AssistantTimelineEvent[];
   latestSeq: number;
   stagedQuote: QuotedChatMessage | null;
+  /** One-shot prompt handed over from another Workplace surface (such as Today quick ask). */
+  stagedPrompt: string | null;
   attachChatContext: boolean;
   sending: boolean;
   stopping: boolean;

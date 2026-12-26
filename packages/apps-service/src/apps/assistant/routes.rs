@@ -502,6 +502,51 @@ pub async fn delete_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The Global Copilot uses the account-wide `__workplace__` scope; every
+/// other Assistant session is a single chat scoped to its Work Circle.
+fn is_workplace_scope(scope: &AppScope) -> bool {
+    scope.thread_id == "__workplace__"
+}
+
+/// Reads and formats the prompt context for one Assistant turn. For a single
+/// chat this is its saved SoulContext (if the chat is in the Work Circle); for
+/// Global Copilot it is the size-bounded Workplace knowledge block.
+async fn build_turn_knowledge(
+    state: &AssistantState,
+    scope: &AppScope,
+    text: &str,
+) -> Result<Option<String>, ApiError> {
+    if is_workplace_scope(scope) {
+        return crate::apps::assistant::workplace_context::build_workplace_knowledge(
+            &state.ctx.db,
+            &scope.server_id,
+            &scope.account_id,
+            text,
+        )
+        .await;
+    }
+    let server_id = scope.server_id.clone();
+    let account_id = scope.account_id.clone();
+    let thread_id = scope.thread_id.clone();
+    state
+        .ctx
+        .db
+        .run(move |conn| {
+            let bundle = crate::core::soul::load_thread_soul_bundle(
+                conn,
+                &server_id,
+                &account_id,
+                &thread_id,
+            )?;
+            Ok(crate::core::soul::format_thread_soul_prompt(&bundle))
+        })
+        .await
+}
+
+fn prepend_knowledge(knowledge: &str, prompt: String) -> String {
+    format!("{knowledge}\n\n{prompt}")
+}
+
 fn format_prompt_for_dsh(
     text: &str,
     quoted: Option<&QuotedChatMessage>,
@@ -551,6 +596,7 @@ async fn send_byok_message(
     text: String,
     context: Vec<ChatContextMessage>,
     quoted: Option<QuotedChatMessage>,
+    knowledge: Option<String>,
 ) -> Result<(StatusCode, Json<SendMessageResponse>), ApiError> {
     let Some((provider_id, model)) = byok_route(state).await? else {
         return Err(ApiError::unavailable(UNCONFIGURED_MESSAGE));
@@ -574,7 +620,10 @@ async fn send_byok_message(
         })),
         "contextCount": context.len(),
     });
-    let prompt_text = format_prompt_for_dsh(&text, quoted.as_ref(), &context);
+    let mut prompt_text = format_prompt_for_dsh(&text, quoted.as_ref(), &context);
+    if let Some(knowledge) = knowledge.as_deref() {
+        prompt_text = prepend_knowledge(knowledge, prompt_text);
+    }
     let session = store::mark_turn_started(
         &state.ctx.db,
         existing.id.clone(),
@@ -736,8 +785,13 @@ pub async fn send_message(
     if context.len() > MAX_CONTEXT_MESSAGES {
         return Err(ApiError::bad_request("chatContext exceeds 80 messages"));
     }
+    // Resolve the scoped SoulContext (or Global Copilot Workplace knowledge)
+    // before either engine path builds its prompt. The Work Circle whitelist
+    // and Workplace tables are the only sources; raw chats are never read here.
+    let knowledge = build_turn_knowledge(&state, &scope, &text).await?;
 
     let existing = store::get_session_scoped(&state.ctx.db, id.clone(), scope).await?;
+
     if existing.status == SessionStatus::Running {
         return Err(ApiError::conflict(
             "assistant session is already processing a message",
@@ -747,7 +801,15 @@ pub async fn send_message(
     if has_llm_tables(&state).await?
         && resolve_engine_for_state(&state).await?.engine == ActiveEngine::Byok
     {
-        return send_byok_message(&state, existing, text, context, body.quoted_message).await;
+        return send_byok_message(
+            &state,
+            existing,
+            text,
+            context,
+            body.quoted_message,
+            knowledge,
+        )
+        .await;
     }
     let settings = store::load_settings(&state.ctx.db).await?;
     let cfg = resolve_runtime_config(
@@ -780,7 +842,10 @@ pub async fn send_message(
         })),
         "contextCount": context.len(),
     });
-    let prompt_text = format_prompt_for_dsh(&text, body.quoted_message.as_ref(), &context);
+    let mut prompt_text = format_prompt_for_dsh(&text, body.quoted_message.as_ref(), &context);
+    if let Some(knowledge) = knowledge.as_deref() {
+        prompt_text = prepend_knowledge(knowledge, prompt_text);
+    }
 
     let session = store::mark_turn_started(
         &state.ctx.db,
