@@ -2,128 +2,108 @@
 
 [English](README.md) | 简体中文
 
-**面向桌面端、AI 智能体与自动化的开源微信替代客户端。**
+**基于 [thisnick/agent-wechat](https://github.com/thisnick/agent-wechat) 的 Fork，围绕其桌面端进行二次开发，把个人微信打造成个人工作台。**
 
-以原生桌面应用、命令行（CLI）、HTTP API 或 AI 智能体的方式使用微信，无需运行官方微信客户端。基于官方 Linux 版微信实现，Agent WeChat 致力于将完整的微信客户端能力带到桌面端、CLI、API 与你的 AI 智能体。
+个人微信解决了聊天，但缺少企业微信、飞书、钉钉里常用的应用层：待办、日报、AI 助手，以及把这些串联起来的工作台。本项目保留上游原生的微信桌面端与本地 Hub 作为底座，聚焦其上的二次开发——可扩展的微信应用平台、开箱即用的工作台应用和消息推送。目标是让个人微信拥有媲美企业微信、飞书、钉钉的使用体验，同时坚持本地优先，并让应用数据与微信 Profile 保持分离。
 
-[快速上手](#快速上手) · [为什么选择 Agent WeChat](#为什么选择-agent-wechat) · [功能支持](#功能支持) · [OpenClaw](#openclaw) · [文档](https://thisnick.github.io/agent-wechat/zh-cn/) · [下载](https://github.com/thisnick/agent-wechat/releases)
+[新增能力](#新增能力) · [构建与运行](#构建与运行) · [开发微信应用](#开发微信应用) · [与上游的关系](#与上游的关系)
 
-## 效果演示
+## 新增能力
 
-https://github.com/user-attachments/assets/62a60a63-18c3-40c0-a450-31c80e4d6070
-
-官方微信客户端与 Agent WeChat 实时对话演示。
-
-![Agent WeChat 桌面端展示引用回复与图片收发；其他会话已模糊处理](docs/public/demo/desktop.jpg)
-
-## 为什么选择 Agent WeChat
-
-- **无需官方客户端，无 RPA。** 使用 Rust 直接与微信通信——不依赖界面模拟点击、无障碍抓取、VNC 容器，也不做易随版本更新失效的 Windows DLL/内存注入。
-- **完整的微信账号 API 与 CLI 能力。** 端到端覆盖日常微信功能：私聊、群聊、原图与原视频、语音消息、微信视频号、表情、语音与视频通话、朋友圈、收藏、转账与好友隐私设置。
-- **面向自动化的功能对等。** 桌面应用、`wx` CLI、HTTP/WebSocket API 与 OpenClaw 插件共享同一套后端，并为脚本和智能体提供更精细的控制能力（JSON CLI、事件流、限定范围 API 令牌、无头媒体通话、离线 Profile 读取）。
-- **兼容官方 Linux Profile。** 可在官方应用关闭时直接读写受支持的 Linux 版微信 Profile，也可完全独立运行。
-- **可嵌入 Rust、WebAssembly 与 Node.js。** 需要底层完全控制权？纯 Rust 实现、兼容 `wasm32` 的 `wechat-protocol` 库无需运行 Daemon，即可直接用于 Node.js/WebAssembly 或你自己的原生应用。
-
-## 快速上手
-
-### 桌面应用
-
-1. 从 [GitHub Releases](https://github.com/thisnick/agent-wechat/releases) 下载安装包（内置界面、`wx` CLI 与 FFmpeg）。
-2. 选择 **使用此设备** 运行本地 Hub，或选择 **连接到其他 Hub**。
-3. 添加微信 Profile 并在手机上确认登录。
-
-详见[桌面端指南](https://thisnick.github.io/agent-wechat/zh-cn/start/desktop/)与[平台验收状态](RELEASING.md#platform-release-candidate-acceptance)。
-
-### CLI 与 HTTP API
-
-```bash
-npm install -g --allow-scripts=@agent-wechat/cli @agent-wechat/cli
-wx serve
-```
-
-在第二个终端中登录（如需接管已备份且已关闭的 Linux 版微信官方 Profile，请加上 `--official`）：
-
-```bash
-wx auth login
-wx chats list
-wx messages send CHAT_ID --text "Hello from wx"
-wx moments list --limit 10
-wx favorites list --limit 10
-wx events --watch
-```
-
-详见[其他安装方式](https://thisnick.github.io/agent-wechat/zh-cn/start/install/)（pnpm、独立二进制、Docker）、[CLI 用法](https://thisnick.github.io/agent-wechat/zh-cn/use/read/)、[HTTP API](https://thisnick.github.io/agent-wechat/zh-cn/api/overview/) 与[服务端部署](https://thisnick.github.io/agent-wechat/zh-cn/start/run/)。如需语音和视频处理，请在 Daemon 主机安装 FFmpeg。
-
-### OpenClaw
-
-安装官方插件，将 AI 智能体接入微信：
-
-```bash
-openclaw plugins install @agent-wechat/agent-wechat
-```
-
-按照 [OpenClaw 安装指南](https://thisnick.github.io/agent-wechat/zh-cn/start/openclaw/)选择账号并配置私聊/群聊白名单（默认禁用）。智能体可直接使用多模态文本、视觉图片、语音转写与原生语音回复、视频/文件附件、表情、语音通话、`@` 提醒门控，以及 19 个结构化工具（`wechat_history`、`wechat_search`、`wechat_media`、`wechat_forward`、`wechat_contacts`、`wechat_stickers`、`wechat_call`、可选的 `wechat_archive_*` 等）。详见[智能体工具](https://thisnick.github.io/agent-wechat/zh-cn/openclaw/tools/)与[访问策略](https://thisnick.github.io/agent-wechat/zh-cn/openclaw/access/)。
-
-## 功能支持
-
-| 领域 | 支持能力 |
+| 能力 | 说明 |
 | --- | --- |
-| **消息与富媒体内容** | 私聊与群聊；文本、引用回复、`@` 提醒、链接/音乐卡片、名片、位置、接龙、拍一拍、撤回、公众号文章转 Markdown、企业微信媒体，以及逐条/合并转发（1–100 条消息或聊天记录）。 |
-| **媒体与视频号** | 压缩或原画质图片（支持超长截图）与视频；文件；原生 SILK 语音消息（支持播放超 60 秒语音）；聊天/朋友圈/收藏内联 HTTP Range 流式播放视频与视频号；自动下载缓存。 |
-| **语音与视频通话** | 在桌面应用（预览、画中画、分屏聊天）与 `wx calls` 中拨打和接听一对一及群语音/视频通话；通过 `wx calls session` 与通话 WebSocket 运行无头合成/文件通话；OpenClaw 语音通话。 |
-| **朋友圈与收藏** | 浏览时间线与相册、带可见范围发布动态、点赞/评论/回复及下载媒体；创建和编辑富文本收藏笔记（支持最大 200 MiB 附件）、管理标签与导出媒体。 |
-| **联系人、群聊与表情** | 好友申请、备注、标签、星标/黑名单、单聊朋友圈权限；建群/成员/群设置管理；置顶、消息免打扰与折叠的群聊；动态自定义表情与免费官方表情包。 |
-| **转账与红包** | 原位追踪转账与红包状态更新；收款或退回待处理转账，查看或拆开普通红包。 |
-| **官方 Linux Profile** | 在官方客户端关闭时直接读写受支持的 Linux 版微信 Profile（同一时间单一写入者），以及无需 Daemon 或联网的 `wx profiles` 离线读取。 |
+| **工作台** | 左侧导航栏中的账号级工作空间，提供快捷应用、精选应用与独立应用视图。当前已启用待办和日报，其他应用入口显示为即将推出。 |
+| **AI 助手** | 聊天右侧边栏中的助手，由 DeepSeek Harness（`dsh`）驱动。可总结会话、提取待办、起草回复（仅插入输入框，不会自动发送）、附带最近消息作为上下文、引用单条消息、切换模型、管理会话并审批工具调用。 |
+| **日报** | 可在聊天侧边栏为当前会话生成日报，也可在工作台生成覆盖当天全部聊天的账号级总日报，包含摘要、要点与建议待办。历史日期保持只读可查，建议待办可一键加入待办。 |
+| **待办** | 每个聊天的侧边栏待办面板、消息菜单中的 **添加到待办**，以及工作台中汇总全部聊天的待办列表与筛选。 |
+| **消息推送** | 桌面端 **设置 → 消息推送** 会把每条新的实时入站消息以 JSON（`type: "message.committed"` 加消息正文）POST 到配置的 HTTP Webhook，支持失败重试并展示投递状态。它可以作为自建机器人与自动化流程的入口，接入企业微信、飞书、钉钉风格的推送工作流。 |
+| **应用平台** | 独立的 Rust `apps-service`（axum + SQLite）承载应用模块，支持按应用迁移与作用域隔离。桌面端将其作为内置 sidecar 启动，并通过 IPC 代理 API 请求；浏览器或远程部署可通过 HTTP 访问同一服务，实现多端同步。前端只需在注册表中登记一次，应用即可出现在聊天头部侧边栏、消息菜单和工作台中。 |
 
-搜索范围覆盖本地已存储历史；不支持付费表情包；OpenClaw 通话仅支持语音。各功能的详细边界与限制请查阅[完整文档](https://thisnick.github.io/agent-wechat/zh-cn/)。
+应用注册表中已预留链接、文件、笔记等"即将推出"入口。后续方向是持续扩展工作台应用套件，把日常微信聊天沉淀为待办、总结与助手工作流，同时不替换用户已经习惯的微信客户端。
 
-## 架构与库
+## 构建与运行
+
+### 从源码构建桌面端
+
+环境要求：Node.js 24+、pnpm 9.15.4、Rust 1.93.1（含 rustfmt 与 clippy），以及对应平台的 [Tauri 依赖](https://v2.tauri.app/start/prerequisites/)。上游提供的预构建安装包不包含本 Fork 的应用，因此请从本仓库构建桌面端。
+
+```bash
+# 示例：macOS Apple silicon
+TARGET=aarch64-apple-darwin
+pnpm install --frozen-lockfile
+pnpm --filter @agent-wechat/shared build
+cargo build --release --locked --manifest-path packages/native-client-rust/Cargo.toml --target "$TARGET" -p wx-native
+cargo build --release --locked --target "$TARGET" --manifest-path packages/apps-service/Cargo.toml
+pnpm --filter @agent-wechat/desktop prepare:sidecars --target "$TARGET"
+pnpm --filter @agent-wechat/desktop app:build --target "$TARGET" --bundles app
+```
+
+| 平台 | `TARGET` | `--bundles` |
+| --- | --- | --- |
+| macOS，Apple silicon | `aarch64-apple-darwin` | `app` 或 `dmg` |
+| Windows，x64 | `x86_64-pc-windows-msvc` | `nsis` |
+| Windows，ARM64 | `aarch64-pc-windows-msvc` | `nsis` |
+| Linux，x64 | `x86_64-unknown-linux-gnu` | `deb` |
+| Linux，ARM64 | `aarch64-unknown-linux-gnu` | `deb` |
+
+`prepare:sidecars` 会复制 `wx` 与新构建的 `apps-service`，并下载经过 SHA-256 校验的固定版本 FFmpeg 与 FFprobe。
+
+启动应用后选择 **使用此设备**，添加微信账号并在手机上确认登录。应用可从聊天头部的应用菜单、右侧边栏、消息菜单和 **工作台** 打开。AI 助手需要安装 `@deepseek-ai/dsh` 并配置模型服务商；`apps-service` 会依次通过已保存设置、`APPS_DSH_BIN`、`PATH` 与常见安装位置查找 `dsh`。
+
+桌面端生命周期、密钥环、通知与更新见 [packages/desktop/README.md](packages/desktop/README.md)；服务参数、路由、AI 助手配置与测试见 [packages/apps-service/README.md](packages/apps-service/README.md)。
+
+### 无需微信账号预览界面
+
+```bash
+# 终端 1：应用后端
+cargo run --manifest-path packages/apps-service/Cargo.toml -- --port 6180 --data-dir ./data --cors-origin http://127.0.0.1:5173
+
+# 终端 2：使用合成聊天的客户端界面
+pnpm install --frozen-lockfile
+pnpm client:dev --seed
+```
+
+打开 `http://127.0.0.1:5173`。应用会连接真实的 `apps-service`，只有微信数据是合成的。
+
+## 开发微信应用
 
 ```mermaid
 flowchart LR
-  Desktop[桌面与 Web 应用] --> API[HTTP、SSE 与通话 WS]
-  CLI[wx CLI] --> API
-  Agents[OpenClaw 与自定义脚本] --> API
-  subgraph Host[你的设备或服务器]
-    API --> Daemon[Rust Daemon / wechat-hub]
-    Daemon --> Profile[(微信 Profile)]
-    Daemon --> Store[(凭据、任务与事件)]
+  subgraph DESKTOP["桌面端"]
+    UI["client-ui<br/>工作台 · 侧边栏 · 消息菜单"]
+    IPC["apps_service_request IPC 代理"]
+    UI --> IPC
+    UI --> HUB["本地微信 Hub"]
   end
-  Custom[Rust / Node.js WASM 应用] --> Crates[wechat-protocol 等已发布库]
-  Daemon --> Crates
-  Crates <--> WeChat[微信服务器]
+  IPC --> SVC["apps-service sidecar<br/>todo · assistant · report"]
+  UI -.->|"浏览器 / 远程 HTTP"| SVC
+  SVC --> DB[("apps.db")]
 ```
 
-希望跳过 Daemon 直接基于协议开发？可使用发布在 [crates.io](https://crates.io/crates/wechat-protocol) 上的底层库：
+一个应用由三部分组成：
 
-- **`wechat-protocol`** —— 异步、纯 Rust 实现（无 OpenSSL 依赖），支持编译到 **`wasm32-unknown-unknown`** 并提供可插拔传输层，可直接在 **Node.js / WebAssembly** 或原生应用中运行。
-- **`wechat-profile`、`wechat-calls`、`wechat-media`、`wechat-platform`** —— 官方 Linux Profile 读写、通话会话/Opus/PCM 与媒体/表情处理库。
-- **`wechat-hub`** —— 将完整的 `wx serve` 后端直接嵌入你自己的 Rust 可执行文件。
+| 部分 | 位置 | 需要做什么 |
+| --- | --- | --- |
+| **后端模块** | `packages/apps-service/src/apps/<id>/` | 实现 `AppModule`（`id`、`manifest`、`migrations`、`router`），表名使用 `<id>_` 前缀，按 `(serverId, accountId, threadId)` 隔离数据，并在 `src/apps/mod.rs` 中注册模块。 |
+| **界面注册** | `packages/client-ui/src/apps/` | 添加 `AppDefinition` 并在 `registry.ts` 中注册。应用会出现在聊天头部的应用菜单与侧边栏中，可声明消息菜单动作，也可通过 `workplace-workspace.tsx` 的 `WORKPLACE_ENABLED_APPS` 提供工作台视图。 |
+| **数据与传输** | `apps.db` / `apps-service` | 应用数据保存在 `apps.db`，不写入 `localStorage` 或官方微信 Profile。桌面端通过 `apps_service_request` 访问服务；浏览器和远程部署通过 HTTP 访问。 |
 
-详见[架构指南](https://thisnick.github.io/agent-wechat/zh-cn/how-it-works/architecture/)与[使用 Rust 库](https://thisnick.github.io/agent-wechat/zh-cn/api/rust/)。
+开发文档：
 
-## 基于 Agent WeChat 构建
+- [应用架构](docs/src/content/docs/zh-cn/apps/architecture.mdx)（[English](docs/src/content/docs/apps/architecture.mdx)）
+- [应用开发](docs/src/content/docs/zh-cn/apps/develop.mdx)（[English](docs/src/content/docs/apps/develop.mdx)）
+- [apps-service README](packages/apps-service/README.md)
 
-- [LiteTalk（小而美）](https://github.com/teest114514/LiteTalk) —— SwiftUI iPhone 客户端，直连微信，无需常驻 Hub。
-- [whochats](https://github.com/bbkingisking/whochats) —— 基于 Agent WeChat 后端的 Rust/GPUI 轻量桌面客户端。
+## 与上游的关系
 
-## 无需账号即可体验
+本项目 Fork 自 [thisnick/agent-wechat](https://github.com/thisnick/agent-wechat)。原生微信实现、本地 Hub、`wx` CLI 与 HTTP API、OpenClaw 集成以及桌面端基础壳来自上游，它们保留在仓库中并会定期合并上游更新。本 Fork 的改动主要集中在：
 
-使用内置模拟器的合成会话与媒体在本地预览客户端界面：
+- `packages/apps-service/` —— 独立的 apps 后端，作为桌面端 sidecar 打包
+- `packages/client-ui/src/apps/` 与 `packages/client-ui/src/workplace/` —— 应用注册表、侧边栏面板与工作台
+- `packages/desktop/src-tauri/src/apps_service.rs`、`webhooks.rs` 与消息推送设置 —— sidecar 生命周期、IPC 代理与消息 Webhook
+- `docs/src/content/docs/apps/` —— 应用架构与开发指南
 
-```bash
-pnpm install --frozen-lockfile
-pnpm client:dev
-```
-
-正在使用 Agent WeChat？欢迎在[讨论区分享你的项目](https://github.com/thisnick/agent-wechat/discussions/954)，或参与[用途投票](https://github.com/thisnick/agent-wechat/discussions/955)与[部署方式投票](https://github.com/thisnick/agent-wechat/discussions/956)（本软件不收集任何遥测数据）。参与贡献请查阅 [AGENTS.md](AGENTS.md) 与[源码构建指南](https://thisnick.github.io/agent-wechat/zh-cn/contribute/build/)；演示脚本位于 [docs/demo/video](docs/demo/video/README.md) 与 [docs/demo/gallery](docs/demo/gallery/README.md)。
-
-## 贡献者
-
-<a href="https://github.com/thisnick/agent-wechat/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=thisnick/agent-wechat" alt="贡献者" />
-</a>
+基础客户端能力、CLI/API 用法以及与微信本身相关的说明，请参考[上游仓库](https://github.com/thisnick/agent-wechat)及其文档。与微信应用及桌面端增强相关的问题和改动请提交到本仓库。
 
 ## 许可证
 
@@ -131,7 +111,7 @@ Agent WeChat 采用 [MIT 许可证](LICENSE)发布。你可以使用、修改、
 
 许可证只涵盖本项目的代码，不涵盖微信本身：
 
-- Agent WeChat 是独立项目，并非由腾讯开发，也未获腾讯认可。
+- Agent WeChat 是独立项目，并非由腾讯开发，也未获腾讯认可；本 Fork 除 Fork 关系外，与上游维护者没有隶属关系。
 - 微信自身的条款仍适用于你的账号，微信可能会限制使用非官方客户端的账号。
 
 第三方组件声明见 [THIRD_PARTY_NOTICES.txt](packages/cli/THIRD_PARTY_NOTICES.txt) 与 [OFL.txt](docs/demo/video/fonts/OFL.txt)。
