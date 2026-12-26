@@ -35,11 +35,12 @@ pub(super) enum Retry {
 }
 
 impl Core {
-    /// Read the ClawBot stream, and leave a failure to `retry` and pages past
-    /// the limit to the next heartbeat. A rejected session ends the push session
-    /// instead; WeChat sends a new notice whenever one starts.
-    /// Then read the contact records of chats that have none, which waits for
-    /// the next notice when it fails.
+    /// Read the ClawBot stream, leaving transient failures to `retry` and pages
+    /// past the limit to the next heartbeat. A rejected session ends the push
+    /// session instead; a non-session service refusal clears the retry and
+    /// waits for the next notice or reconnect so a lasting refusal cannot repeat
+    /// on every heartbeat. Then read the contact records of chats that have
+    /// none, which waits for the next notice when it fails.
     pub(super) async fn clawbot_sync_with(
         self: &Arc<Self>,
         account: &str,
@@ -50,16 +51,46 @@ impl Core {
             .await
     }
 
-    /// Catch up on ClawBot messages when the push session connects, marking
-    /// the stream caught up so subsequent live replies alert, and refresh all
-    /// saved ClawBot contact records once.
+    /// Catch up on ClawBot messages when the push session connects, only when
+    /// the account already has a saved ClawBot stream position or a saved
+    /// ClawBot chat. Accounts without either wait for the first push notice so
+    /// ordinary accounts never send ClawBot requests on connect.
     pub(super) async fn clawbot_sync_on_connect(
         self: &Arc<Self>,
         account: &str,
         fence: &SessionFence,
     ) -> Result<()> {
+        if self.upstream.kind() == crate::upstream::UpstreamKind::Simulator {
+            return Ok(());
+        }
+        let guard = self.lock_account(account).await?;
+        let core = self.clone();
+        let owned = account.to_owned();
+        let active = fence.clone();
+        let has_state = blocking(move || {
+            let _guard = guard;
+            core.push_state(&owned, &active)?;
+            core.has_clawbot_state(&owned)
+        })
+        .await;
+        let has_state = match has_state {
+            Ok(has_state) => has_state,
+            Err(error) => return self.sync_outcome(crate::SyncWork::ClawBotSyncFailed, Err(error)),
+        };
+        if !has_state {
+            return Ok(());
+        }
         self.clawbot_sync_and_refresh(account, fence, Retry::Heartbeat, false)
             .await
+    }
+
+    /// Whether `account` already has either a saved ClawBot stream position or
+    /// at least one saved ClawBot chat in its profile.
+    fn has_clawbot_state(&self, account: &str) -> Result<bool> {
+        if self.store.runtime(account, POSITION)?.is_some() {
+            return Ok(true);
+        }
+        Ok(!self.clawbot_chats(account, false)?.is_empty())
     }
 
     async fn clawbot_sync_and_refresh(

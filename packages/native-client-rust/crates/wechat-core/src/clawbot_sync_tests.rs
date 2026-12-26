@@ -333,7 +333,85 @@ async fn clear_ephemeral_account_caches_drops_pending_clawbot_retries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn connect_sync_catches_up_and_restores_live_alerts_after_restart() {
+async fn connect_sync_skips_accounts_without_clawbot_state_and_alerts_after_first_backlog() {
+    let live = message(1, BOT, OWN, "live reply", 14, 1_700_000_010);
+    let f = fixture(
+        OWN,
+        vec![
+            page(1, true, vec![question()]),
+            page(2, false, vec![answer()]),
+            page(3, false, vec![live]),
+        ],
+    );
+    // An ordinary account with neither a saved position nor a saved ClawBot chat
+    // makes zero ClawBot requests on connect and leaves CAUGHT_UP unset.
+    f.core
+        .clawbot_sync_on_connect("one", &f.fence)
+        .await
+        .unwrap();
+    assert!(f.bot.sent.lock().unwrap().is_empty());
+    assert!(f.bot.contacts.lock().unwrap().is_empty());
+    assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_none());
+    assert!(f.store.runtime("one", POSITION).unwrap().is_none());
+
+    // First push notice drains the initial backlog as catchup, then sets CAUGHT_UP.
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_some());
+    assert_eq!(origins(&f.store), ["catchup", "catchup"]);
+
+    // First live reply after that backlog emits as live so it alerts.
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    assert_eq!(origins(&f.store), ["catchup", "catchup", "live"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_sync_runs_once_with_saved_position_and_restores_live_alerts_after_restart() {
+    let live = message(1, BOT, OWN, "live reply", 14, 1_700_000_010);
+    let f = fixture(
+        OWN,
+        vec![
+            page(2, false, vec![question()]),
+            page(3, false, vec![answer()]),
+            page(4, false, vec![live]),
+        ],
+    );
+    let saved = f.core.vault.seal("one", POSITION, &[1]).unwrap();
+    f.store.put_runtime("one", POSITION, &saved).unwrap();
+
+    // Saved position triggers exactly one ClawBot sync on connect.
+    f.core
+        .clawbot_sync_on_connect("one", &f.fence)
+        .await
+        .unwrap();
+    assert_eq!(*f.bot.sent.lock().unwrap(), [vec![1]]);
+    assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_some());
+
+    // Simulate restart clearing CAUGHT_UP, then push reconnect catching up.
+    f.store.clear_runtime("one", CAUGHT_UP).unwrap();
+    f.core
+        .clawbot_sync_on_connect("one", &f.fence)
+        .await
+        .unwrap();
+    assert_eq!(*f.bot.sent.lock().unwrap(), [vec![1], vec![2]]);
+    assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_some());
+    assert_eq!(origins(&f.store), ["catchup", "catchup"]);
+
+    // Next message arriving over live push emits as "live".
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    assert_eq!(origins(&f.store), ["catchup", "catchup", "live"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_sync_runs_with_saved_clawbot_chat_even_without_saved_position() {
     let live = message(1, BOT, OWN, "live reply", 14, 1_700_000_010);
     let f = fixture(
         OWN,
@@ -343,20 +421,23 @@ async fn connect_sync_catches_up_and_restores_live_alerts_after_restart() {
             page(3, false, vec![live]),
         ],
     );
-    f.core
-        .clawbot_sync_on_connect("one", &f.fence)
-        .await
-        .unwrap();
-    assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_some());
-    // Simulate restart clearing CAUGHT_UP, then push reconnect catching up.
+    // Seed a saved ClawBot chat in the profile, then clear POSITION and CAUGHT_UP
+    // (as happens when adopting an official profile that already has a ClawBot chat).
+    f.core.run_clawbot_sync("one", &f.fence).await.unwrap();
+    f.store.clear_runtime("one", POSITION).unwrap();
     f.store.clear_runtime("one", CAUGHT_UP).unwrap();
+    f.bot.sent.lock().unwrap().clear();
+    f.bot.contacts.lock().unwrap().clear();
+
     f.core
         .clawbot_sync_on_connect("one", &f.fence)
         .await
         .unwrap();
+    assert_eq!(*f.bot.sent.lock().unwrap(), [Vec::<u8>::new()]);
+    assert_eq!(f.bot.contacts.lock().unwrap().len(), 1);
     assert!(f.store.runtime("one", CAUGHT_UP).unwrap().is_some());
-    assert_eq!(origins(&f.store), ["catchup", "catchup"]);
-    // Next message arriving over live push emits as "live".
+    assert!(f.store.runtime("one", POSITION).unwrap().is_some());
+
     f.core
         .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
         .await
@@ -677,15 +758,19 @@ async fn service_or_session_errors_do_not_schedule_clawbot_retries() {
         Err(wechat_protocol::ServiceRejected::new(wechat_protocol::Service::ClawBot, -1).into());
     let superseded = Err(anyhow::anyhow!(codes::PUSH_SESSION_SUPERSEDED));
     let f = fixture(OWN, vec![service_refused, superseded]);
+    let saved = f.core.vault.seal("one", POSITION, &[1]).unwrap();
+    f.store.put_runtime("one", POSITION, &saved).unwrap();
     f.core
         .clawbot_sync_on_connect("one", &f.fence)
         .await
         .unwrap();
+    assert_eq!(f.bot.sent.lock().unwrap().len(), 1);
     assert!(!f.core.clawbot_retries.lock().unwrap().contains_key("one"));
     let _ = f
         .core
         .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
         .await;
+    assert_eq!(f.bot.sent.lock().unwrap().len(), 2);
     assert!(!f.core.clawbot_retries.lock().unwrap().contains_key("one"));
 }
 

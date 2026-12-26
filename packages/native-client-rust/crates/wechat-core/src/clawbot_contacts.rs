@@ -54,7 +54,7 @@ impl Core {
     /// The saved ClawBot chats, newest first, as many as one request takes.
     /// Saving a message leaves a contact without flags, so a chat is `missing`
     /// its record while its mute is unknown.
-    fn clawbot_chats(&self, account: &str, missing: bool) -> Result<Vec<String>> {
+    pub(super) fn clawbot_chats(&self, account: &str, missing: bool) -> Result<Vec<String>> {
         let reader = self.profile_reader_owned(account)?;
         let query = wechat_profile::ListQuery {
             search: Some("@weclaw".into()),
