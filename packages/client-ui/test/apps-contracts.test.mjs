@@ -52,13 +52,15 @@ test("getAppMessageActions merges legacy messageAction and messageActions", () =
 });
 
 test("APP_REGISTRY enables Workplace views via app definitions for every workplace app", () => {
+  assert.equal(isWorkplaceAppEnabled(getApp("context")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("todo")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("report")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("files")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("links")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("notes")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("assistant")), false);
-  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 5);
+  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 6);
+  assert.equal(APP_REGISTRY[0].id, "context");
 });
 
 test("AppsClient supports PUT requests over browser fetch", async () => {

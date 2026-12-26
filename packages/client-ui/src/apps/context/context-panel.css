@@ -1,0 +1,490 @@
+.context-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  flex: 1;
+  min-height: 0;
+}
+
+.work-circle-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.work-circle-toggle:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.work-circle-toggle.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+}
+
+.context-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface, #ffffff);
+}
+
+.context-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.context-card-head svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.context-membership-badge {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.context-join-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.context-join-row p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.context-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.context-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.context-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.context-btn-ghost {
+  border-color: var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.context-btn-ghost:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.context-btn-small {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.context-stage-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.context-stage-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.context-stage-pill:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.context-stage-pill.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+}
+
+.context-field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+}
+
+.context-field-row svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.context-field-row input,
+.context-field-row textarea {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.context-field-row textarea {
+  resize: none;
+  min-height: 44px;
+  padding: 8px 0;
+}
+
+.context-field-note {
+  height: auto;
+  align-items: flex-start;
+  padding-top: 8px;
+}
+
+.context-card-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.context-draft-followup {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.context-draft-followup:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.context-draft-followup svg {
+  color: var(--accent);
+}
+
+.context-inline-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--danger, #d93025);
+  font-size: 12px;
+}
+
+.context-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.context-retry:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+/* Soul editor */
+.soul-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.soul-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.soul-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--muted);
+}
+
+.soul-field textarea {
+  min-height: 52px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.soul-field textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.soul-editor-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.soul-draft-preview {
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft, rgba(7, 193, 96, 0.1));
+}
+
+.soul-draft-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--accent);
+}
+
+.soul-draft-preview p {
+  margin: 4px 0 8px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.soul-draft-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.soul-members {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.soul-members-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.soul-members-empty {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.soul-member-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+}
+
+.soul-member-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.soul-member-inherited {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.soul-member-role,
+.soul-member-note {
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface, #ffffff);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 11px;
+}
+
+.soul-member-role {
+  width: 88px;
+}
+
+.soul-member-note {
+  flex: 1;
+}
+
+.soul-member-role:focus,
+.soul-member-note:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* Aggregated cards */
+.context-aggregated {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.context-aggregated-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.context-aggregated-card:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.context-aggregated-icon {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  color: var(--accent);
+  background: var(--accent-soft, rgba(7, 193, 96, 0.12));
+  flex-shrink: 0;
+}
+
+.context-aggregated-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.context-aggregated-title {
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.context-aggregated-row {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+.context-aggregated-empty {
+  font-size: 11px;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.dark .context-card,
+.dark .context-btn-ghost,
+.dark .context-draft-followup,
+.dark .context-inline-error {
+  background: var(--canvas);
+}
+
+.dark .context-field-row,
+.dark .context-stage-pill,
+.dark .soul-field textarea,
+.dark .soul-member-row,
+.dark .context-aggregated-card {
+  background: var(--canvas);
+  border-color: var(--line);
+}
+
+.dark .soul-member-role,
+.dark .soul-member-note {
+  background: var(--surface, #1e1e1e);
+}

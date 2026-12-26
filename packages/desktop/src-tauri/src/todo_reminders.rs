@@ -1,11 +1,12 @@
-//! Background todo-reminder poller.
+//! Background todo and Work Circle follow-up reminder poller.
 //!
 //! Every 30 seconds it asks the bundled `apps-service` for todos whose reminder
-//! time has arrived, posts one native notification for each, then acknowledges
-//! it so the same reminder is never delivered twice. In local mode it only
-//! polls while the service is already running, so this loop never boots the
-//! sidecar on its own; when the service is down or unreachable the poll fails
-//! silently and simply waits for the next tick.
+//! time has arrived and for Work Circle chats whose follow-up date has passed,
+//! posts one native notification for each, then acknowledges it so the same
+//! reminder is never delivered twice. In local mode it only polls while the
+//! service is already running, so this loop never boots the sidecar on its own;
+//! when the service is down or unreachable the poll fails silently and simply
+//! waits for the next tick.
 
 use crate::{apps_service::AppsServiceRequest, config, Desktop};
 use anyhow::{bail, Result};
@@ -61,6 +62,24 @@ struct DueRemindersEnvelope {
     items: Vec<DueTodo>,
 }
 
+/// One Work Circle chat returned by `/v1/apps/context/due-followups`, with only
+/// the fields the poller needs. Unknown fields are ignored.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DueFollowup {
+    server_id: String,
+    account_id: String,
+    thread_id: String,
+    display_name: String,
+    company: String,
+    pinned_note: String,
+}
+
+#[derive(Deserialize)]
+struct DueFollowupsEnvelope {
+    items: Vec<DueFollowup>,
+}
+
 async fn run_loop(app: tauri::AppHandle, cancel: CancellationToken) {
     let mut ticker = tokio::time::interval(POLL_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -87,13 +106,44 @@ async fn poll_once(app: &tauri::AppHandle) -> Result<()> {
         return Ok(());
     }
 
+    let now = now_millis();
+    if let Ok(response) = desktop
+        .apps_service
+        .forward(
+            remote.clone(),
+            AppsServiceRequest {
+                method: "GET".to_string(),
+                path: due_reminders_path(now),
+                body: None,
+            },
+        )
+        .await
+    {
+        if response.status == 200 {
+            for item in parse_due_reminders(&response.body)? {
+                show_and_ack(app, &desktop, remote.clone(), item).await;
+            }
+        }
+    }
+    poll_followups(app, &desktop, remote, now).await
+}
+
+/// Reminds about every Work Circle chat whose follow-up date has passed and has
+/// not been acknowledged yet. An older `apps-service` without the Context app
+/// answers 404, which is skipped silently.
+async fn poll_followups(
+    app: &tauri::AppHandle,
+    desktop: &Desktop,
+    remote: Option<(String, Option<String>)>,
+    now: i64,
+) -> Result<()> {
     let response = desktop
         .apps_service
         .forward(
             remote.clone(),
             AppsServiceRequest {
                 method: "GET".to_string(),
-                path: due_reminders_path(now_millis()),
+                path: due_followups_path(now),
                 body: None,
             },
         )
@@ -101,9 +151,8 @@ async fn poll_once(app: &tauri::AppHandle) -> Result<()> {
     if response.status != 200 {
         return Ok(());
     }
-    let items = parse_due_reminders(&response.body)?;
-    for item in items {
-        show_and_ack(app, &desktop, remote.clone(), item).await;
+    for item in parse_due_followups(&response.body)? {
+        show_and_ack_followup(app, desktop, remote.clone(), item).await;
     }
     Ok(())
 }
@@ -128,6 +177,42 @@ fn show_reminder(app: &tauri::AppHandle, title: &str, body: &str) -> Result<()> 
         .title(title)
         .body(body)
         .show()?;
+    Ok(())
+}
+
+async fn show_and_ack_followup(
+    app: &tauri::AppHandle,
+    desktop: &Desktop,
+    remote: Option<(String, Option<String>)>,
+    item: DueFollowup,
+) {
+    let (title, body) = followup_notification_text(&item);
+    if show_reminder(app, &title, &body).is_err() {
+        // Leave it unacknowledged so the next poll tries again.
+        return;
+    }
+    let _ = ack_followup(desktop, remote, &item).await;
+}
+
+async fn ack_followup(
+    desktop: &Desktop,
+    remote: Option<(String, Option<String>)>,
+    item: &DueFollowup,
+) -> Result<()> {
+    let response = desktop
+        .apps_service
+        .forward(
+            remote,
+            AppsServiceRequest {
+                method: "POST".to_string(),
+                path: ack_followup_path(item),
+                body: None,
+            },
+        )
+        .await?;
+    if response.status != 200 {
+        bail!("ack-followup returned status {}", response.status);
+    }
     Ok(())
 }
 
@@ -175,9 +260,49 @@ fn ack_reminder_path(item: &DueTodo) -> String {
     )
 }
 
+fn due_followups_path(now_ms: i64) -> String {
+    format!("/v1/apps/context/due-followups?now={now_ms}")
+}
+
+fn ack_followup_path(item: &DueFollowup) -> String {
+    format!(
+        "/v1/apps/context/work-circle/{}/ack-followup?serverId={}&accountId={}",
+        encode_query_component(&item.thread_id),
+        encode_query_component(&item.server_id),
+        encode_query_component(&item.account_id),
+    )
+}
+
 fn parse_due_reminders(body: &str) -> Result<Vec<DueTodo>> {
     let envelope: DueRemindersEnvelope = serde_json::from_str(body)?;
     Ok(envelope.items)
+}
+
+fn parse_due_followups(body: &str) -> Result<Vec<DueFollowup>> {
+    let envelope: DueFollowupsEnvelope = serde_json::from_str(body)?;
+    Ok(envelope.items)
+}
+
+/// The follow-up notification: the chat (and its company) as the title's body,
+/// and the pinned note when the user wrote one.
+fn followup_notification_text(item: &DueFollowup) -> (String, String) {
+    let title = crate::i18n::text("followupReminderTitle");
+    let name = item.display_name.trim();
+    let company = item.company.trim();
+    let note = item.pinned_note.trim();
+    let mut body = if name.is_empty() {
+        item.thread_id.trim().to_string()
+    } else if company.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} · {company}")
+    };
+    if !note.is_empty() {
+        let note: String = note.chars().take(MAX_NOTIFY_CHARS).collect();
+        body.push_str(": ");
+        body.push_str(&note);
+    }
+    (title, body)
 }
 
 fn notification_text(item: &DueTodo) -> (String, String) {
@@ -247,6 +372,62 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "i1");
         assert_eq!(items[0].text, "do it");
+    }
+
+    fn due_followup() -> DueFollowup {
+        DueFollowup {
+            server_id: "srv".to_string(),
+            account_id: "acc".to_string(),
+            thread_id: "g@chatroom".to_string(),
+            display_name: "Zhang".to_string(),
+            company: "Acme".to_string(),
+            pinned_note: "Send the quote".to_string(),
+        }
+    }
+
+    #[test]
+    fn builds_due_followups_path() {
+        assert_eq!(
+            due_followups_path(1_700_000_000_000),
+            "/v1/apps/context/due-followups?now=1700000000000"
+        );
+    }
+
+    #[test]
+    fn ack_followup_path_encodes_the_scope() {
+        assert_eq!(
+            ack_followup_path(&due_followup()),
+            "/v1/apps/context/work-circle/g%40chatroom/ack-followup?serverId=srv&accountId=acc"
+        );
+    }
+
+    #[test]
+    fn parses_due_followups_envelope() {
+        let body = r#"{"items":[{"serverId":"s","accountId":"a","threadId":"t","kind":"direct","displayName":"Zhang","company":"Acme","stage":"quoting","pinnedNote":"note","nextFollowupAt":1,"createdAt":1,"updatedAt":1}]}"#;
+        let items = parse_due_followups(body).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].thread_id, "t");
+        assert_eq!(items[0].display_name, "Zhang");
+        assert_eq!(items[0].pinned_note, "note");
+    }
+
+    #[test]
+    fn followup_notification_text_names_the_chat_and_caps_the_note() {
+        let (title, body) = followup_notification_text(&due_followup());
+        assert_eq!(title, crate::i18n::text_in("en", "followupReminderTitle"));
+        assert_eq!(body, "Zhang · Acme: Send the quote");
+
+        let long = DueFollowup {
+            display_name: String::new(),
+            company: String::new(),
+            pinned_note: "x".repeat(400),
+            ..due_followup()
+        };
+        let (_, body) = followup_notification_text(&long);
+        assert_eq!(
+            body.chars().count(),
+            MAX_NOTIFY_CHARS + "g@chatroom: ".chars().count()
+        );
     }
 
     #[test]

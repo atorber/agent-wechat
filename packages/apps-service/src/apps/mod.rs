@@ -2,6 +2,7 @@ use crate::core::app::AppModule;
 use assistant::runtime::SharedSupervisor;
 
 pub mod assistant;
+pub mod context;
 pub mod files;
 pub mod links;
 pub mod llm;
@@ -28,5 +29,6 @@ pub fn registered_apps() -> Vec<Box<dyn AppModule>> {
         Box::new(links::LinksApp),
         Box::new(notes::NotesApp),
         Box::new(llm::LlmApp::default()),
+        Box::new(context::ContextApp),
     ]
 }

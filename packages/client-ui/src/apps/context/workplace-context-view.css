@@ -1,0 +1,208 @@
+.workplace-context {
+  max-width: 980px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 4px 0 24px;
+}
+
+.workplace-context-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.workplace-context-back {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.workplace-context-back:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.workplace-context-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.workplace-context-title h2 {
+  margin: 0 0 2px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.workplace-context-title p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.workplace-context-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.workplace-context-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+}
+
+.workplace-context-search svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.workplace-context-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.workplace-context-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 16px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.workplace-context-state svg {
+  color: var(--muted);
+}
+
+.workplace-context-state p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.workplace-context-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.workplace-context-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface, #ffffff);
+  color: var(--ink);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workplace-context-card:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.workplace-context-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.workplace-context-name {
+  font-size: 14px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workplace-context-stage {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.workplace-context-stage.stage-contacting,
+.workplace-context-stage.stage-followup {
+  background: rgba(250, 173, 20, 0.14);
+  color: #b8860b;
+}
+
+.workplace-context-stage.stage-quoting {
+  background: rgba(24, 144, 255, 0.14);
+  color: #1677c0;
+}
+
+.workplace-context-stage.stage-contracting {
+  background: rgba(147, 81, 232, 0.14);
+  color: #7c5cfc;
+}
+
+.workplace-context-stage.stage-delivering {
+  background: rgba(7, 193, 96, 0.14);
+  color: #07a35a;
+}
+
+.workplace-context-company {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.workplace-context-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.workplace-context-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.workplace-context-meta svg {
+  flex-shrink: 0;
+}
+
+.workplace-context-meta .due {
+  color: var(--danger, #d93025);
+  font-weight: 600;
+}
+
+.dark .workplace-context-back,
+.dark .workplace-context-search,
+.dark .workplace-context-card {
+  background: var(--canvas);
+  border-color: var(--line);
+}

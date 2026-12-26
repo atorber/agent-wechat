@@ -1,12 +1,16 @@
-import { useRef, useState } from "react";
-import { Check, LayoutGrid, Sparkles } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Check, LayoutGrid, PanelTop, Sparkles, UserCheck, UserRoundPlus } from "lucide-react";
 import { currentLanguage, t } from "./i18n.ts";
 import type { Connection } from "./connection.ts";
 import type { Account, SessionState } from "./session.ts";
 import type { ContactCardTarget } from "./contact-requests.tsx";
 import { Button, IconButton } from "./ui.tsx";
 import { APP_REGISTRY } from "./apps/registry.ts";
+import { appsClient } from "./apps/client.ts";
+import type { AppsClient } from "./apps/client.ts";
 import type { AppId } from "./apps/types.ts";
+import { contextStore } from "./apps/context/context-store.ts";
+import "./apps/context/context-panel.css";
 import { useDismissableLayer } from "./use-dismissable-layer.ts";
 import { ConversationAvatar } from "./avatars.tsx";
 import { router } from "./router.ts";
@@ -39,6 +43,7 @@ export function ChatHeader({
   setInChat,
   sidePanelApp,
   onSelectSidePanelApp,
+  client = appsClient,
 }: {
   connection: Connection;
   state: SessionState;
@@ -62,10 +67,14 @@ export function ChatHeader({
   setInChat: (text: string) => void;
   sidePanelApp: AppId | null;
   onSelectSidePanelApp: (appId: AppId) => void;
+  client?: AppsClient;
 }) {
   const [appsMenuOpen, setAppsMenuOpen] = useState(false);
   const appsMenuRef = useRef<HTMLDivElement>(null);
   const appsTriggerRef = useRef<HTMLButtonElement>(null);
+  const contextMap = useSyncExternalStore(contextStore.subscribe, contextStore.snapshot);
+  const selectedId = state.selected;
+  const accountId = state.account;
   useDismissableLayer(appsMenuOpen, {
     isInside: (target) => Boolean(target && appsMenuRef.current?.contains(target)),
     onDismiss: () => setAppsMenuOpen(false),
@@ -82,6 +91,30 @@ export function ChatHeader({
   const company = wecom
     ? weComCompanyName((directContact?.classification ?? selectedThread?.classification)?.openIm, currentLanguage(), t("contactsUi.wecomFallback"))
     : null;
+  const contextScope = selectedId && accountId ? { serverId: here.server, accountId, threadId: selectedId } : null;
+  const accountContext = contextStore.forAccount(contextMap, here.server, accountId ?? "");
+  const inWorkCircle = selectedId ? accountContext.items.some((item) => item.threadId === selectedId) : false;
+
+  // Keep the header's Work Circle membership in step with the active chat.
+  useEffect(() => {
+    if (!selectedId || !accountId) return;
+    void contextStore.loadWorkCircle(client, here.server, accountId);
+  }, [client, here.server, accountId, selectedId]);
+
+  const toggleWorkCircle = () => {
+    if (!contextScope) return;
+    if (inWorkCircle) {
+      void contextStore.removeWorkCircle(client, contextScope);
+    } else {
+      void contextStore.saveWorkCircle(client, contextScope, {
+        kind: isGroup ? "group" : "direct",
+        displayName: selectedName || contextScope.threadId,
+        company: "",
+        stage: "contacting",
+        pinnedNote: "",
+      });
+    }
+  };
 
   const headingCopy = (
     <div className="chat-heading">
@@ -110,9 +143,6 @@ export function ChatHeader({
       </p>
     </div>
   );
-
-  const selectedId = state.selected;
-  const accountId = state.account;
 
   return (
     <header className="chat-header">
@@ -143,6 +173,28 @@ export function ChatHeader({
         </>
       )}
       <div className="header-actions">
+        {state.selected && (
+          <button
+            type="button"
+            className={`work-circle-toggle${inWorkCircle ? " active" : ""}`}
+            aria-pressed={inWorkCircle}
+            aria-label={inWorkCircle ? t("context.leaveWorkCircle") : t("context.joinWorkCircle")}
+            onClick={toggleWorkCircle}
+          >
+            {inWorkCircle ? <UserCheck size={14} strokeWidth={1.9} /> : <UserRoundPlus size={14} strokeWidth={1.9} />}
+            <span>{inWorkCircle ? t("context.inWorkCircleShort") : t("context.joinWorkCircleShort")}</span>
+          </button>
+        )}
+        {state.selected && (
+          <IconButton
+            className={sidePanelApp === "context" ? "active" : undefined}
+            label={t("context.overviewButton")}
+            aria-pressed={sidePanelApp === "context"}
+            onClick={() => onSelectSidePanelApp("context")}
+          >
+            <PanelTop size={18} strokeWidth={1.7} />
+          </IconButton>
+        )}
         {state.selected && (
           <IconButton
             className={sidePanelApp === "assistant" ? "active" : undefined}
