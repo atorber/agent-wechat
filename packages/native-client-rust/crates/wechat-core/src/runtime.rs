@@ -55,9 +55,16 @@ mod message_reminders;
 pub(crate) mod message_results;
 #[path = "text_status.rs"]
 mod text_status;
+#[path = "unsafe_projections.rs"]
+pub(crate) mod unsafe_projections;
+#[path = "unsafe_pushes.rs"]
+mod unsafe_pushes;
+#[path = "unsafe_rpc.rs"]
+mod unsafe_rpc;
 pub use message_results::{
     MessageResultProvider, MessageSecurityCheck, MessageTranscript, TranscriptStatus,
 };
+pub use unsafe_pushes::UnsafePushListenerGuard;
 #[path = "clawbot_contacts.rs"]
 mod clawbot_contacts;
 #[path = "clawbot_send.rs"]
@@ -258,6 +265,7 @@ pub struct CoreShared {
     pub(crate) cancels: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     pub(crate) workers: Mutex<std::collections::BTreeSet<String>>,
     pub(crate) push_health: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    pub(crate) unsafe_projections_active: Mutex<BTreeMap<String, bool>>,
     logged_failures: position_save::LoggedFailures,
     /// Wakes an account loop before its next scheduled tick (up to 30 seconds away).
     pub(crate) account_wakers: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
@@ -268,6 +276,8 @@ pub struct CoreShared {
     /// Scheduled session renewal's interval and the requests it waits for.
     session_renewal: session_auth::SessionRenewal,
     pub(crate) computer_name: Mutex<String>,
+    pub(crate) allow_unsafe_protocol: AtomicBool,
+    pub(crate) unsafe_push_hub: unsafe_pushes::UnsafePushHub,
     pub(crate) official_profiles: AsyncMutex<()>,
     pub stopping: AtomicBool,
     pub(crate) read_pools: Mutex<BTreeMap<String, Arc<crate::read_view::ReadPool>>>,
@@ -534,6 +544,8 @@ impl Core {
                 clawbot_retries: Mutex::default(),
                 session_renewal: session_auth::SessionRenewal::new(),
                 computer_name: Mutex::new(Self::DEFAULT_COMPUTER_NAME.into()),
+                allow_unsafe_protocol: AtomicBool::new(false),
+                unsafe_push_hub: unsafe_pushes::UnsafePushHub::default(),
                 call_epochs: Mutex::new(BTreeMap::new()),
                 upstream,
                 leases: Mutex::new(leases),
@@ -573,6 +585,7 @@ impl Core {
                 cancels: Mutex::new(BTreeMap::new()),
                 workers: Mutex::new(std::collections::BTreeSet::new()),
                 push_health: Mutex::new(BTreeMap::new()),
+                unsafe_projections_active: Mutex::new(BTreeMap::new()),
                 logged_failures: Mutex::default(),
                 official_profiles: AsyncMutex::new(()),
                 stopping: AtomicBool::new(false),

@@ -34,12 +34,16 @@ mod official_accounts;
 mod own_profile;
 #[path = "pat_engine.rs"]
 mod pats;
+#[path = "raw_rpc_engine.rs"]
+mod raw_rpc;
 #[path = "red_packet_engine.rs"]
 mod red_packets;
 #[path = "session_marks_engine.rs"]
 mod session_marks;
 #[path = "text_status_engine.rs"]
 mod text_status;
+#[path = "typing_engine.rs"]
+mod typing;
 
 /// This database is synthetic remote state, never the hub's registry/profile.
 pub struct Engine {
@@ -103,6 +107,7 @@ impl Engine {
         INSERT OR IGNORE INTO groups(account,room,name,members) SELECT account,room,name,members FROM group_creations;")?;
         moments::create(&db)?;
         own_profile::create(&db)?;
+        raw_rpc::create(&db)?;
         text_status::create(&db)?;
         contacts::create(&db)?;
         favorites::create(&db)?;
@@ -193,6 +198,14 @@ impl Engine {
             Request::ContactMutation { session, request } => Ok(serde_json::to_value(
                 contacts::mutate(&mut db, &session, &request)?,
             )?),
+            Request::RawRpc {
+                session, cgi, path, ..
+            } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(raw_rpc::handle(
+                    &db, &session, cgi, &path,
+                )?)?)
+            }
             Request::GroupDetail { session, room } => {
                 check_session(&db, &session)?;
                 validate_destination(&db, &session.account, &room)?;
@@ -398,12 +411,12 @@ impl Engine {
                 session,
                 synckey,
                 scene: _,
-            } => sync_typing_tickets_rpc(&db, &session, synckey),
+            } => typing::sync_tickets(&db, &session, synckey),
             Request::SendTyping {
                 session,
                 receiver,
                 status,
-            } => send_typing_rpc(&db, &session, &receiver, status),
+            } => typing::send(&db, &session, &receiver, status),
             Request::StartLogin {
                 account,
                 device,
@@ -1190,6 +1203,11 @@ impl Engine {
                 notify(&tx, &account, 1)?;
                 tx.commit()?;
             }
+            control @ (Control::RawRpcRule { .. }
+            | Control::RawSyncCommand { .. }
+            | Control::RawInboundMessage { .. }) => {
+                raw_rpc::handle_control(&mut db, control)?;
+            }
         }
         Ok(json!({"ok":true,"clock":clock(&db)?}))
     }
@@ -1261,57 +1279,6 @@ fn validate_peer(peer: &str) -> Result<()> {
     );
     Ok(())
 }
-
-fn sync_typing_tickets_rpc(db: &Connection, session: &Session, synckey: u64) -> Result<Value> {
-    check_session(db, session)?;
-    let items = if synckey == 0 {
-        ["sim_mei", "sim_daniel"]
-            .into_iter()
-            .map(|peer| {
-                let mut ticket = vec![0x5a; 129];
-                let name = peer.as_bytes();
-                ticket[..name.len()].copy_from_slice(name);
-                wechat_protocol::typing::TypingTicketItem {
-                    username: peer.to_owned(),
-                    ticket,
-                    sub_type: 0,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(serde_json::to_value(
-        wechat_protocol::typing::TypingTicketSyncReply {
-            continue_flag: 0,
-            synckey: synckey.max(1),
-            reset: false,
-            items,
-        },
-    )?)
-}
-
-fn send_typing_rpc(
-    db: &Connection,
-    session: &Session,
-    receiver: &str,
-    status: wechat_protocol::typing::TypingStatus,
-) -> Result<Value> {
-    check_session(db, session)?;
-    ensure!(
-        matches!(receiver, "sim_mei" | "sim_daniel"),
-        "unknown_synthetic_peer"
-    );
-    let status_text = serde_json::to_value(status)?
-        .as_str()
-        .unwrap_or("typing")
-        .to_owned();
-    db.execute(
-        "INSERT INTO typing_events(account, receiver, status) VALUES(?1, ?2, ?3)",
-        params![session.account, receiver, status_text],
-    )?;
-    Ok(json!({ "accepted": true }))
-}
 /// A message a group receives names its sender in a `username:\n` prefix, as WeChat
 /// delivers it; an unprefixed group message cannot be attributed and stalls the
 /// hub's projection. Direct conversations take no sender.
@@ -1345,7 +1312,7 @@ fn validate_destination(db: &Connection, account: &str, peer: &str) -> Result<()
     );
     Ok(())
 }
-fn clock(db: &Connection) -> Result<u32> {
+pub(super) fn clock(db: &Connection) -> Result<u32> {
     Ok(db.query_row("SELECT value FROM meta WHERE key='clock'", [], |r| r.get(0))?)
 }
 fn head(db: &Connection, account: &str) -> Result<u64> {
@@ -1355,7 +1322,7 @@ fn head(db: &Connection, account: &str) -> Result<u64> {
         |r| r.get(0),
     )?)
 }
-fn notify(db: &Connection, account: &str, count: u32) -> Result<()> {
+pub(super) fn notify(db: &Connection, account: &str, count: u32) -> Result<()> {
     ensure!(
         db.execute(
             "UPDATE accounts SET notification=notification+?2 WHERE id=?1",
@@ -1374,7 +1341,7 @@ fn take_metadata_fault(db: &Connection, account: &str, kind: MetadataKind) -> Re
     ensure!(taken == 0, "simulated_metadata_unavailable");
     Ok(())
 }
-fn append(db: &Connection, account: &str, command: &SyncCommand) -> Result<()> {
+pub(super) fn append(db: &Connection, account: &str, command: &SyncCommand) -> Result<()> {
     let next = head(db, account)? + 1;
     db.execute(
         "INSERT INTO changes VALUES(?1,?2,?3)",
@@ -1382,7 +1349,7 @@ fn append(db: &Connection, account: &str, command: &SyncCommand) -> Result<()> {
     )?;
     Ok(())
 }
-fn store_message(
+pub(super) fn store_message(
     db: &Connection,
     account: &str,
     kind: u32,
@@ -1407,7 +1374,7 @@ fn store_message(
     )?;
     Ok((sid, command))
 }
-fn seed(db: &mut Connection, account: &str) -> Result<()> {
+pub(super) fn seed(db: &mut Connection, account: &str) -> Result<()> {
     validate_account(account)?;
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1)",

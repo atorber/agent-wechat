@@ -64,6 +64,10 @@
                 "description": "Optional machine-readable factual reason narrowing `code`, such as an `ArticleUnavailableReason` for `article_unavailable`.",
                 "type": "string"
               },
+              "serviceCode": {
+                "description": "Optional integer service/envelope code returned by WeChat (set for `unsafe_rpc_envelope_rejected`).",
+                "type": "integer"
+              },
               "upstreamStatus": {
                 "description": "Optional upstream HTTP status code when the failure was a non-success HTTP response (set for `article_unavailable` with `reason: \"http_status\"`).",
                 "maximum": 599,
@@ -5142,6 +5146,21 @@
         },
         "type": "object"
       },
+      "MessageDirection": {
+        "description": "Whether a message was received or sent by this account.",
+        "oneOf": [
+          {
+            "const": "incoming",
+            "description": "Received from someone else.",
+            "type": "string"
+          },
+          {
+            "const": "outgoing",
+            "description": "Sent by this account, here or on another device.",
+            "type": "string"
+          }
+        ]
+      },
       "MessageDownload": {
         "description": "Ephemeral download bundle state and live transfer progress.",
         "properties": {
@@ -9267,7 +9286,7 @@
             "description": "Whether this request uses the hub's owner token or a scoped API token."
           },
           "scopes": {
-            "description": "Permission scopes granted to this token (all scopes for the owner token).",
+            "description": "Permission scopes granted to this token (all standard scopes for the owner token,\nexcluding opt-in `unsafe-*` scopes).",
             "items": {
               "$ref": "#/components/schemas/TokenScope"
             },
@@ -15894,7 +15913,7 @@
             "type": "string"
           },
           "scopes": {
-            "description": "Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls` or `admin`.",
+            "description": "Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls`, `admin`,\nor the opt-in unsafe scopes `unsafe-rpc`, `unsafe-read` and `unsafe-save`. Only the owner\ntoken may mint tokens (including unsafe scopes), so refusing the owner token on `/unsafe/*`\nis an accident guard rather than a security boundary against a holder of the owner token.",
             "items": {
               "type": "string"
             },
@@ -15943,7 +15962,22 @@
           },
           {
             "const": "admin",
-            "description": "Manage accounts, profile, groups, contacts, pins and mutes. Grants all other\naccount scopes on allowed accounts, but never managing tokens or stopping the daemon.",
+            "description": "Manage accounts, profile, groups, contacts, pins and mutes. Grants all other\naccount scopes on allowed accounts, but never managing tokens, stopping the daemon,\nor calling `/unsafe/*` routes.",
+            "type": "string"
+          },
+          {
+            "const": "unsafe-rpc",
+            "description": "Opt-in unsafe scope for sending raw authenticated WeChat requests (`POST /unsafe/rpc`).\nNever implied by `send`, `admin`, or the default owner token (the owner token can mint\ntokens with this scope, so refusing it directly is an accident guard, not a boundary).",
+            "type": "string"
+          },
+          {
+            "const": "unsafe-read",
+            "description": "Opt-in unsafe scope for reading unrecognized pushes and raw stored non-call messages\n(`GET /unsafe/pushes/*`, `POST /unsafe/pushes/{id}/ack`, `GET /unsafe/messages/{id}/raw`).\nNever implied by `read`, `admin`, or the default owner token.",
+            "type": "string"
+          },
+          {
+            "const": "unsafe-save",
+            "description": "Opt-in unsafe scope for writing and undoing local message projections under\n`/v1/accounts/{account}/unsafe/projections/*`. Never implied by `send`, `admin`,\nor the default owner token.",
             "type": "string"
           }
         ]
@@ -16222,6 +16256,1049 @@
           "status"
         ],
         "type": "object"
+      },
+      "UnsafeMessageProjectionRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/accounts/{a}/unsafe/projections/messages`.",
+        "properties": {
+          "content": {
+            "description": "Stored UTF-8 message content or XML (max 4 MiB; never logged or stored in sidecar).\nCall/VoIP signaling XML is refused.",
+            "type": "string"
+          },
+          "createTime": {
+            "description": "Message creation timestamp in Unix seconds (must be positive).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/MessageDirection",
+            "description": "Whether the projected message is outgoing or incoming."
+          },
+          "messageType": {
+            "description": "Stored WeChat message type (`1, 3, 34, 42, 43, 47, 48, 49, 66, 67, 10000`).\nType `50` (calls), `51`, and `10002` are refused.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "senderId": {
+            "description": "Sender username. Defaults to the account's own username for outgoing messages and\n`threadId` for 1:1 incoming messages; required for incoming group messages (except type 10000).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverId": {
+            "description": "Non-zero WeChat server message ID as an unsigned 64-bit decimal string.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Optional raw `<msgsource>...</msgsource>` XML (max 64 KiB; call/VoIP XML is refused).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourcePushId": {
+            "description": "Optional push ID (`push_...` or `retained_...`) tying this projection to an unrecognized push\nso repeating the same handler call is idempotent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "default": "",
+            "description": "Optional chat-list preview summary (max 64 KiB; defaults from content/XML when omitted or empty).",
+            "type": "string"
+          },
+          "threadId": {
+            "description": "Target chat ID (`wxid_...`, `...@chatroom`, `gh_...`, `...@openim`, etc.).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "direction",
+          "messageType",
+          "serverId",
+          "createTime",
+          "content"
+        ],
+        "type": "object"
+      },
+      "UnsafeMessageProjectionResponse": {
+        "description": "Response from `POST /v1/accounts/{a}/unsafe/projections/messages`.",
+        "properties": {
+          "createTime": {
+            "description": "Stored creation timestamp in Unix seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "created": {
+            "description": "True when this request wrote the row; false on an idempotent repeat.",
+            "type": "boolean"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/MessageDirection",
+            "description": "Direction of the projected message."
+          },
+          "localType": {
+            "description": "Stored 64-bit `local_type` combining the app subtype and message type as a decimal string.",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Public message ID in the official profile.",
+            "type": "string"
+          },
+          "messageType": {
+            "description": "Stored WeChat message type.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "description": "Event origin recorded on `message.committed` (`\"unsafe_local\"`).",
+            "type": "string"
+          },
+          "projectionId": {
+            "description": "Stable local projection ID (`uproj_...`) used for `DELETE /unsafe/projections/{id}`.",
+            "type": "string"
+          },
+          "serverId": {
+            "description": "Server message ID stored on the row.",
+            "type": "string"
+          },
+          "sourcePushId": {
+            "description": "Unrecognized push ID linked to this projection, when supplied.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "description": "Chat ID where the message was projected.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectionId",
+          "messageId",
+          "threadId",
+          "serverId",
+          "direction",
+          "messageType",
+          "localType",
+          "createTime",
+          "origin",
+          "created"
+        ],
+        "type": "object"
+      },
+      "UnsafeMessageProjectionUndoResponse": {
+        "description": "Response from `DELETE /v1/accounts/{a}/unsafe/projections/{id}`.",
+        "properties": {
+          "deleted": {
+            "description": "True when a message row was removed from the official profile; false if it was already absent.",
+            "type": "boolean"
+          },
+          "messageId": {
+            "description": "Public message ID of the removed row (empty if the row was never written before interruption).",
+            "type": "string"
+          },
+          "origin": {
+            "description": "Event origin recorded on `thread.updated` (`\"unsafe_local\"`).",
+            "type": "string"
+          },
+          "projectionId": {
+            "description": "Projection ID that was undone.",
+            "type": "string"
+          },
+          "threadId": {
+            "description": "Chat ID whose session summary was repaired after removal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectionId",
+          "messageId",
+          "threadId",
+          "deleted",
+          "origin"
+        ],
+        "type": "object"
+      },
+      "UnsafeMessageRawResponse": {
+        "description": "Raw stored payload of a saved non-call message returned by `GET /v1/accounts/{a}/unsafe/messages/{id}/raw`.",
+        "properties": {
+          "contentBase64": {
+            "description": "Standard base64-encoded raw stored content bytes, when non-UTF-8 or binary bytes are present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "contentText": {
+            "description": "Raw stored UTF-8 content (such as XML), when stored as text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createTime": {
+            "description": "Unix creation timestamp in seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "localType": {
+            "description": "Raw official `local_type` integer as a decimal string.",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Public message ID.",
+            "type": "string"
+          },
+          "messageType": {
+            "description": "Base WeChat message type (never type 50 call records).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "outgoing": {
+            "description": "Whether the message was sent by this account, when known.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sender": {
+            "description": "Sender username, when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverId": {
+            "description": "WeChat server message ID as a decimal string, when present on the stored row.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Raw stored `message_source` XML field, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "description": "Thread/chat ID containing the message, when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "messageId",
+          "messageType",
+          "localType",
+          "createTime"
+        ],
+        "type": "object"
+      },
+      "UnsafePushAckOutcome": {
+        "description": "Outcome recorded when explicitly acknowledging an unrecognized push.",
+        "oneOf": [
+          {
+            "const": "handled",
+            "description": "Handler ran and handled the push (for example via a follow-up RPC).",
+            "type": "string"
+          },
+          {
+            "const": "projected",
+            "description": "Handler projected the push into the local profile.",
+            "type": "string"
+          },
+          {
+            "const": "ignored",
+            "description": "Handler or operator chose to ignore the push.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushAckRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/accounts/{a}/unsafe/pushes/{id}/ack`.",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/UnsafePushAckOutcome",
+            "default": "handled",
+            "description": "Outcome recorded on the acknowledged push (`handled`, `projected`, or `ignored`; default `handled`)."
+          }
+        },
+        "type": "object"
+      },
+      "UnsafePushAckResponse": {
+        "description": "Response returned by `POST /v1/accounts/{a}/unsafe/pushes/{id}/ack`.",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when acknowledged.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Acknowledged push ID.",
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/UnsafePushAckOutcome",
+            "description": "Recorded outcome."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Resulting push state (`handled`)."
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "outcome",
+          "acknowledgedAt"
+        ],
+        "type": "object"
+      },
+      "UnsafePushDetailResponse": {
+        "description": "Full decrypted push returned by `GET /v1/accounts/{a}/unsafe/pushes/{id}`.",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when explicitly acknowledged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appMessageType": {
+            "description": "Type-49 app message subtype when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "classification": {
+            "description": "Non-sensitive classification label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commandId": {
+            "description": "Sync command ID when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable push identifier (`push_<20-digit-seq>` for live inbox items, or `retained_*` when reading pre-switch retained samples).",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Saved message ID when `source` is `unsupported_message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageType": {
+            "description": "AddMsg message type when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs when applicable.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushAckOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Outcome recorded when explicitly acknowledged."
+          },
+          "payloadBase64": {
+            "description": "Standard base64-encoded raw push bytes (never written to logs or the official profile).",
+            "type": "string"
+          },
+          "payloadBytes": {
+            "description": "Byte length of the raw sealed payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payloadOmitted": {
+            "description": "Always `false` on detail reads (inline omission only applies to SSE stream frames).",
+            "type": "boolean"
+          },
+          "peerKind": {
+            "description": "Peer category label when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Non-sensitive reason label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedAt": {
+            "description": "RFC 3339 timestamp when the push was recorded (omitted when unavailable on pre-switch retained rows).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained": {
+            "description": "True when this entry is a read-only pre-switch retained sample rather than a live inbox push.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "Monotonic per-account sequence number (`0` for pre-switch retained samples).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/UnsafePushSource",
+            "description": "Subsystem that captured the push."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Delivery state: `pending`, `handled`, or `retained` (read-only pre-switch sample)."
+          },
+          "stream": {
+            "description": "Logical sync stream or source bucket (`message`, `openim`, `moments`, `favorites`, `saved_message`).",
+            "type": "string"
+          },
+          "systemKind": {
+            "description": "Non-sensitive system-message discriminator when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "stream",
+          "state",
+          "retained",
+          "payloadBytes",
+          "payloadBase64",
+          "payloadOmitted"
+        ],
+        "type": "object"
+      },
+      "UnsafePushItem": {
+        "description": "Metadata for one unrecognized push (never carries raw payload bytes).",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when explicitly acknowledged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appMessageType": {
+            "description": "Type-49 app message subtype when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "classification": {
+            "description": "Non-sensitive classification label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commandId": {
+            "description": "Sync command ID when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable push identifier (`push_<20-digit-seq>` for live inbox items, or `retained_*` when reading pre-switch retained samples).",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Saved message ID when `source` is `unsupported_message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageType": {
+            "description": "AddMsg message type when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs when applicable.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushAckOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Outcome recorded when explicitly acknowledged."
+          },
+          "payloadBytes": {
+            "description": "Byte length of the raw sealed payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peerKind": {
+            "description": "Peer category label when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Non-sensitive reason label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedAt": {
+            "description": "RFC 3339 timestamp when the push was recorded (omitted when unavailable on pre-switch retained rows).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained": {
+            "description": "True when this entry is a read-only pre-switch retained sample rather than a live inbox push.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "Monotonic per-account sequence number (`0` for pre-switch retained samples).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/UnsafePushSource",
+            "description": "Subsystem that captured the push."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Delivery state: `pending`, `handled`, or `retained` (read-only pre-switch sample)."
+          },
+          "stream": {
+            "description": "Logical sync stream or source bucket (`message`, `openim`, `moments`, `favorites`, `saved_message`).",
+            "type": "string"
+          },
+          "systemKind": {
+            "description": "Non-sensitive system-message discriminator when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "stream",
+          "state",
+          "retained",
+          "payloadBytes"
+        ],
+        "type": "object"
+      },
+      "UnsafePushItemState": {
+        "description": "State of an individual unrecognized push item.",
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "Unacknowledged live push awaiting a handler.",
+            "type": "string"
+          },
+          {
+            "const": "handled",
+            "description": "Explicitly acknowledged live push retained until evicted.",
+            "type": "string"
+          },
+          {
+            "const": "retained",
+            "description": "Read-only pre-switch retained skipped control sample.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushListQuery": {
+        "additionalProperties": false,
+        "description": "Query parameters for `GET /v1/accounts/{a}/unsafe/pushes`.",
+        "properties": {
+          "cursor": {
+            "default": null,
+            "description": "Pagination cursor (decimal sequence number from `nextCursor`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "includeRetained": {
+            "default": null,
+            "description": "Also include read-only pre-switch retained skipped controls (`skipped-control:` / `favorite-skipped:`); default false.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "description": "Maximum number of live inbox items to return (1..=512; default 100).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Filter by state: `pending` (default), `handled`, or `all`."
+          }
+        },
+        "type": "object"
+      },
+      "UnsafePushListResponse": {
+        "description": "Metadata list returned by `GET /v1/accounts/{a}/unsafe/pushes`.",
+        "properties": {
+          "evictedCount": {
+            "description": "Cumulative count of unacknowledged pushes evicted by the 512-entry or 30-day retention limits.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "description": "Matching unrecognized push metadata entries (never contains raw bytes).",
+            "items": {
+              "$ref": "#/components/schemas/UnsafePushItem"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Decimal sequence cursor for the next page of live inbox items, when more may follow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pendingCount": {
+            "description": "Current count of unacknowledged live inbox pushes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retainedTruncated": {
+            "default": false,
+            "description": "True when `includeRetained=true` omitted additional pre-switch retained samples because the page limit or scan cap was reached.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "pendingCount",
+          "evictedCount",
+          "retainedTruncated"
+        ],
+        "type": "object"
+      },
+      "UnsafePushSource": {
+        "description": "Source subsystem that captured an unrecognized push (call signaling is always excluded).",
+        "oneOf": [
+          {
+            "const": "sync_control",
+            "description": "Skipped NewSync, contact, or OpenIM sync command.",
+            "type": "string"
+          },
+          {
+            "const": "moments_control",
+            "description": "Skipped Moments sync command or staged reply.",
+            "type": "string"
+          },
+          {
+            "const": "favorite_control",
+            "description": "Skipped Favorites sync command.",
+            "type": "string"
+          },
+          {
+            "const": "unsupported_message",
+            "description": "Saved incoming type-49 app message whose subtype this build did not parse.",
+            "type": "string"
+          },
+          {
+            "const": "retained_sync_control",
+            "description": "Read-only pre-switch retained skipped sync control (`includeRetained=true`).",
+            "type": "string"
+          },
+          {
+            "const": "retained_favorite_control",
+            "description": "Read-only pre-switch retained skipped favorite command (`includeRetained=true`).",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushState": {
+        "description": "State filter for `GET /v1/accounts/{a}/unsafe/pushes`.",
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "Only unacknowledged pushes currently awaiting a handler.",
+            "type": "string"
+          },
+          {
+            "const": "handled",
+            "description": "Only explicitly acknowledged pushes still kept by retention.",
+            "type": "string"
+          },
+          {
+            "const": "all",
+            "description": "Both pending and acknowledged live inbox pushes.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushStreamEvent": {
+        "description": "One `event: push` frame emitted on `GET /v1/accounts/{a}/unsafe/pushes/stream`.",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when explicitly acknowledged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appMessageType": {
+            "description": "Type-49 app message subtype when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "classification": {
+            "description": "Non-sensitive classification label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commandId": {
+            "description": "Sync command ID when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable push identifier (`push_<20-digit-seq>` for live inbox items, or `retained_*` when reading pre-switch retained samples).",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Saved message ID when `source` is `unsupported_message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageType": {
+            "description": "AddMsg message type when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs when applicable.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushAckOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Outcome recorded when explicitly acknowledged."
+          },
+          "payloadBase64": {
+            "description": "Standard base64-encoded raw bytes when `payloadBytes <= 512 KiB`; omitted when `payloadOmitted` is true.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payloadBytes": {
+            "description": "Byte length of the raw sealed payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payloadOmitted": {
+            "description": "True when the raw payload exceeded 512 KiB and must be fetched via `GET /unsafe/pushes/{id}`.",
+            "type": "boolean"
+          },
+          "peerKind": {
+            "description": "Peer category label when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Non-sensitive reason label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedAt": {
+            "description": "RFC 3339 timestamp when the push was recorded (omitted when unavailable on pre-switch retained rows).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained": {
+            "description": "True when this entry is a read-only pre-switch retained sample rather than a live inbox push.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "Monotonic per-account sequence number (`0` for pre-switch retained samples).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/UnsafePushSource",
+            "description": "Subsystem that captured the push."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Delivery state: `pending`, `handled`, or `retained` (read-only pre-switch sample)."
+          },
+          "stream": {
+            "description": "Logical sync stream or source bucket (`message`, `openim`, `moments`, `favorites`, `saved_message`).",
+            "type": "string"
+          },
+          "systemKind": {
+            "description": "Non-sensitive system-message discriminator when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "stream",
+          "state",
+          "retained",
+          "payloadBytes",
+          "payloadOmitted"
+        ],
+        "type": "object"
+      },
+      "UnsafeRpcBaseRequestMode": {
+        "description": "Whether the caller supplies protobuf field 1 (`BaseRequest`) or asks the daemon to prepend it.",
+        "oneOf": [
+          {
+            "const": "caller",
+            "description": "Send the caller's decoded request bytes verbatim.",
+            "type": "string"
+          },
+          {
+            "const": "prepend_field_1",
+            "description": "Build protobuf field 1 (`BaseRequest`) from the active session's device and UIN and prepend it ahead of the caller's bytes.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafeRpcRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/accounts/{a}/unsafe/rpc`.\n\nUNSUPPORTED — ADVANCED USE ONLY. Sends raw bytes on the live signed-in WeChat session with\nno blocklist. Messages, posts, setting changes and financial requests take effect immediately,\nand sign-in, renewal or sign-out requests can desynchronize or break the daemon session.",
+        "properties": {
+          "baseRequest": {
+            "$ref": "#/components/schemas/UnsafeRpcBaseRequestMode",
+            "default": "caller",
+            "description": "Whether the caller provides protobuf field 1 (`caller`) or asks the daemon to prepend `BaseRequest` (`prepend_field_1`)."
+          },
+          "baseRequestScene": {
+            "default": null,
+            "description": "Scene number placed inside the prepended `BaseRequest` when `baseRequest` is `prepend_field_1`. Defaults to `0`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bodyBase64": {
+            "description": "Standard base64-encoded request payload bytes (max 512 KiB decoded). Never logged or stored.",
+            "type": "string"
+          },
+          "cgi": {
+            "description": "Non-zero WeChat command number for the authenticated short-link envelope.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Short-link path starting with `/` (ASCII printable, no query, fragment or `..`, max 256 bytes).",
+            "type": "string"
+          },
+          "timeoutSeconds": {
+            "default": null,
+            "description": "Per-request transport timeout in seconds (`1..=60`, default `30`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "transport": {
+            "$ref": "#/components/schemas/UnsafeRpcTransport",
+            "default": "short",
+            "description": "Transport to use (`short` only; `long` returns `400 unsupported_transport`)."
+          }
+        },
+        "required": [
+          "cgi",
+          "path",
+          "bodyBase64"
+        ],
+        "type": "object"
+      },
+      "UnsafeRpcResponse": {
+        "description": "Verified raw reply returned by `POST /v1/accounts/{a}/unsafe/rpc`.",
+        "properties": {
+          "cgi": {
+            "description": "Command number echoed from the request.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cookieUpdated": {
+            "description": "True when the verified outer envelope carried a non-empty updated session cookie that was saved.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Short-link path echoed from the request.",
+            "type": "string"
+          },
+          "replyBase64": {
+            "description": "Standard base64-encoded decrypted reply payload bytes (max 4 MiB decoded). Never logged or stored.",
+            "type": "string"
+          },
+          "replyBytes": {
+            "description": "Byte length of the decoded reply payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "transport": {
+            "$ref": "#/components/schemas/UnsafeRpcTransport",
+            "description": "Transport that carried the exchange."
+          }
+        },
+        "required": [
+          "transport",
+          "cgi",
+          "path",
+          "replyBase64",
+          "replyBytes",
+          "cookieUpdated"
+        ],
+        "type": "object"
+      },
+      "UnsafeRpcTransport": {
+        "description": "Transport used to deliver a raw WeChat request.",
+        "oneOf": [
+          {
+            "const": "short",
+            "description": "Authenticated short-link HTTP-over-MMTLS exchange (the only transport supported in v1).",
+            "type": "string"
+          },
+          {
+            "const": "long",
+            "description": "Persistent long-link push socket (reserved for future use; currently rejected with `unsupported_transport`).",
+            "type": "string"
+          }
+        ]
       },
       "UpdateAccountRequest": {
         "additionalProperties": false,
@@ -28972,6 +30049,473 @@
         ]
       }
     },
+    "/v1/accounts/{a}/unsafe/messages/{id}/raw": {
+      "get": {
+        "operationId": "unsafeMessageRaw",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeMessageRawResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Read raw stored XML/content and source metadata for one saved non-call message. Refuses recalled messages, type-50 call records, and VoIP signaling XML.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/projections/messages": {
+      "post": {
+        "operationId": "unsafeProjectMessage",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsafeMessageProjectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeMessageProjectionResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-save"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Save one outgoing or incoming message locally into the exclusively owned official profile with body-free sidecar provenance and origin unsafe_local (unread=false, no sync cursor change, no downloads or network calls, ignored by OpenClaw). Refuses type 50 and VoIP XML. Real sync always wins over a projected row. Disabled by default (allowUnsafeProtocol = true), refuses the owner token and admin, requires scope unsafe-save. Saved items cannot be undone without a backup once superseded by real sync or copied elsewhere.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/projections/{id}": {
+      "delete": {
+        "operationId": "unsafeUndoProjection",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unsafe local projection ID (`uproj_...`), from `POST /unsafe/projections/messages`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeMessageProjectionUndoResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-save"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Undo one active local message projection created by POST /unsafe/projections/messages, restoring the chat summary. Refuses any message that does not carry an active unsafe-projection record or has already been superseded by real sync (409 unsafe_projection_superseded). Never recalls a message on WeChat.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes": {
+      "get": {
+        "operationId": "unsafePushesList",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "unsafePushListQuery",
+            "schema": {
+              "$ref": "#/components/schemas/UnsafePushListQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafePushListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: List metadata (never raw bytes) for unrecognized non-call pushes in the account's sidecar inbox. Pre-switch skipped controls are excluded unless includeRetained=true.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes/stream": {
+      "get": {
+        "operationId": "unsafePushesStream",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "description": "Server-sent events. Each event's data is a UnsafePushStreamEvent JSON object.",
+                  "type": "string"
+                },
+                "x-agent-wechat-event-schema": {
+                  "$ref": "#/components/schemas/UnsafePushStreamEvent"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: One-way SSE stream of unrecognized non-call pushes captured while allowUnsafeProtocol = true (kept sealed in the sidecar, never written to the official profile). Emits event: hello followed by at-least-once event: push frames for all unacknowledged pushes (inline up to 512 KiB; larger items set payloadOmitted=true). Reading or disconnecting never acknowledges a push. Handlers only see pushes this build does not handle and never override built-in processing; future releases that learn a push take over automatically.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes/{id}": {
+      "get": {
+        "operationId": "unsafePushGet",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unrecognized push ID, from `GET /unsafe/pushes` or the push stream.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafePushDetailResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Decrypt and return the raw bytes of one unrecognized non-call push from the sidecar (returns 410 unsafe_push_expired if evicted by retention). Reading does not acknowledge the push.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes/{id}/ack": {
+      "post": {
+        "operationId": "unsafePushAck",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unrecognized push ID, from `GET /unsafe/pushes` or the push stream.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsafePushAckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafePushAckResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Explicitly and idempotently mark one unrecognized live push handled so it stops replaying on reconnect and returns to normal per-form retention bounds.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/rpc": {
+      "post": {
+        "operationId": "unsafeRpc",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsafeRpcRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeRpcResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-rpc"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Send raw bytes on the signed-in short-link session with no blocklist and return the raw reply. Disabled by default (set schemaVersion = 1 and allowUnsafeProtocol = true in ~/.config/agent-wechat/server/config.toml, $XDG_CONFIG_HOME/agent-wechat/server/config.toml, or --server-config / AGENT_WECHAT_SERVER_CONFIG), refuses the owner token and admin, requires scope unsafe-rpc and Idempotency-Key. Messages, posts, setting changes and financial requests take effect immediately; sign-in, renewal or sign-out requests can break the live daemon session. Never retried automatically; request and reply bytes are never logged or stored.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
     "/v1/accounts/{a}/uploads": {
       "post": {
         "operationId": "uploadSource",
@@ -29451,6 +30995,10 @@
     {
       "description": "API tokens, which only the owner token can manage.",
       "name": "tokens"
+    },
+    {
+      "description": "Opt-in unsupported advanced routes (disabled by default; require allowUnsafeProtocol = true and dedicated unsafe-* scopes; refuse the owner token and admin).",
+      "name": "unsafe"
     }
   ]
 }

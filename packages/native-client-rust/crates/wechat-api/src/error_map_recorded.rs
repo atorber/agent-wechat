@@ -653,6 +653,12 @@ pub(super) const RECORDED: &[(ErrorCode, u16, &str)] = &[
         400,
         "invalid_quote_reference",
     ),
+    (codes::INVALID_RAW_RPC_BODY, 400, "invalid_raw_rpc_body"),
+    (
+        codes::INVALID_RAW_RPC_REQUEST,
+        400,
+        "invalid_raw_rpc_request",
+    ),
     (
         codes::INVALID_READ_NOTIFICATION_STATE,
         400,
@@ -718,6 +724,11 @@ pub(super) const RECORDED: &[(ErrorCode, u16, &str)] = &[
         codes::INVALID_TRANSLATION_LANGUAGE,
         400,
         "invalid_translation_language",
+    ),
+    (
+        codes::INVALID_UNSAFE_PROJECTION,
+        400,
+        "invalid_unsafe_projection",
     ),
     (codes::INVALID_UPLOAD_FILENAME, 400, "invalid_request"),
     (codes::INVALID_VIDEO_DURATION, 400, "invalid_request"),

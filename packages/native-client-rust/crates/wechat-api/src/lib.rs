@@ -49,6 +49,9 @@ mod text_status;
 pub(crate) mod tokens;
 mod transfers;
 mod typing;
+mod unsafe_projections;
+mod unsafe_pushes;
+mod unsafe_rpc;
 mod voice_transcripts;
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -144,6 +147,30 @@ impl Claims {
             }
         }
         Ok(())
+    }
+    fn require_unsafe(
+        &self,
+        account: &str,
+        scope: &str,
+        allow_unsafe_protocol: bool,
+        scope_error: wechat_error::ErrorCode,
+    ) -> ApiResult<()> {
+        if let Some(grant) = &self.grant {
+            if !grant.accounts.iter().any(|v| v == "*" || v == account) {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden"));
+            }
+        }
+        if !allow_unsafe_protocol {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                wechat_error::codes::UNSAFE_PROTOCOL_DISABLED.as_str(),
+            ));
+        }
+        match &self.grant {
+            None => Err(ApiError::new(StatusCode::FORBIDDEN, scope_error.as_str())),
+            Some(grant) if grant.scopes.iter().any(|s| s == scope) => Ok(()),
+            Some(_) => Err(ApiError::new(StatusCode::FORBIDDEN, scope_error.as_str())),
+        }
     }
     fn valid(&self, store: &Store) -> bool {
         match &self.grant {
@@ -978,6 +1005,9 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .merge(official_accounts::routes())
         .merge(contact_labels::routes())
         .merge(typing::routes())
+        .merge(unsafe_projections::routes())
+        .merge(unsafe_pushes::routes())
+        .merge(unsafe_rpc::routes())
         .merge(call_routes())
         .with_state(app.clone());
     // Resolve aliases before route matching so scope checks and vault AAD always
