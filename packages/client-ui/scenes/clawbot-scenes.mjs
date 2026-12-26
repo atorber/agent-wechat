@@ -11,7 +11,22 @@ const ANSWER_EXCERPT = "Here is a short checklist: water, shell jacket, headlamp
 async function clawbotWorld(sim) {
   const world = await standardWorld(sim);
   await sim.seedClawBot();
+  await sim.warmAvatars([CLAWBOT_ID], ["CH"]);
   return { ...world, clawbot: CLAWBOT_ID };
+}
+
+/** Assert the ClawBot chat keeps its contact name across every surface (header, sender, composer, list). */
+async function expectClawBotName({ page, expect }) {
+  await expect(page.locator(".chat-header")).toContainText(CLAWBOT_NAME);
+  await expect(page.locator(".chat-header")).not.toContainText("Alex Morgan");
+  await expect(page.locator(".messages .message-meta b")).toHaveText(CLAWBOT_NAME);
+  await expect(page.locator(".composer textarea")).toHaveAttribute("placeholder", new RegExp(CLAWBOT_NAME));
+  if ((page.viewportSize()?.width ?? 1280) > 720) {
+    const clawbotRow = row(page, CLAWBOT_NAME);
+    await expect(clawbotRow).toBeVisible();
+    await expect(clawbotRow).toContainText("Here is a short checklist");
+    await expect(row(page, "Alex Morgan")).toHaveCount(0);
+  }
 }
 
 export const clawbotScenes = [
@@ -23,7 +38,7 @@ export const clawbotScenes = [
     setup: clawbotWorld,
     target: (world) => ({ account: ACCOUNT.id, thread: world.clawbot }),
     ready: async ({ page, expect }) => {
-      await expect(page.locator(".chat-header")).toContainText(CLAWBOT_NAME);
+      await expectClawBotName({ page, expect });
       await expect(page.locator(".messages").getByText(QUESTION_TEXT)).toBeVisible();
       await expect(page.locator(".messages").getByText(ANSWER_EXCERPT)).toBeVisible();
       await expect(page.getByRole("button", { name: "Attach file" })).toBeVisible();
@@ -33,11 +48,9 @@ export const clawbotScenes = [
       await expect(page.getByRole("button", { name: "Send location" })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Voice call" })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Video call" })).toHaveCount(0);
-      if ((page.viewportSize()?.width ?? 1280) > 720) {
-        const clawbotRow = row(page, CLAWBOT_NAME);
-        await expect(clawbotRow).toBeVisible();
-        await expect(clawbotRow).toContainText("Here is a short checklist");
-      }
+    },
+    verify: async ({ page, expect }) => {
+      await expectClawBotName({ page, expect });
     },
   },
 ];

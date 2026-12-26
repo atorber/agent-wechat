@@ -114,7 +114,8 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &ContactRpc) -
         810 => openim::sync(&tx, &session.account, &fields)?,
         3990 => privacy(&tx, &session.account, &fields)?,
         635..=639 => labels::mutate(&tx, &session.account, rpc.cgi, &fields)?,
-        12607 => clawbot::oplog(&fields)?,
+        12607 => clawbot::oplog(&tx, &session.account, &fields)?,
+        15915 => clawbot::contacts(&tx, &session.account, &fields)?,
         _ => bail!("unsupported_simulator_contact_operation"),
     };
     tx.commit()?;

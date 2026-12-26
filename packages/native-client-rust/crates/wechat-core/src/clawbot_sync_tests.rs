@@ -25,6 +25,22 @@ struct Bot {
     contacts: StdMutex<Vec<u16>>,
     /// The flag of the chat's contact record.
     flag: std::sync::atomic::AtomicU32,
+    /// Optional small avatar URL advertised in `bypgetcontact` replies.
+    avatar_url: StdMutex<Option<String>>,
+    /// Return an empty `bypgetcontact` entry list when true.
+    empty_contacts: std::sync::atomic::AtomicBool,
+    /// Avatar URLs fetched through `download_avatar`.
+    avatar_downloads: StdMutex<Vec<String>>,
+}
+const TEST_PNG_HEX: &str =
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478\
+     9c63606060f80f00010401005fe5c34b0000000049454e44ae426082";
+
+fn test_png() -> Vec<u8> {
+    (0..TEST_PNG_HEX.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&TEST_PNG_HEX[i..i + 2], 16).unwrap())
+        .collect()
 }
 impl crate::upstream::Upstream for Bot {
     fn kind(&self) -> crate::upstream::UpstreamKind {
@@ -52,16 +68,30 @@ impl crate::upstream::Upstream for Bot {
         if request.path != "/cgi-bin/micromsg-bin/bypgetcontact" {
             return Ok(ok);
         }
-        let record = p::message(&[
+        if self.empty_contacts.load(Ordering::Relaxed) {
+            return p::message(&[ok]);
+        }
+        let mut fields = vec![
             p::bytes(1, &p::bytes(1, BOT.as_bytes())),
             p::bytes(2, &p::bytes(1, b"Helper")),
             p::uint(7, u32::MAX.into()),
             p::uint(8, flag.into()),
-        ])?;
+        ];
+        if let Some(url) = self.avatar_url.lock().unwrap().as_deref() {
+            fields.push(p::bytes(40, url.as_bytes()));
+        }
+        let record = p::message(&fields)?;
         p::message(&[
             ok,
             p::bytes(2, &p::message(&[p::uint(1, 1), p::bytes(2, &record)])?),
         ])
+    }
+    fn download_avatar(&self, _: &mut AccountState, source: &str) -> Result<Vec<u8>> {
+        self.avatar_downloads
+            .lock()
+            .unwrap()
+            .push(source.to_owned());
+        Ok(test_png())
     }
     fn notify_read(
         &self,
@@ -135,6 +165,9 @@ fn fixture(own: &str, pages: Vec<Result<ClawBotSyncPage>>) -> Fixture {
         reads: StdMutex::default(),
         contacts: StdMutex::default(),
         flag: 1.into(),
+        avatar_url: StdMutex::default(),
+        empty_contacts: false.into(),
+        avatar_downloads: StdMutex::default(),
     });
     Arc::get_mut(&mut Arc::get_mut(&mut core).unwrap().shared)
         .unwrap()
@@ -826,4 +859,132 @@ async fn contact_card_and_pat_refuse_clawbot_before_any_lookup_or_scan() {
         codes::CLAWBOT_SEND_UNSUPPORTED.is_in(&pat_err),
         "{pat_err:#}"
     );
+}
+
+async fn finish_metadata(f: &Fixture, action: MetadataAction) -> Operation {
+    let started = f.core.start_metadata("one", action).unwrap();
+    for _ in 0..200 {
+        let now = f.store.operation("one", &started.id).unwrap();
+        if !matches!(now.state.as_str(), "queued" | "running") {
+            return now;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("metadata operation did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clawbot_contact_refresh_uses_bypgetcontact_and_preserves_saved_state_when_empty() {
+    const CONTACT_CGI: u16 = 15915;
+    let f = fixture(OWN, vec![page(1, false, vec![question()])]);
+    f.bot.flag.store(0x801, Ordering::Relaxed);
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], true);
+    assert_eq!(row(&f.core)["muted"], false);
+
+    // Explicit contact refresh uses bypgetcontact (never CGI 182, which Bot rejects).
+    f.bot.flag.store(0x200, Ordering::Relaxed);
+    let done = finish_metadata(
+        &f,
+        MetadataAction::Contact {
+            contact_id: BOT.into(),
+        },
+    )
+    .await;
+    assert_eq!(done.state, "succeeded", "{}", done.result);
+    assert_eq!(done.result["recordCount"], 1);
+    assert_eq!(done.result["failedItems"], 0);
+    assert_eq!(done.result["profileProjection"], "complete");
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], false);
+    assert_eq!(row(&f.core)["muted"], true);
+    assert_eq!(*f.bot.contacts.lock().unwrap(), [CONTACT_CGI, CONTACT_CGI]);
+    assert!(f
+        .store
+        .runtime("one", "metadata-contacts-unavailable")
+        .unwrap()
+        .is_none());
+
+    // An empty bypgetcontact reply leaves the saved name, pin and mute intact.
+    f.bot.empty_contacts.store(true, Ordering::Relaxed);
+    let empty = finish_metadata(
+        &f,
+        MetadataAction::Contact {
+            contact_id: BOT.into(),
+        },
+    )
+    .await;
+    assert_eq!(empty.state, "succeeded", "{}", empty.result);
+    assert_eq!(empty.result["recordCount"], 0);
+    assert_eq!(empty.result["failedItems"], 1);
+    assert_eq!(empty.result["profileProjection"], "partial");
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], false);
+    assert_eq!(row(&f.core)["muted"], true);
+    assert!(f
+        .store
+        .runtime("one", "metadata-contacts-unavailable")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clawbot_avatar_refresh_uses_bypgetcontact_and_preserves_contact_fields() {
+    const CONTACT_CGI: u16 = 15915;
+    let f = fixture(OWN, vec![page(1, false, vec![question()])]);
+    f.bot.flag.store(0xa00, Ordering::Relaxed);
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+
+    // Without an advertised avatar URL, refresh fails with AVATAR_NOT_ADVERTISED
+    // without touching saved fields.
+    let err = f
+        .core
+        .metadata_clawbot_avatar_source("one", BOT)
+        .unwrap_err();
+    assert!(codes::AVATAR_NOT_ADVERTISED.is(&err), "{err:#}");
+    let missing = finish_metadata(
+        &f,
+        MetadataAction::Avatar {
+            contact_id: BOT.into(),
+            room_id: None,
+        },
+    )
+    .await;
+    assert_eq!(missing.state, "failed", "{}", missing.result);
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], true);
+    assert_eq!(row(&f.core)["muted"], true);
+    assert!(f.bot.avatar_downloads.lock().unwrap().is_empty());
+
+    // With an advertised avatar URL, refresh downloads via bypgetcontact and keeps fields.
+    let url = "https://avatar.invalid/clawbot.png";
+    *f.bot.avatar_url.lock().unwrap() = Some(url.into());
+    let done = finish_metadata(
+        &f,
+        MetadataAction::Avatar {
+            contact_id: BOT.into(),
+            room_id: None,
+        },
+    )
+    .await;
+    assert_eq!(done.state, "succeeded", "{}", done.result);
+    assert_eq!(done.result["recordCount"], 1);
+    assert_eq!(done.result["profileProjection"], "complete");
+    assert_eq!(*f.bot.avatar_downloads.lock().unwrap(), [url]);
+    assert_eq!(
+        *f.bot.contacts.lock().unwrap(),
+        [CONTACT_CGI, CONTACT_CGI, CONTACT_CGI, CONTACT_CGI]
+    );
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], true);
+    assert_eq!(row(&f.core)["muted"], true);
+    let cached = f.core.contact_account("one").avatar(BOT).await.unwrap();
+    assert_eq!(cached.bytes, test_png());
 }

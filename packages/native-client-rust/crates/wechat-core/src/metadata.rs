@@ -581,7 +581,12 @@ impl Core {
         }
         Ok(n)
     }
-    fn retain_contact_wire(&self, account: &str, ids: &[String], raw: &[u8]) -> Result<String> {
+    pub(super) fn retain_contact_wire(
+        &self,
+        account: &str,
+        ids: &[String],
+        raw: &[u8],
+    ) -> Result<String> {
         let key = format!("metadata-wire:{}", uuid::Uuid::new_v4());
         let body = ContactWireReceipt {
             requested: ids.to_vec(),
@@ -695,7 +700,36 @@ impl Core {
         )?;
         Ok(ledger.len())
     }
+    pub(super) fn apply_contact_reply(
+        &self,
+        account: &str,
+        requested: Vec<String>,
+        reply: MetadataReply<ContactLookup>,
+    ) -> Result<AppliedReceipt> {
+        let id = self.stage_metadata_body(account, ReceiptBody::Contacts { requested, reply })?;
+        self.apply_metadata_receipt(account, &id, false)
+    }
     fn metadata_contact_lookup(&self, account: &str, ids: &[String]) -> Result<ContactHydration> {
+        if ids
+            .iter()
+            .any(|id| wechat_protocol::clawbot::is_clawbot_chat(id))
+        {
+            let (clawbot, ordinary): (Vec<_>, Vec<_>) = ids
+                .iter()
+                .cloned()
+                .partition(|id| wechat_protocol::clawbot::is_clawbot_chat(id));
+            let mut outcome = self.metadata_clawbot_contact_lookup(account, &clawbot)?;
+            if !ordinary.is_empty() {
+                let other = self.metadata_contact_lookup(account, &ordinary)?;
+                outcome.applied += other.applied;
+                outcome.failed += other.failed;
+                outcome.unresolved += other.unresolved;
+                outcome.settled.extend(other.settled);
+                outcome.rejections.extend(other.rejections);
+                outcome.unreadable.extend(other.unreadable);
+            }
+            return Ok(outcome);
+        }
         let reply = self.metadata_contact_reply(account, ids)?;
         let mut hydration = contact_hydration(ids, &reply.value, 0);
         let id = self.stage_metadata_body(
@@ -749,6 +783,8 @@ impl Core {
             } => {
                 let source = if contact_id.ends_with("@openim") {
                     self.metadata_openim_avatar_source(account, &contact_id, room_id.as_deref())?
+                } else if wechat_protocol::clawbot::is_clawbot_chat(&contact_id) {
+                    self.metadata_clawbot_avatar_source(account, &contact_id)?
                 } else {
                     let reply =
                         self.metadata_contact_reply(account, std::slice::from_ref(&contact_id))?;

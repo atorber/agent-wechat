@@ -96,6 +96,7 @@ pub(super) fn label(username: &str) -> &str {
         "sim_mei" => "Mei Chen",
         "sim_daniel" => "Daniel Park",
         "filehelper" => "File Transfer",
+        super::contacts::clawbot::CLAWBOT_PEER => super::contacts::clawbot::CLAWBOT_NICKNAME,
         _ => "Alex Morgan",
     }
 }
@@ -121,6 +122,9 @@ pub(super) fn profile_fields(username: &str) -> Vec<Vec<u8>> {
 pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<Vec<u8>> {
     if super::official_accounts::is_known(username) {
         return super::official_accounts::contact(db, account, username);
+    }
+    if super::contacts::clawbot::is_known(username) {
+        return super::contacts::clawbot::contact(db, account, username);
     }
     let group = username.ends_with("@chatroom");
     let is_self = username == super::own(account);

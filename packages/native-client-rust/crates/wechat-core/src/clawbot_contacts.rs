@@ -1,11 +1,104 @@
 //! The contact records of WeChat ClawBot chats, which hold their name, pin
 //! and mute. They are read again when the push session starts, when a notice
-//! says one changed, and once a chat without a record gets a message.
+//! says one changed, once a chat without a record gets a message, and on
+//! explicit contact or avatar refreshes.
+use super::contact_hydration::{contact_hydration, ContactHydration};
 use super::*;
-use wechat_protocol::clawbot;
-use wechat_protocol::ContactLookup;
+use wechat_protocol::{clawbot, ContactLookup, MetadataReply};
 
 impl Core {
+    /// Look up one or more ClawBot chats via `bypgetcontact` (CGI 15915),
+    /// retaining the raw wire reply before decoding and retrying once after a
+    /// session renewal on auth rejection.
+    pub(super) fn metadata_clawbot_contact_reply(
+        &self,
+        account: &str,
+        ids: &[String],
+    ) -> Result<MetadataReply<ContactLookup>> {
+        let mut state = self.account_state(account)?;
+        let capture = |state: &mut AccountState| -> Result<MetadataReply<ContactLookup>> {
+            let request = clawbot::contacts_request(state, ids)?;
+            let raw = self
+                .account_upstream(account)?
+                .contact_rpc_raw(state, &request)?;
+            self.retain_contact_wire(account, ids, &raw)?;
+            let contacts = clawbot::decode_contacts_response(&raw)?;
+            self.save_state(account, state)?;
+            Ok(MetadataReply {
+                value: ContactLookup {
+                    contacts,
+                    results: Vec::new(),
+                },
+                raw,
+            })
+        };
+        match capture(&mut state) {
+            Ok(reply) => Ok(reply),
+            Err(error) if auth_rejected(&error) => {
+                state = self
+                    .account_upstream(account)?
+                    .renew_session(&state, &self.computer_name())?;
+                capture(&mut state)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refresh one or more ClawBot chats through `bypgetcontact` instead of
+    /// ordinary `getcontact`, preserving saved profile rows when the reply
+    /// returns no records.
+    pub(super) fn metadata_clawbot_contact_lookup(
+        &self,
+        account: &str,
+        ids: &[String],
+    ) -> Result<ContactHydration> {
+        let mut out = ContactHydration {
+            applied: 0,
+            failed: 0,
+            unresolved: 0,
+            settled: Vec::new(),
+            rejections: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        for chunk in ids.chunks(clawbot::CONTACT_LIMIT) {
+            let reply = self.metadata_clawbot_contact_reply(account, chunk)?;
+            let mut hydration = contact_hydration(chunk, &reply.value, 0);
+            if !reply.value.contacts.is_empty() {
+                let applied = self.apply_contact_reply(account, chunk.to_vec(), reply)?;
+                hydration.applied = applied.count;
+                hydration.take_unreadable(applied.unreadable);
+            }
+            out.applied += hydration.applied;
+            out.failed += hydration.failed;
+            out.unresolved += hydration.unresolved;
+            out.settled.extend(hydration.settled);
+            out.rejections.extend(hydration.rejections);
+            out.unreadable.extend(hydration.unreadable);
+        }
+        Ok(out)
+    }
+
+    /// Resolve a ClawBot chat's advertised avatar URL via `bypgetcontact`,
+    /// saving the refreshed contact record only when an avatar URL is present.
+    pub(super) fn metadata_clawbot_avatar_source(
+        &self,
+        account: &str,
+        contact_id: &str,
+    ) -> Result<String> {
+        let requested = vec![contact_id.to_owned()];
+        let reply = self.metadata_clawbot_contact_reply(account, &requested)?;
+        let source = reply
+            .value
+            .contacts
+            .iter()
+            .find(|record| record.username == contact_id)
+            .and_then(|record| record.small_avatar_url.clone())
+            .filter(|url| !url.is_empty())
+            .context(codes::AVATAR_NOT_ADVERTISED)?;
+        self.apply_contact_reply(account, requested, reply)?;
+        Ok(source)
+    }
+
     /// Read the records of the saved ClawBot chats and save them as contacts:
     /// all of them, or with `missing` only those that have none.
     pub(super) async fn refresh_clawbot_contacts(
