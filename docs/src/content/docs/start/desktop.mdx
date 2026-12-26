@@ -36,6 +36,7 @@ The desktop app keeps its owner access key in your system keyring, and a separat
 The app's **Settings** also has **Install wx**, and **HTTPS access for other devices** to let other machines reach this hub (see [Reach it from other machines](/start/remote/)).
 
 Message notifications and notification sound are set in [Settings](/use/settings/#notifications).
+AI Assistant, Daily report, and Links AI summaries are configured under **Settings → AI Models** (see [AI models](/use/settings/#ai-models)); assistant and Daily report can also use Advanced Agent mode with a local `dsh`.
 
 ## Message webhook
 
@@ -47,6 +48,8 @@ In **Settings → Desktop settings**, save an `http://` or `https://` URL, then 
 - If the local hub stops or crashes while the app is open, it stays stopped instead of restarting silently. Chat shows a **Troubleshoot** link while **This device** is selected, and **Settings → Troubleshoot** shows its status and lets you start, restart or stop it.
 - If another hub, such as one from `wx daemon install`, already uses port 6174, the app leaves it alone. Pick a different port or connect to that hub instead
 - Quitting does not sign out of WeChat or delete profiles.
-- Linux desktops need an unlocked Secret Service keyring.
+- By default, workplace apps run on a bundled local apps service whose data stays in `<app_local_data_dir>/apps`. AI provider keys are encrypted with a master key kept in your system keyring; if the keyring is locked or unavailable, saving or using a key fails until you unlock it and restart the app.
+- Todo reminders are checked every 30 seconds while the desktop app is running with notifications on and the apps service active (opening any Workplace or side-panel app, or **Settings → AI Models**, starts it). Each due reminder shows one OS notification and is not shown again; a reminder due while the app was closed appears on a later check.
+- Linux desktops need an unlocked Secret Service keyring for the hub and the AI master key.
 - A separately installed CLI does not read the desktop keyring. Create a scoped access key under **Settings → Access keys**, or use **Owner access key → Export key for CLI** there when you need the owner token (`wx tokens create` requires the owner token).
 </Aside>

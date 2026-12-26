@@ -3,7 +3,7 @@ title: App architecture
 description: How Workplace and right-side panel apps stay separate from the WeChat daemon and share one backend service.
 ---
 
-Workspace apps (starting with **Todo**) extend the client without modifying official WeChat profiles or the native WeChat daemon. They share one standalone Rust service (`packages/apps-service/`) and one frontend plugin registry (`packages/client-ui/src/apps/`).
+Workspace apps extend the client without modifying official WeChat profiles or the native WeChat daemon. Built-in apps are **AI Assistant**, **Daily report**, **Todo**, **Files**, **Links**, and **Notes**. They share one standalone Rust service (`packages/apps-service/`) and one frontend plugin registry (`packages/client-ui/src/apps/`).
 
 ## System overview
 
@@ -27,18 +27,21 @@ flowchart LR
   subgraph DESKTOP["Tauri desktop"]
     IPC["apps_service_request IPC proxy"]
     BIN["externalBin: apps-service"]
+    KEY["System keyring master key"]
     IPC --> BIN
+    KEY --> BIN
   end
 
   subgraph SVC["apps-service (Rust + axum + SQLite)"]
     CORE["Core: auth, CORS, scope, migrations"]
-    TODO["AppModule: todo"]
-    MORE["Future AppModule entries"]
+    INDEXER["Shared chat indexer"]
+    LLM["Shared LLM service"]
+    APPS["AppModules: assistant, report, todo, files, links, notes, llm"]
     DB[("apps.db (WAL)")]
-    CORE --> TODO
-    CORE --> MORE
-    TODO --> DB
-    MORE --> DB
+    CORE --> APPS
+    APPS --> DB
+    INDEXER --> DB
+    LLM --> DB
   end
 
   CLIENT -->|"Desktop app"| IPC
@@ -47,21 +50,22 @@ flowchart LR
 
 ## Why apps run outside the daemon
 
-- **Clean storage boundary:** Settled WeChat messages, contacts, and groups belong in the official profile (`wechat-profile`), and daemon operational state belongs in `wechat-store`. App data such as todos lives in its own `apps.db` under `apps-service`.
+- **Clean storage boundary:** Settled WeChat messages, contacts, and groups belong in the official profile (`wechat-profile`), and daemon operational state belongs in `wechat-store`. App data such as todos, reports, notes, indexed files and links, and AI settings lives in its own `apps.db` under `apps-service`.
 - **Independent lifecycle:** Restarting, upgrading, or rolling back `apps-service` never touches WeChat login state, credential generations, or logout fences.
 - **No OpenSSL dependency:** `packages/apps-service/` is a standalone Rust workspace using `axum` and `rusqlite` with bundled SQLite, so it compiles and ships as a single small executable on macOS, Windows, and Linux.
+- **Encrypted model credentials:** Saved provider API keys are encrypted inside `apps-service` and are never returned to the interface. The desktop app passes a master key from the system keyring when it starts the service.
 
 ## Deployment modes
 
 | Mode | How it runs | Transport | Data location |
 | --- | --- | --- | --- |
-| **Desktop local** | Tauri spawns the bundled `externalBin` (`binaries/apps-service`) on `127.0.0.1:0` with a random 32-byte bearer token | `invoke("apps_service_request")` via Rust IPC proxy (keeps strict WebView CSP intact) | `<app_local_data_dir>/apps/apps.db` |
-| **Remote / multi-device** | Same `apps-service` binary runs on a server or container with `--token` and optional `--cors-origin` | Direct HTTP in browser (`VITE_APPS_SERVICE_URL`), or via IPC proxy in desktop after calling `apps_service_set_remote` | `--data-dir/apps.db` on the server |
+| **Desktop local** | Tauri starts the bundled `externalBin` (`binaries/apps-service`) on `127.0.0.1:0` with a random 32-byte bearer token, and sends the token plus the system-keyring master key over standard input | `invoke("apps_service_request")` via Rust IPC proxy (keeps strict WebView CSP intact) | `<app_local_data_dir>/apps/apps.db` |
+| **Remote / multi-device** | Same `apps-service` binary runs on a server or container with a bearer token, optional CORS origins, and a master key for saved provider keys | Direct HTTP in browser (`VITE_APPS_SERVICE_URL`), or via IPC proxy in desktop after calling `apps_service_set_remote` | `--data-dir/apps.db` on the server |
 
 App state is never persisted in `localStorage`. Every read and write goes through `AppsClient` to `apps-service`.
 
 :::note[Good to know]
-Bundling `apps-service` inside each desktop installer gives every machine its own local `apps.db`. To sync app data across devices, point each desktop app (or browser build) to the same remote `apps-service` endpoint and token.
+Bundling `apps-service` inside each desktop installer gives every machine its own local `apps.db`. To sync app data across devices, point each desktop app (or browser build) to the same remote `apps-service` endpoint and token, and run that service with the same master key across restarts. Without a master key, saving a keyed provider fails as unavailable instead of falling back to plaintext.
 :::
 
 ## Data scoping and migrations
@@ -79,20 +83,42 @@ All registered app modules share one SQLite database (`apps.db` in WAL mode) wit
 - **Prefixed tables:** Each module prefixes its table names with its app ID (for example, `todo_items`).
 - **Per-app migration tracking:** The core table `app_migrations(app_id, version, applied_at)` records each module's applied schema versions independently.
 
+A schema change adds a new migration version instead of editing one already applied. Todo v2, for example, adds due date, reminder, and priority columns. The shared `core_indexer` migration owns `indexer_thread_cursors`; Files and Links prefix their cursor thread IDs (`files:<threadId>` and `links:<threadId>`) so their history backfill watermarks stay separate.
+
+## Built-in apps
+
+| App | Where it appears | What it does |
+| --- | --- | --- |
+| **AI Assistant** | Chat side panel | Answers questions about the open chat using the configured model, or a local `dsh` runtime when Advanced Agent mode is on. When unconfigured, it disables sending and offers **Open Settings**. |
+| **Daily report** | Chat side panel, Workplace | Summarizes one chat's day or all chats of the day; generating again updates the stored report. Uses the default model or the separate Daily Report model, and offers **Open Settings** when unconfigured. |
+| **Todo** | Chat side panel, Workplace, message menu | Tracks todos per chat or in Workplace, with due dates, priority, a reminder switch, and jumps to the source message. Workplace groups them into Today, Upcoming, Overdue, All pending, and Completed buckets. The desktop app checks due reminders every 30 seconds and shows each one once as an OS notification. |
+| **Files** | Chat side panel, Workplace | Indexes shared files from live message events and history backfill. Both views support search, categories, downloads, and jumps to the original message; Workplace adds starred and archived filters. |
+| **Links** | Chat side panel, Workplace | Collects shared link cards, Official Account articles, online docs, and plain-text URLs, with search, source and tag filters, read and starred state, and Official Account article reading. AI summaries are stored on the link and need a configured provider. |
+| **Notes** | Chat side panel, Workplace, message menu | Stores Markdown notes per chat or in Workplace, with pinning, tags, search, and source-message jumps. Search uses SQLite FTS5 for plain ASCII terms and falls back to `LIKE` for CJK substrings and punctuation. |
+
+Desktop Files also has IPC commands to copy a local source file into `<app_local_data_dir>/apps/archive` and reveal an existing archive path in the file manager. The Files panel currently wires download and reveal only; it has no button to archive a file from the panel yet.
+
+### Shared indexing and AI
+
+`/v1/apps/indexer` accepts batches from live event taps and history backfill in one SQLite transaction and fans them out to every registered `IndexerSink` (Files and Links). A batch can upsert files and links and propagate message recalls; cursor routes store each app's backfill watermarks.
+
+AI Assistant, Daily report, and Links summaries share one `LlmService` backed by the `llm` app. The engine resolves an explicit `byok` or `dsh` choice first, otherwise BYOK when a usable provider exists, otherwise a detected local `dsh` (executable plus DSH profile), otherwise unconfigured BYOK. Assistant and Daily report follow that engine; Links summaries call a configured BYOK provider and return `unavailable` when none is configured.
+
 ## Service endpoints
 
 | Route | Purpose |
 | --- | --- |
 | `GET /v1/health` | Liveness check (always exempt from bearer auth) |
 | `GET /v1/apps` | Returns the manifest list (`id`, `name`, `version`) of registered app modules |
-| `/v1/apps/{app_id}/...` | Module-owned REST routes (for example, `/v1/apps/todo/items`) |
+| `/v1/apps/{app_id}/...` | Module-owned REST routes (`assistant`, `report`, `todo`, `files`, `links`, `notes`, `llm`) |
+| `/v1/apps/indexer/...` | Shared chat-file and link ingestion, plus per-thread backfill cursors |
 
 ## UI surfaces
 
 A single `AppDefinition` in `APP_REGISTRY` can appear in three places without changing the host shell:
 
-1. **Chat header apps menu & 4th-column side panel:** Clicking the apps grid icon in a chat header opens a dropdown menu. Selecting an app docks the full-height right-side panel beside the conversation window, scoped to that chat.
-2. **Message menu action (`messageAction`):** An app can declare an action that `MessageActions` renders in every matching message's three-dot menu (for example, **Add to Todo**).
-3. **Workplace (`/{server}/{account}/workplace`):** The left navigation rail entry below **Moments** opens the Workplace home and app routes (`/{server}/{account}/workplace/{app}`), where apps can show an account-wide view across all conversations.
+1. **Chat header apps menu & 4th-column side panel:** Clicking the apps grid icon in a chat header opens a dropdown menu. Selecting an app docks the full-height right-side panel beside the conversation window, scoped to that chat. Side panels receive `AppPanelProps` and an optional chat bridge with the connection, recent messages, draft insertion, message jumps, and report digest collection.
+2. **Message menu actions (`messageAction` or `messageActions`):** An app can declare one or more actions that `MessageActions` renders in every matching message's three-dot menu (for example, **Add to Todo** and **Save to Notes**).
+3. **Workplace (`/{server}/{account}/workplace`):** The left navigation rail entry below **Moments** opens the Workplace home and app routes (`/{server}/{account}/workplace/{app}`), where apps can show an account-wide view across all conversations. An app opts in by setting `workplaceEnabled` and providing a `WorkplaceView`; the workplace home discovers it from `APP_REGISTRY` without a hardcoded app list.
 
-Next, follow [Develop an app](/apps/develop/) to add a new module using **Todo** as the template.
+Next, follow [Develop an app](/apps/develop/) to add a new module using Todo, Files, Links, and Notes as references.
