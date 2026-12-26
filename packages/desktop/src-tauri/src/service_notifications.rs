@@ -1,5 +1,6 @@
 //! Structured formatting helpers for incoming reminder and service-notification
 //! cards (`gh_245d55d57927`, `notifymessage`, `notification_messages`).
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Built-in WeChat Reminders service account (standalone native delivery).
@@ -103,25 +104,163 @@ fn template_notification_body(summary: &Value) -> Option<String> {
     {
         parts.push(subtitle);
     }
-    if let Some(fields) = summary["fields"].as_array() {
-        for field in fields {
-            let label = field["label"]
-                .as_str()
-                .and_then(|raw| clean_notification_text(raw, 60));
-            let value = field["value"]
-                .as_str()
-                .and_then(|raw| clean_notification_text(raw, 180));
-            match (label, value) {
-                (Some(label), Some(value)) => parts.push(format!("{label}: {value}")),
-                (None, Some(value)) => parts.push(value),
-                (Some(label), None) => parts.push(label),
-                (None, None) => {}
-            }
-        }
+    if let Ok(fields) = Vec::<NoticeField>::deserialize(&summary["fields"]) {
+        parts.extend(notice_fields(&fields));
     }
     (!parts.is_empty())
         .then(|| clean_notification_text(&parts.join(" · "), 180))
         .flatten()
+}
+
+/// Each field of a notice as `label: value`.
+fn notice_fields(fields: &[NoticeField]) -> Vec<String> {
+    let mut parts = Vec::new();
+    for field in fields {
+        let label = field
+            .label
+            .as_deref()
+            .and_then(|raw| clean_notification_text(raw, 60));
+        let value = field
+            .value
+            .as_deref()
+            .and_then(|raw| clean_notification_text(raw, 180));
+        match (label, value) {
+            (Some(label), Some(value)) => parts.push(format!("{label}: {value}")),
+            (None, Some(value)) => parts.push(value),
+            (Some(label), None) => parts.push(label),
+            (None, None) => {}
+        }
+    }
+    parts
+}
+
+/// The fields of a message needed to classify an Official Account post.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountMessage {
+    thread_id: Option<String>,
+    summary: AccountSummary,
+}
+
+/// The daemon's summaries of what an Official Account posts.
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum AccountSummary {
+    OfficialAccountArticles {
+        account_id: Option<String>,
+        #[serde(default)]
+        items: Vec<ArticleItem>,
+    },
+    TemplateNotification {
+        title: Option<String>,
+        subtitle: Option<String>,
+        #[serde(default)]
+        fields: Vec<NoticeField>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArticleItem {
+    title: Option<String>,
+    url: Option<String>,
+    #[serde(default)]
+    article_readable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoticeField {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+/// Whether a link points to a published Official Account article (`/s` or `/s/...`
+/// on `mp.weixin.qq.com`), rather than another page on that host.
+fn is_article_url(raw: &str) -> bool {
+    if raw.len() > 8192 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str() == Some("mp.weixin.qq.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && (url.path() == "/s" || url.path().starts_with("/s/"))
+}
+
+/// What an Official Account posted, a Service Account included.
+pub(super) enum AccountPost {
+    /// Articles in the account's own chat, which are listed without an alert.
+    Articles,
+    /// A notice, such as a payment receipt, with its title and details if it has any.
+    Notice(Option<String>),
+}
+
+/// Reads an Official Account's post, or `None` for an ordinary shared link.
+///
+/// Some older accounts have an ID without `gh_`, so the publisher named in the
+/// message counts too. A notice can come in the same shape as articles, but has
+/// no article to read.
+pub(super) fn account_post(message: &Value) -> Option<AccountPost> {
+    let AccountMessage { thread_id, summary } = AccountMessage::deserialize(message).ok()?;
+    if thread_id.as_deref().is_some_and(super::clawbot) {
+        return None;
+    }
+    match summary {
+        AccountSummary::TemplateNotification {
+            title,
+            subtitle,
+            fields,
+        } => Some(AccountPost::Notice(notice_text(
+            title.as_deref(),
+            subtitle.as_deref(),
+            &fields,
+        ))),
+        AccountSummary::OfficialAccountArticles { account_id, items } => {
+            let chat = thread_id.as_deref()?;
+            if !chat.starts_with("gh_") && account_id.as_deref() != Some(chat) {
+                return None;
+            }
+            if items.iter().any(|item| {
+                item.article_readable && item.url.as_deref().is_some_and(is_article_url)
+            }) {
+                return Some(AccountPost::Articles);
+            }
+            let mut titles = items.into_iter().filter_map(|item| item.title);
+            Some(AccountPost::Notice(
+                titles.find_map(|title| clean_notification_text(&title, 100)),
+            ))
+        }
+    }
+}
+
+/// The title and details of a notice. Its subtitle repeats the fields as one
+/// text, so it is used only without them.
+fn notice_text(
+    title: Option<&str>,
+    subtitle: Option<&str>,
+    fields: &[NoticeField],
+) -> Option<String> {
+    let mut details = notice_fields(fields);
+    if details.is_empty() {
+        details.extend(subtitle.and_then(|value| clean_notification_text(value, 180)));
+    }
+    let parts: Vec<_> = title
+        .and_then(|value| clean_notification_text(value, 100))
+        .into_iter()
+        .chain(details)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Structured fields from a reminder or service-notifications app card.
