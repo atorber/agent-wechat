@@ -10,14 +10,7 @@ import type { AppDefinition, AppId } from "./types.ts";
  * Central registry for all right-side panel apps.
  * Add future apps here after creating `src/apps/<id>/index.ts`.
  */
-export const APP_REGISTRY: readonly AppDefinition[] = [
-  assistantApp,
-  reportApp,
-  todoApp,
-  filesApp,
-  linksApp,
-  notesApp,
-];
+export const APP_REGISTRY: readonly AppDefinition[] = [assistantApp, reportApp, todoApp, filesApp, linksApp, notesApp];
 
 export function isAppId(value: string | null): value is AppId {
   return APP_REGISTRY.some((app) => app.id === value);
