@@ -7,8 +7,14 @@ import { starlightSidebar } from "./sidebar.mjs";
 import { remarkMermaid } from "./plugins/remark-mermaid.mjs";
 import { ogImage } from "./plugins/og-image-integration.mjs";
 
-const base = "/agent-wechat";
-const site = "https://thisnick.github.io";
+// GitHub Actions sets GITHUB_REPOSITORY, so GitHub Pages follows the repository's
+// current name after a rename. DOCS_SITE and DOCS_BASE override these for a custom
+// domain or another host.
+const repository = process.env.GITHUB_REPOSITORY ?? "thisnick/agent-wechat";
+const [owner, name] = repository.split("/");
+const site = process.env.DOCS_SITE ?? `https://${owner}.github.io`;
+const isUserSite = name.toLowerCase() === `${owner.toLowerCase()}.github.io`;
+const base = process.env.DOCS_BASE ?? (isUserSite ? "/" : `/${name}`);
 
 // Pages from the previous layout, kept working for existing links.
 const moved = {
