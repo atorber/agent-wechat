@@ -8,7 +8,7 @@ use crate::core::{
     crypto::MasterCipher,
     db::DbPool,
     indexer,
-    llm::{LlmService, UnconfiguredLlmService},
+    llm::{LiveLlmService, LlmService},
 };
 use anyhow::{Context, Result};
 use axum::{http::HeaderValue, middleware, routing::get, Json, Router};
@@ -58,7 +58,9 @@ pub fn build_router_with_data_dir(
 }
 
 /// Runs migrations for the provided app modules and builds the HTTP router
-/// with default disabled encryption and unconfigured LLM service.
+/// with default disabled encryption and a live LLM service. (Providers saved
+/// while encryption is disabled still serve live calls; tests that need to
+/// round-trip API keys use [`build_router_with_runtime`].)
 pub fn build_router_with_modules(
     modules: Vec<Box<dyn core::app::AppModule>>,
     db: DbPool,
@@ -66,6 +68,8 @@ pub fn build_router_with_modules(
     token: Option<String>,
     cors_origin: Option<String>,
 ) -> Result<Router> {
+    let cipher = Arc::new(MasterCipher::disabled());
+    let llm = Arc::new(LiveLlmService::new(db.clone(), cipher.clone()));
     build_router_with_runtime(
         modules,
         db,
@@ -73,8 +77,8 @@ pub fn build_router_with_modules(
             data_dir,
             token,
             cors_origin,
-            cipher: Arc::new(MasterCipher::disabled()),
-            llm: Arc::new(UnconfiguredLlmService),
+            cipher,
+            llm,
         },
     )
 }

@@ -24,6 +24,10 @@ export type ReportAccountState = {
   error: string | null;
   reports: ReportDocument[];
   generating: string[];
+  /** Effective engine availability reported by `/v1/apps/report/status`: `ready`, `unconfigured` or `dsh_missing`. */
+  availability?: string;
+  /** Which engine resolved: `byok` or `dsh`. */
+  engine?: string;
 };
 
 const EMPTY_REPORTS: ReportDocument[] = [];
@@ -110,35 +114,63 @@ export const reportStore = {
 
   async load(client: AppsClient, scope: AppScope, force = false): Promise<void> {
     const key = accountKey(scope);
-    const current = state[key];
-    if (!force && current?.status === "ready") return;
     const pending = inFlightLoads.get(key);
     if (pending) return pending;
 
-    setAccountState(key, {
-      status: "loading",
-      error: null,
-      reports: current?.reports ?? EMPTY_REPORTS,
-      generating: current?.generating ?? [],
-    });
+    const current = state[key];
+    const cachedReady = !force && current?.status === "ready";
+    if (!cachedReady) {
+      setAccountState(key, {
+        status: "loading",
+        error: null,
+        reports: current?.reports ?? EMPTY_REPORTS,
+        generating: current?.generating ?? [],
+        availability: current?.availability,
+        engine: current?.engine,
+      });
+    }
 
-    const work = client
-      .request<{ reports: ReportDocument[] }>("GET", `/v1/apps/report/reports?${scopeQuery(scope)}`)
-      .then((res) => {
-        setAccountState(key, {
-          status: "ready",
-          error: null,
-          reports: res.reports,
-          generating: state[key]?.generating ?? [],
-        });
-      })
-      .catch((err) => {
-        setAccountState(key, {
-          status: "error",
-          error: errorMessage(err),
-          reports: state[key]?.reports ?? EMPTY_REPORTS,
-          generating: state[key]?.generating ?? [],
-        });
+    // Reports and the engine status load together. A cached ready account still
+    // refreshes status (so a newly configured provider shows up), and a status
+    // failure never hides the reports that did load.
+    const reportsWork: Promise<{ ok: true; reports: ReportDocument[] } | { ok: false; error: string }> = cachedReady
+      ? Promise.resolve({ ok: true, reports: current?.reports ?? EMPTY_REPORTS })
+      : client
+          .request<{ reports: ReportDocument[] }>("GET", `/v1/apps/report/reports?${scopeQuery(scope)}`)
+          .then((res) => ({ ok: true as const, reports: res.reports }))
+          .catch((err) => ({ ok: false as const, error: errorMessage(err) }));
+
+    const statusWork = client
+      .request<{ availability?: string; engine?: string }>("GET", "/v1/apps/report/status")
+      .then((res) => ({ availability: res.availability, engine: res.engine }))
+      .catch(() => null);
+
+    const work = Promise.all([reportsWork, statusWork])
+      .then(([reportsOutcome, statusOutcome]) => {
+        const latest = state[key] ?? current ?? IDLE_STATE;
+        const statusFields = {
+          availability: statusOutcome?.availability ?? latest.availability,
+          engine: statusOutcome?.engine ?? latest.engine,
+        };
+        if (reportsOutcome.ok) {
+          setAccountState(key, {
+            ...latest,
+            ...statusFields,
+            status: "ready",
+            error: null,
+            reports: reportsOutcome.reports,
+            generating: latest.generating,
+          });
+        } else {
+          setAccountState(key, {
+            ...latest,
+            ...statusFields,
+            status: "error",
+            error: reportsOutcome.error,
+            reports: latest.reports,
+            generating: latest.generating,
+          });
+        }
       })
       .finally(() => {
         inFlightLoads.delete(key);

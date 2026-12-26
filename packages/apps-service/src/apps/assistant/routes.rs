@@ -1,6 +1,9 @@
 use crate::{
     apps::assistant::{
-        config::{resolve_runtime_config, ProviderCatalogEntry},
+        config::{
+            discover_dsh_binary, has_usable_dsh, resolve_dsh_home, resolve_runtime_config,
+            ProviderCatalogEntry,
+        },
         protocol::{
             truncate_chars, ApprovalOutcome, AskUserQuestionAnswerItem, AssistantAvailability,
             AssistantEventKind, ChatContextMessage, QuotedChatMessage, SdkUserQuestionResult,
@@ -12,7 +15,16 @@ use crate::{
             DEFAULT_SESSION_TITLE,
         },
     },
-    core::{app::AppContext, error::ApiError, scope::AppScope},
+    core::{
+        app::AppContext,
+        error::ApiError,
+        llm::{
+            service::{engine_status, EngineStatus, UNCONFIGURED_MESSAGE},
+            store as llm_store, ActiveEngine, CompletionRequest, LlmMessage, LlmPurpose, LlmRole,
+            LlmStreamChunk,
+        },
+        scope::AppScope,
+    },
 };
 use axum::{
     extract::{Path, Query, State},
@@ -21,16 +33,26 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::task::AbortHandle;
+
+/// In-flight BYOK streaming turns, keyed by session id.
+pub type ActiveTurns = Arc<tokio::sync::Mutex<HashMap<String, AbortHandle>>>;
 
 const MAX_PROMPT_CHARS: usize = 16_000;
 const MAX_CONTEXT_MESSAGES: usize = 80;
 const MAX_POLL_WAIT_MS: u64 = 15_000;
+const BYOK_SYSTEM_PROMPT: &str =
+    "You are a helpful AI assistant inside WeChatPro. Answer the user using the WeChat conversation context when it helps. Be concise and accurate.";
+const DSH_MISSING_MESSAGE: &str =
+    "DSH CLI executable not found. Install @deepseek-ai/dsh or configure dshPath.";
 
 #[derive(Clone)]
 pub struct AssistantState {
     pub ctx: AppContext,
     pub supervisor: DshSupervisor,
+    /// Abort handles of in-flight BYOK streaming turns, keyed by session id.
+    pub active_turns: ActiveTurns,
 }
 
 #[derive(Serialize)]
@@ -39,6 +61,8 @@ pub struct StatusResponse {
     availability: AssistantAvailability,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine: Option<ActiveEngine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dsh_path: Option<String>,
     dsh_home: String,
@@ -176,8 +200,102 @@ fn clean_opt(value: Option<String>) -> Option<String> {
     })
 }
 
-async fn build_status_response(state: &AssistantState) -> Result<StatusResponse, ApiError> {
+fn error_message(error: &ApiError) -> String {
+    match error {
+        ApiError::BadRequest(message)
+        | ApiError::NotFound(message)
+        | ApiError::Conflict(message)
+        | ApiError::Unavailable(message)
+        | ApiError::Internal(message) => message.clone(),
+        ApiError::Unauthorized => "Unauthorized".to_string(),
+    }
+}
+
+/// The assistant workspace directory, always absolute so a relative data dir
+/// is resolved once against the service process.
+fn workspace_dir(data_dir: &std::path::Path) -> Result<PathBuf, ApiError> {
+    let dir = data_dir.join("assistant").join("workspace");
+    std::path::absolute(&dir)
+        .map_err(|err| ApiError::internal(format!("resolve assistant workspace: {err}")))
+}
+
+/// Whether this router shares the `llm` module's tables. Older tests mount
+/// only the assistant module and keep the legacy DSH-only behavior.
+async fn has_llm_tables(state: &AssistantState) -> Result<bool, ApiError> {
+    llm_store::tables_exist(&state.ctx.db).await
+}
+
+async fn resolve_engine_for_state(state: &AssistantState) -> Result<EngineStatus, ApiError> {
     let settings = store::load_settings(&state.ctx.db).await?;
+    let dsh_home = resolve_dsh_home(&state.supervisor.options);
+    let dsh_available = has_usable_dsh(
+        &state.supervisor.options,
+        settings.dsh_path.as_deref(),
+        &dsh_home,
+    );
+    engine_status(&state.ctx.db, dsh_available).await
+}
+
+/// The usable BYOK providers in the shape the assistant status reports.
+fn byok_providers(records: &[llm_store::ProviderRecord]) -> Vec<ProviderCatalogEntry> {
+    records
+        .iter()
+        .filter(|record| record.is_usable())
+        .map(|record| {
+            let mut models = record.models.clone();
+            if let Some(preferred) = record.preferred_model() {
+                if !models.iter().any(|model| model == preferred) {
+                    models.insert(0, preferred.to_string());
+                }
+            }
+            if models.is_empty() {
+                models.push(record.default_model.clone());
+            }
+            ProviderCatalogEntry {
+                id: record.id.clone(),
+                display_name: record.display_name.clone(),
+                models,
+            }
+        })
+        .collect()
+}
+
+/// The BYOK provider and model one assistant turn should use: the saved default
+/// when it is still usable, else the first usable provider, else nothing.
+async fn byok_route(state: &AssistantState) -> Result<Option<(String, String)>, ApiError> {
+    let settings = llm_store::load_settings(&state.ctx.db).await?;
+    let records = llm_store::list_providers(&state.ctx.db).await?;
+    let usable: Vec<&llm_store::ProviderRecord> =
+        records.iter().filter(|record| record.is_usable()).collect();
+    let Some(first) = usable.first() else {
+        return Ok(None);
+    };
+    let wanted = settings.default_provider_id.as_deref();
+    let chosen = usable
+        .iter()
+        .find(|record| Some(record.id.as_str()) == wanted)
+        .copied()
+        .unwrap_or(*first);
+    let default_model = if Some(chosen.id.as_str()) == wanted {
+        settings
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let model = default_model
+        .or_else(|| chosen.preferred_model().map(str::to_string))
+        .unwrap_or_default();
+    Ok(Some((chosen.id.clone(), model)))
+}
+
+async fn build_legacy_status_response(
+    state: &AssistantState,
+    settings: AssistantSettings,
+) -> Result<StatusResponse, ApiError> {
     let cfg = resolve_runtime_config(
         &state.ctx.data_dir,
         &state.supervisor.options,
@@ -187,28 +305,72 @@ async fn build_status_response(state: &AssistantState) -> Result<StatusResponse,
     )
     .map_err(|err| ApiError::internal(err.to_string()))?;
     let runtime_active = state.supervisor.is_runtime_active().await;
-
     let (availability, reason) = if cfg.dsh_bin.is_some() {
         (AssistantAvailability::Ready, None)
     } else {
         (
             AssistantAvailability::DshMissing,
-            Some(
-                "DSH CLI executable not found. Install @deepseek-ai/dsh or configure dshPath."
-                    .to_string(),
-            ),
+            Some(DSH_MISSING_MESSAGE.to_string()),
         )
     };
-
     Ok(StatusResponse {
         availability,
         reason,
+        engine: None,
         dsh_path: cfg.dsh_bin.map(|p| p.to_string_lossy().to_string()),
         dsh_home: cfg.dsh_home.to_string_lossy().to_string(),
         workspace_dir: cfg.workspace_dir.to_string_lossy().to_string(),
         provider: cfg.provider,
         model: cfg.model,
         providers: cfg.providers,
+        runtime_active,
+        settings,
+    })
+}
+
+async fn build_status_response(state: &AssistantState) -> Result<StatusResponse, ApiError> {
+    let settings = store::load_settings(&state.ctx.db).await?;
+    if !has_llm_tables(state).await? {
+        return build_legacy_status_response(state, settings).await;
+    }
+    let engine = resolve_engine_for_state(state).await?;
+    let runtime_active = state.supervisor.is_runtime_active().await;
+    if engine.engine == ActiveEngine::Dsh {
+        let mut response = build_legacy_status_response(state, settings).await?;
+        response.engine = Some(ActiveEngine::Dsh);
+        if !engine.is_ready() {
+            response.availability = AssistantAvailability::DshMissing;
+            response.reason = Some(DSH_MISSING_MESSAGE.to_string());
+        }
+        return Ok(response);
+    }
+
+    let records = llm_store::list_providers(&state.ctx.db).await?;
+    let providers = byok_providers(&records);
+    let route = byok_route(state).await?;
+    let (availability, reason) = if route.is_some() {
+        (AssistantAvailability::Ready, None)
+    } else {
+        (
+            AssistantAvailability::Unconfigured,
+            Some(UNCONFIGURED_MESSAGE.to_string()),
+        )
+    };
+    let dsh_home = resolve_dsh_home(&state.supervisor.options);
+    let dsh_bin = discover_dsh_binary(settings.dsh_path.as_deref(), &state.supervisor.options);
+    let workspace = workspace_dir(&state.ctx.data_dir)?;
+    let _ = std::fs::create_dir_all(&workspace);
+    let (provider, model) = route.unwrap_or_default();
+    Ok(StatusResponse {
+        availability,
+        reason,
+        engine: Some(ActiveEngine::Byok),
+        dsh_path: dsh_bin.map(|path| path.to_string_lossy().to_string()),
+        dsh_home: dsh_home.to_string_lossy().to_string(),
+        workspace_dir: workspace.to_string_lossy().to_string(),
+        provider,
+        model,
+        providers,
         runtime_active,
         settings,
     })
@@ -225,16 +387,35 @@ pub async fn update_settings(
     Json(body): Json<UpdateSettingsRequest>,
 ) -> Result<Json<StatusResponse>, ApiError> {
     let mut settings = store::load_settings(&state.ctx.db).await?;
+    let provider_changed = body.provider.is_some();
+    let model_changed = body.model.is_some();
     if body.dsh_path.is_some() {
         settings.dsh_path = clean_opt(body.dsh_path);
     }
-    if body.provider.is_some() {
+    if provider_changed {
         settings.provider = clean_opt(body.provider);
     }
-    if body.model.is_some() {
+    if model_changed {
         settings.model = clean_opt(body.model);
     }
     store::save_settings(&state.ctx.db, &settings).await?;
+    // In BYOK mode the assistant's model dropdown edits the shared default
+    // provider/model, without disturbing the report-specific settings.
+    if has_llm_tables(&state).await?
+        && resolve_engine_for_state(&state).await?.engine == ActiveEngine::Byok
+    {
+        let mut llm = llm_store::load_settings(&state.ctx.db).await?;
+        if provider_changed {
+            llm.default_provider_id = settings.provider.clone();
+            if !model_changed && settings.provider.is_none() {
+                llm.default_model = None;
+            }
+        }
+        if model_changed {
+            llm.default_model = settings.model.clone();
+        }
+        llm_store::save_settings(&state.ctx.db, llm).await?;
+    }
     Ok(Json(build_status_response(&state).await?))
 }
 
@@ -263,6 +444,27 @@ pub async fn create_session(
     }
     .normalized()?;
     let settings = store::load_settings(&state.ctx.db).await?;
+    let title = clean_opt(body.title)
+        .map(|t| truncate_chars(&t, 60))
+        .unwrap_or_else(|| DEFAULT_SESSION_TITLE.to_string());
+    if has_llm_tables(&state).await?
+        && resolve_engine_for_state(&state).await?.engine == ActiveEngine::Byok
+    {
+        let workspace = workspace_dir(&state.ctx.data_dir)?;
+        std::fs::create_dir_all(&workspace)
+            .map_err(|err| ApiError::internal(format!("create assistant workspace: {err}")))?;
+        let (provider, model) = byok_route(&state).await?.unwrap_or_default();
+        let session = store::create_session(
+            &state.ctx.db,
+            scope,
+            title,
+            provider,
+            model,
+            workspace.to_string_lossy().to_string(),
+        )
+        .await?;
+        return Ok((StatusCode::CREATED, Json(SessionResponse { session })));
+    }
     let cfg = resolve_runtime_config(
         &state.ctx.data_dir,
         &state.supervisor.options,
@@ -271,10 +473,6 @@ pub async fn create_session(
         settings.model.as_deref(),
     )
     .map_err(|err| ApiError::internal(err.to_string()))?;
-
-    let title = clean_opt(body.title)
-        .map(|t| truncate_chars(&t, 60))
-        .unwrap_or_else(|| DEFAULT_SESSION_TITLE.to_string());
     let session = store::create_session(
         &state.ctx.db,
         scope,
@@ -345,6 +543,177 @@ fn format_prompt_for_dsh(
     parts.join("\n\n")
 }
 
+/// Starts one BYOK streaming turn: records the user message, spawns the
+/// model call into the timeline and returns 202 so the panel can poll events.
+async fn send_byok_message(
+    state: &AssistantState,
+    existing: AssistantSession,
+    text: String,
+    context: Vec<ChatContextMessage>,
+    quoted: Option<QuotedChatMessage>,
+) -> Result<(StatusCode, Json<SendMessageResponse>), ApiError> {
+    let Some((provider_id, model)) = byok_route(state).await? else {
+        return Err(ApiError::unavailable(UNCONFIGURED_MESSAGE));
+    };
+    if model.trim().is_empty() {
+        return Err(ApiError::unavailable(
+            "The selected BYOK provider has no model configured.",
+        ));
+    }
+    let new_title = if existing.turn_count == 0 && existing.title == DEFAULT_SESSION_TITLE {
+        Some(truncate_chars(&text, 36))
+    } else {
+        None
+    };
+    let event_payload = json!({
+        "text": text,
+        "quotedMessage": quoted.as_ref().map(|q| json!({
+            "messageId": q.message_id,
+            "senderName": q.sender_name,
+            "text": truncate_chars(&q.text, 500),
+        })),
+        "contextCount": context.len(),
+    });
+    let prompt_text = format_prompt_for_dsh(&text, quoted.as_ref(), &context);
+    let session = store::mark_turn_started(
+        &state.ctx.db,
+        existing.id.clone(),
+        new_title,
+        provider_id.clone(),
+        model.clone(),
+    )
+    .await?;
+    let event = store::append_event(
+        &state.ctx.db,
+        existing.id.clone(),
+        AssistantEventKind::UserMessage,
+        event_payload,
+    )
+    .await?;
+    state.supervisor.notify(&existing.id).await;
+
+    let request = CompletionRequest {
+        purpose: LlmPurpose::Assistant,
+        messages: vec![
+            LlmMessage {
+                role: LlmRole::System,
+                content: BYOK_SYSTEM_PROMPT.to_string(),
+            },
+            LlmMessage {
+                role: LlmRole::User,
+                content: prompt_text,
+            },
+        ],
+        temperature: Some(0.7),
+        max_tokens: Some(4096),
+        provider_override: Some(provider_id.clone()),
+        model_override: Some(model.clone()),
+    };
+    let receiver = match state.ctx.llm.stream(request).await {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            let message = error_message(&error);
+            let _ = store::set_session_status(
+                &state.ctx.db,
+                existing.id.clone(),
+                SessionStatus::Idle,
+                Some(message.clone()),
+            )
+            .await;
+            let _ = store::append_event(
+                &state.ctx.db,
+                existing.id.clone(),
+                AssistantEventKind::TurnError,
+                json!({ "message": message }),
+            )
+            .await;
+            state.supervisor.notify(&existing.id).await;
+            return Err(error);
+        }
+    };
+
+    let session_id = existing.id.clone();
+    let db = state.ctx.db.clone();
+    let supervisor = state.supervisor.clone();
+    let active_turns = state.active_turns.clone();
+    let running_id = session_id.clone();
+    let handle = tokio::spawn(async move {
+        let outcome = consume_byok_stream(&db, &supervisor, &running_id, &model, receiver).await;
+        if let Err(message) = outcome {
+            let _ = store::set_session_status(
+                &db,
+                running_id.clone(),
+                SessionStatus::Idle,
+                Some(message.clone()),
+            )
+            .await;
+            let _ = store::append_event(
+                &db,
+                running_id.clone(),
+                AssistantEventKind::TurnError,
+                json!({ "message": message }),
+            )
+            .await;
+        } else {
+            let _ =
+                store::set_session_status(&db, running_id.clone(), SessionStatus::Idle, None).await;
+        }
+        supervisor.notify(&running_id).await;
+        active_turns.lock().await.remove(&running_id);
+    });
+    state
+        .active_turns
+        .lock()
+        .await
+        .insert(session_id, handle.abort_handle());
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SendMessageResponse { session, event }),
+    ))
+}
+
+/// Drains one BYOK stream into a single assistant timeline message. An error
+/// chunk, or a stream that ends without `done`, becomes an error string.
+async fn consume_byok_stream(
+    db: &crate::core::db::DbPool,
+    supervisor: &DshSupervisor,
+    session_id: &str,
+    model: &str,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<LlmStreamChunk>,
+) -> Result<(), String> {
+    let mut text = String::new();
+    let mut finished = false;
+    while let Some(chunk) = receiver.recv().await {
+        if let Some(delta) = chunk.delta {
+            text.push_str(&delta);
+        }
+        if let Some(error) = chunk.error {
+            return Err(error);
+        }
+        if chunk.done {
+            finished = true;
+            break;
+        }
+    }
+    if !finished {
+        return Err("The model stream ended before the response completed.".to_string());
+    }
+    if text.trim().is_empty() {
+        return Err("The model returned an empty response.".to_string());
+    }
+    store::append_event(
+        db,
+        session_id.to_string(),
+        AssistantEventKind::AssistantMessage,
+        json!({ "text": text, "model": model }),
+    )
+    .await
+    .map_err(|err| error_message(&err))?;
+    supervisor.notify(session_id).await;
+    Ok(())
+}
+
 pub async fn send_message(
     State(state): State<AssistantState>,
     Path(id): Path<String>,
@@ -375,6 +744,11 @@ pub async fn send_message(
         ));
     }
 
+    if has_llm_tables(&state).await?
+        && resolve_engine_for_state(&state).await?.engine == ActiveEngine::Byok
+    {
+        return send_byok_message(&state, existing, text, context, body.quoted_message).await;
+    }
     let settings = store::load_settings(&state.ctx.db).await?;
     let cfg = resolve_runtime_config(
         &state.ctx.data_dir,
@@ -510,7 +884,21 @@ pub async fn stop_session(
     }
     .normalized()?;
     let _ = store::get_session_scoped(&state.ctx.db, id.clone(), scope.clone()).await?;
-    state.supervisor.stop_session(&id).await?;
+    let byok_turn = state.active_turns.lock().await.remove(&id);
+    if let Some(handle) = byok_turn {
+        handle.abort();
+        store::set_session_status(&state.ctx.db, id.clone(), SessionStatus::Idle, None).await?;
+        store::append_event(
+            &state.ctx.db,
+            id.clone(),
+            AssistantEventKind::Status,
+            json!({ "status": "idle", "stopped": true }),
+        )
+        .await?;
+        state.supervisor.notify(&id).await;
+    } else {
+        state.supervisor.stop_session(&id).await?;
+    }
     let session = store::get_session_scoped(&state.ctx.db, id, scope).await?;
     Ok(Json(SessionResponse { session }))
 }

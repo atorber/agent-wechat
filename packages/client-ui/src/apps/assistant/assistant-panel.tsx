@@ -11,7 +11,7 @@ const RECENT_CONTEXT_LIMIT = 30;
 /** The server's placeholder for a session that has no generated title yet (`DEFAULT_SESSION_TITLE`). */
 const DEFAULT_SESSION_TITLE = "New conversation";
 
-/** Right-side panel app connecting the active chat to a DSH-backed AI assistant. */
+/** Right-side panel app connecting the active chat to a BYOK (or local DSH) AI assistant. */
 export function AssistantPanel({ scope, conversationTitle, client, chatBridge }: AppPanelProps) {
   const [draft, setDraft] = useState("");
   const composingRef = useRef(false);
@@ -20,6 +20,17 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
   const thread = assistantStore.forScope(state, scope);
   const activeSession = thread.sessions.find((s) => s.id === thread.activeSessionId) ?? null;
   const running = activeSession?.status === "running";
+  const unconfigured = state.runtime?.availability === "unconfigured";
+  const modelOptions = (state.runtime?.providers ?? []).flatMap((provider) =>
+    provider.models.map((model) => ({
+      value: `${provider.id}::${model}`,
+      provider: provider.id,
+      model,
+      label: `${provider.displayName} / ${model}`,
+    })),
+  );
+  const currentModelValue = state.runtime ? `${state.runtime.provider}::${state.runtime.model}` : "";
+  const selectedModelValue = modelOptions.some((opt) => opt.value === currentModelValue) ? currentModelValue : (modelOptions[0]?.value ?? "");
   const { serverId, accountId, threadId } = scope;
   const contextLabel = conversationTitle.trim() || t("sidePanel.title");
 
@@ -45,22 +56,12 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
 
   const submitPrompt = (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || thread.sending || running) return;
+    if (!trimmed || thread.sending || running || unconfigured) return;
     const context = thread.attachChatContext && chatBridge ? chatBridge.getRecentMessages(RECENT_CONTEXT_LIMIT) : undefined;
     void assistantStore.sendPrompt(client, scope, trimmed, context).then((ok) => {
       if (ok && text === draft) setDraft("");
     });
   };
-
-  const modelOptions = (state.runtime?.providers ?? []).flatMap((provider) =>
-    provider.models.map((model) => ({
-      value: `${provider.id}::${model}`,
-      provider: provider.id,
-      model,
-      label: `${provider.displayName} / ${model}`,
-    })),
-  );
-  const currentModelValue = state.runtime ? `${state.runtime.provider}::${state.runtime.model}` : "";
 
   return (
     <div className="assistant-panel">
@@ -96,8 +97,8 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
           <select
             className="assistant-model-select"
             aria-label={t("assistant.modelSelect")}
-            value={currentModelValue}
-            disabled={running}
+            value={selectedModelValue}
+            disabled={running || unconfigured}
             onChange={(event) => {
               const [provider, model] = event.target.value.split("::");
               if (provider && model) void assistantStore.updateModel(client, provider, model);
@@ -150,6 +151,7 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
             type="button"
             aria-pressed={thread.attachChatContext}
             className={`assistant-context-toggle${thread.attachChatContext ? " active" : ""}`}
+            disabled={unconfigured}
             onClick={() => assistantStore.setAttachChatContext(scope, !thread.attachChatContext)}
           >
             <Paperclip size={12} strokeWidth={1.9} aria-hidden="true" />
@@ -168,7 +170,7 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
             className="assistant-textarea"
             rows={2}
             value={draft}
-            disabled={thread.sending}
+            disabled={thread.sending || unconfigured}
             placeholder={t("assistant.placeholder")}
             aria-label={t("assistant.placeholder")}
             onChange={(event) => setDraft(event.target.value)}
@@ -203,7 +205,7 @@ export function AssistantPanel({ scope, conversationTitle, client, chatBridge }:
               className="assistant-send-btn"
               label={t("assistant.send")}
               type="submit"
-              disabled={!draft.trim() || thread.sending}
+              disabled={!draft.trim() || thread.sending || unconfigured}
             >
               <Send size={15} strokeWidth={1.9} />
             </IconButton>
