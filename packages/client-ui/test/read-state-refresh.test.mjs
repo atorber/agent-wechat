@@ -1,0 +1,810 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { NativeApiError } from "@agent-wechat/shared";
+import { HubSession } from "../src/session.ts";
+import { threadBadgeCount } from "../src/thread-preview.ts";
+import { ThreadUnread } from "../src/thread-unread.ts";
+
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+};
+
+const page = (items, nextCursor = null, cursor = "20") => ({
+  items,
+  nextCursor,
+  asOfEventCursor: cursor,
+  sourceGeneration: "1",
+  coverage: {},
+});
+
+const makeThread = (id, overrides = {}) => ({
+  id,
+  accountId: "a",
+  peerId: id,
+  kind: "direct",
+  displayName: id,
+  unreadCount: 0,
+  markedUnread: false,
+  badgeCount: 0,
+  pinned: false,
+  muted: false,
+  readStateVersion: "1",
+  lastMessage: null,
+  history: {},
+  ...overrides,
+});
+
+async function until(predicate, label = "condition") {
+  for (let i = 0; i < 300; i++) {
+    if (predicate()) return;
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.ok(predicate(), `Timed out waiting for ${label}`);
+}
+
+function buildContactCatalog(totalContacts, pageSize = 200, suffix = "v1") {
+  const totalPages = Math.ceil(totalContacts / pageSize);
+  return {
+    totalPages,
+    readPage(cursor) {
+      const index = cursor ? Number(cursor) : 0;
+      const start = index * pageSize;
+      const end = Math.min(totalContacts, start + pageSize);
+      const items = [];
+      for (let i = start; i < end; i++) {
+        items.push({
+          id: `wxid_c_${i}`,
+          accountId: "a",
+          displayName: `Contact ${i} ${suffix}`,
+          relation: "friend",
+        });
+      }
+      const nextCursor = index + 1 < totalPages ? String(index + 1) : null;
+      return page(items, nextCursor);
+    },
+  };
+}
+
+function setupLargeAccount(t, { threads, totalContacts = 8600, overrides = {} }) {
+  const state = {
+    threads: threads.map((item) => ({ ...item })),
+    catalogVersion: "v1",
+    catalog: buildContactCatalog(totalContacts, 200, "v1"),
+  };
+  const counts = {
+    threads: 0,
+    thread: 0,
+    contacts: 0,
+    markRead: 0,
+    markUnread: 0,
+  };
+  const order = [];
+  const contactSignals = [];
+  let contactGate = null;
+
+  const client = {
+    accounts: async () => ({
+      items: [
+        { id: "a", authenticated: true, ownUsername: "wxid_self" },
+        { id: "b", authenticated: true, ownUsername: "wxid_other" },
+      ],
+    }),
+    capabilities: async () => ({ mediaKinds: [], threadPinningTargets: ["direct", "group"] }),
+    threads: async (account, options) => {
+      counts.threads++;
+      order.push(`threads:${account}:${options?.cursor ?? "p0"}`);
+      if (overrides.threads) return overrides.threads(account, options, state);
+      if (account !== "a") return page([makeThread(`peer_${account}`, { accountId: account })]);
+      return page(state.threads.map((item) => ({ ...item })));
+    },
+    thread: async (account, id, signal) => {
+      counts.thread++;
+      order.push(`thread:${account}:${id}`);
+      if (overrides.thread) return overrides.thread(account, id, signal, state);
+      const found = state.threads.find((item) => item.id === id);
+      if (!found) throw new NativeApiError(404, "not_found");
+      return { ...found };
+    },
+    contacts: async (account, options, signal) => {
+      counts.contacts++;
+      const pageIndex = options?.cursor ? Number(options.cursor) : 0;
+      order.push(`contacts:${account}:p${pageIndex}`);
+      if (signal) contactSignals.push(signal);
+      if (overrides.contacts) return overrides.contacts(account, options, signal, state);
+      if (account !== "a") return page([]);
+      if (contactGate && pageIndex === contactGate.atPage) {
+        const gate = contactGate;
+        contactGate = null;
+        gate.entered.resolve();
+        await new Promise((resolve, reject) => {
+          const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+          if (signal?.aborted) return onAbort();
+          signal?.addEventListener("abort", onAbort, { once: true });
+          void gate.release.promise.then(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      }
+      return state.catalog.readPage(options?.cursor);
+    },
+    messages: async () => page([]),
+    markRead: async (account, id, version) => {
+      counts.markRead++;
+      order.push(`markRead:${account}:${id}:${version}`);
+      if (overrides.markRead) return overrides.markRead(account, id, version, state);
+      const found = state.threads.find((item) => item.id === id);
+      if (found) {
+        Object.assign(found, {
+          unreadCount: 0,
+          markedUnread: false,
+          badgeCount: 0,
+          readStateVersion: String(Number(found.readStateVersion) + 1),
+        });
+      }
+      return { projection: { readStateVersion: found?.readStateVersion ?? "2" } };
+    },
+    markUnread: async (account, id) => {
+      counts.markUnread++;
+      order.push(`markUnread:${account}:${id}`);
+      if (overrides.markUnread) return overrides.markUnread(account, id, state);
+      const found = state.threads.find((item) => item.id === id);
+      if (found) {
+        Object.assign(found, {
+          markedUnread: true,
+          badgeCount: Math.max(1, (found.unreadCount ?? 0) + 1),
+          readStateVersion: String(Number(found.readStateVersion) + 1),
+        });
+      }
+      return {
+        threadId: id,
+        markedUnread: true,
+        readStateVersion: found?.readStateVersion ?? "2",
+        remoteSync: "accepted",
+        serviceCode: 0,
+      };
+    },
+    watch:
+      overrides.watch ??
+      async function* (_account, _after, signal, options) {
+        options?.onActivity?.();
+        await new Promise((done) => (signal.aborted ? done() : signal.addEventListener("abort", done, { once: true })));
+      },
+  };
+
+  const hub = new HubSession(client);
+  t.after(() => hub.close());
+
+  return {
+    hub,
+    client,
+    state,
+    counts,
+    order,
+    contactSignals,
+    gateContactPage(atPage) {
+      const gate = { atPage, entered: deferred(), release: deferred() };
+      contactGate = gate;
+      return gate;
+    },
+    setCatalogVersion(version) {
+      state.catalogVersion = version;
+      state.catalog = buildContactCatalog(totalContacts, 200, version);
+    },
+  };
+}
+
+test("marking a chat unread finishes from its own request and thread read without waiting on a 43-page contact reload", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer"), makeThread("other")],
+    totalContacts: 8600,
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+
+  // Start a contact-sync catalog reload and pause it at contact page 1 (2nd of 43 pages).
+  const gate = f.gateContactPage(1);
+  f.setCatalogVersion("v2");
+  f.state.threads[1].muted = true;
+  const reload = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
+  await gate.entered.promise;
+
+  const controller = new ThreadUnread(f.hub, "a", "peer");
+  t.after(() => controller.close());
+
+  const threadsBefore = f.counts.threads;
+  const contactsBefore = f.counts.contacts;
+  const orderBefore = f.order.length;
+
+  let unreadSettled = false;
+  const marking = controller.markUnread().then(() => {
+    unreadSettled = true;
+  });
+
+  // Marking unread must finish while contact page 1 (of 43) is still blocked.
+  await until(() => unreadSettled, "markUnread resolves while contact reload is paused");
+  await marking;
+
+  assert.equal(controller.snapshot().busy, false);
+  assert.equal(controller.snapshot().unread, true);
+  assert.equal(controller.snapshot().error, "");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 1);
+  assert.equal(f.counts.threads, threadsBefore, "markUnread must not trigger a full threads inventory");
+  assert.equal(f.counts.contacts, contactsBefore, "markUnread must not wait for or trigger contact pages");
+  assert.deepEqual(f.order.slice(orderBefore), ["markUnread:a:peer", "thread:a:peer"]);
+
+  // Let the remaining 42 contact pages finish and confirm both unread mark and contact updates settle.
+  gate.release.resolve();
+  await reload;
+  assert.equal(f.hub.snapshot().contacts.length, 8600);
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v2");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 1);
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "other")?.muted, true);
+});
+
+test("marking a chat read updates immediately while contact reload and mid-flight contact events run", async (t) => {
+  const threadReadGate = deferred();
+  const threadReadEntered = deferred();
+  let gateSecondRead = false;
+  let threadReadsForPeer = 0;
+
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected"), makeThread("peer", { unreadCount: 2, badgeCount: 2, readStateVersion: "5" }), makeThread("other")],
+    totalContacts: 8600,
+    overrides: {
+      thread: async (_account, id, _signal, state) => {
+        if (id === "peer") {
+          threadReadsForPeer++;
+          if (gateSecondRead && threadReadsForPeer === 2) {
+            gateSecondRead = false;
+            threadReadEntered.resolve();
+            await threadReadGate.promise;
+          }
+        }
+        return { ...state.threads.find((item) => item.id === id) };
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+
+  // Start a catalog reload and hold it on contact page 1.
+  const catalogGate = f.gateContactPage(1);
+  f.setCatalogVersion("v2");
+  const reload = f.hub.consume({ kind: "contact.updated", data: { contactId: "wxid_c_1", origin: "contact_sync", source: "remote_sync" }, cursor: "21" }, "a");
+  await catalogGate.entered.promise;
+
+  const controller = new ThreadUnread(f.hub, "a", "peer");
+  t.after(() => controller.close());
+  assert.equal(controller.snapshot().unread, true);
+
+  // Start markRead and pause its post-mark GET /threads/peer so a contact event arrives mid-flight.
+  threadReadsForPeer = 0;
+  gateSecondRead = true;
+  const threadsBefore = f.counts.threads;
+  const contactsBefore = f.counts.contacts;
+  const markPromise = controller.markRead();
+  await threadReadEntered.promise;
+
+  // Simulate another contact-sync event arriving while markRead's thread readback is in flight.
+  f.state.threads[2].pinned = true;
+  const midReload = f.hub.consume(
+    { kind: "contact.updated", data: { contactId: "wxid_c_2", origin: "contact_sync", source: "remote_sync" }, cursor: "22" },
+    "a",
+  );
+
+  // Release markRead's thread readback while the 43-page contact reload is STILL blocked.
+  threadReadGate.resolve();
+  await markPromise;
+
+  assert.equal(controller.snapshot().busy, false);
+  assert.equal(controller.snapshot().unread, false, "markRead must update thread state immediately, not be dropped by mid-flight contact events");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 0);
+  assert.equal(f.counts.contacts, contactsBefore, "markRead must not wait on contact pages");
+  assert.equal(f.counts.markRead, 1);
+
+  // Release the contact catalog reload and wait for all mid-refresh updates to settle.
+  catalogGate.release.resolve();
+  await Promise.all([reload, midReload]);
+  await until(() => f.hub.snapshot().threads.find((item) => item.id === "other")?.pinned === true, "final thread list reflects mid-refresh pin");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 0, "final thread list must keep peer read");
+  assert.ok(f.counts.threads >= threadsBefore);
+});
+
+test("read and unread marks during a multi-page threads inventory settle immediately without extra refresh passes", async (t) => {
+  const page2Entered = deferred();
+  const page2Release = deferred();
+  let gateThreadsPage2 = false;
+  let threadListPage1Count = 0;
+
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected"), makeThread("peer", { unreadCount: 3, badgeCount: 3, readStateVersion: "10" }), makeThread("other")],
+    totalContacts: 400,
+    overrides: {
+      threads: async (_account, options, state) => {
+        if (!options?.cursor) {
+          threadListPage1Count++;
+          return page([{ ...state.threads[0] }, { ...state.threads[1] }], "page-2");
+        }
+        if (gateThreadsPage2) {
+          gateThreadsPage2 = false;
+          page2Entered.resolve();
+          await page2Release.promise;
+        }
+        return page([{ ...state.threads[2] }], null);
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 2, "initial contacts");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+
+  const controller = new ThreadUnread(f.hub, "a", "peer");
+  t.after(() => controller.close());
+
+  // Start a threads refresh and hold its page 2 while page 1 already read stale unreadCount: 3.
+  const page1Before = threadListPage1Count;
+  gateThreadsPage2 = true;
+  const refreshing = f.hub.refreshConversations("a", false);
+  await page2Entered.promise;
+
+  // Mark read while threads page 2 is still blocked.
+  await controller.markRead();
+  assert.equal(controller.snapshot().unread, false);
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 0);
+
+  // Release page 2: the stale inventory must restart once from page 1 (not publish unreadCount: 3 and not loop a 3rd time).
+  page2Release.resolve();
+  await refreshing;
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 0);
+  assert.equal(threadListPage1Count - page1Before, 2, "interrupted threads inventory should restart once, not schedule an extra pass");
+
+  // Repeat for markUnread while another threads page 2 is blocked.
+  const unreadPage2Entered = deferred();
+  const unreadPage2Release = deferred();
+  let gateUnreadPage2 = true;
+  f.client.threads = async (_account, options) => {
+    f.counts.threads++;
+    if (!options?.cursor) {
+      threadListPage1Count++;
+      return page([{ ...f.state.threads[0] }, { ...f.state.threads[1] }], "page-2");
+    }
+    if (gateUnreadPage2) {
+      gateUnreadPage2 = false;
+      unreadPage2Entered.resolve();
+      await unreadPage2Release.promise;
+    }
+    return page([{ ...f.state.threads[2] }], null);
+  };
+
+  const page1BeforeUnread = threadListPage1Count;
+  const refreshing2 = f.hub.refreshConversations("a", false);
+  await unreadPage2Entered.promise;
+
+  await controller.markUnread();
+  assert.equal(controller.snapshot().unread, true);
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 1);
+
+  unreadPage2Release.resolve();
+  await refreshing2;
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 1);
+  assert.equal(threadListPage1Count - page1BeforeUnread, 2, "markUnread during threads refresh should restart once, not loop again");
+});
+
+test("repeated metadata.changed (contacts) events abort superseded catalog pages and coalesce into one reload", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer")],
+    totalContacts: 8600,
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+
+  const contactsBefore = f.counts.contacts;
+  const gate = f.gateContactPage(1);
+  f.setCatalogVersion("v2");
+  const first = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
+  await gate.entered.promise;
+
+  const firstSignal = f.contactSignals.at(-1);
+  assert.ok(firstSignal && !firstSignal.aborted);
+
+  // Fire a burst of 5 metadata.changed events while the first reload is paused at page 1 of 43.
+  f.setCatalogVersion("v3");
+  const burst = [];
+  for (let i = 0; i < 5; i++) {
+    burst.push(f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: String(22 + i) }, "a"));
+  }
+
+  assert.equal(firstSignal.aborted, true, "superseded multi-page contact catalog must abort instead of reading all remaining pages");
+  gate.release.resolve();
+  await Promise.all([first, ...burst]);
+
+  // Expected: 2 pages from the aborted load (p0, p1) + 43 pages from the single coalesced v3 reload = 45 pages (not 6 * 43 = 258).
+  assert.equal(f.counts.contacts - contactsBefore, 45);
+  assert.equal(f.hub.snapshot().contacts.length, 8600);
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3");
+});
+
+test("unread-mark thread.updated stays targeted while pin thread.updated reloads thread order without waiting on contacts", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer"), makeThread("other")],
+    totalContacts: 8600,
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+
+  const gate = f.gateContactPage(1);
+  const reload = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
+  await gate.entered.promise;
+
+  const threadsBefore = f.counts.threads;
+  const contactsBefore = f.counts.contacts;
+
+  // Remote or native unread mark event updates only that thread, without listing threads or waiting on contacts.
+  f.state.threads[0].markedUnread = true;
+  f.state.threads[0].badgeCount = 1;
+  await f.hub.consume({ kind: "thread.updated", data: { threadId: "peer", origin: "native_mutation", markedUnread: true }, cursor: "22" }, "a");
+
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 1);
+  assert.equal(f.counts.threads, threadsBefore, "pure markedUnread thread.updated must stay targeted");
+  assert.equal(f.counts.contacts, contactsBefore, "pure markedUnread thread.updated must not wait on contacts");
+
+  // Pin thread.updated reloads server thread order without waiting on the in-flight 43-page contact reload.
+  f.state.threads = [{ ...f.state.threads[1], pinned: true }, f.state.threads[0]];
+  await f.hub.consume({ kind: "thread.updated", data: { threadId: "other", pinned: true, source: "remote_sync" }, cursor: "23" }, "a");
+
+  assert.deepEqual(
+    f.hub.snapshot().threads.map((item) => item.id),
+    ["other", "peer"],
+  );
+  assert.equal(f.counts.threads, threadsBefore + 1);
+  assert.equal(f.counts.contacts, contactsBefore, "thread-order refresh must not wait on contacts");
+
+  gate.release.resolve();
+  await reload;
+});
+
+test("failed read and unread marks during a catalog reload report errors immediately and keep thread state unchanged", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("read_chat"), makeThread("unread_chat", { unreadCount: 2, badgeCount: 2, readStateVersion: "4" })],
+    totalContacts: 8600,
+    overrides: {
+      markUnread: async () => {
+        throw new NativeApiError(503, "temporarily_unavailable");
+      },
+      markRead: async () => {
+        throw new NativeApiError(503, "temporarily_unavailable");
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+
+  const gate = f.gateContactPage(1);
+  const reload = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
+  await gate.entered.promise;
+
+  const unreadCtrl = new ThreadUnread(f.hub, "a", "read_chat");
+  const readCtrl = new ThreadUnread(f.hub, "a", "unread_chat");
+  t.after(() => {
+    unreadCtrl.close();
+    readCtrl.close();
+  });
+
+  await unreadCtrl.markUnread();
+  assert.equal(unreadCtrl.snapshot().busy, false);
+  assert.equal(unreadCtrl.snapshot().unread, false);
+  assert.equal(unreadCtrl.snapshot().canRetry, true);
+  assert.match(unreadCtrl.snapshot().error, /temporarily_unavailable/i);
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "read_chat")), 0);
+
+  await readCtrl.markRead();
+  assert.equal(readCtrl.snapshot().busy, false);
+  assert.equal(readCtrl.snapshot().unread, true);
+  assert.equal(readCtrl.snapshot().canRetry, true);
+  assert.match(readCtrl.snapshot().error, /temporarily_unavailable/i);
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "unread_chat")), 2);
+
+  gate.release.resolve();
+  await reload;
+});
+
+test("switching accounts aborts an in-flight contact reload and fences late mark responses", async (t) => {
+  const unreadPending = deferred();
+  const unreadStarted = deferred();
+
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer")],
+    totalContacts: 8600,
+    overrides: {
+      markUnread: async (_account, id, state) => {
+        unreadStarted.resolve();
+        await unreadPending.promise;
+        Object.assign(state.threads[0], { markedUnread: true, badgeCount: 1, readStateVersion: "2" });
+        return { threadId: id, markedUnread: true, readStateVersion: "2", remoteSync: "accepted", serviceCode: 0 };
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+
+  const gate = f.gateContactPage(1);
+  const reload = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
+  await gate.entered.promise;
+  const catalogSignal = f.contactSignals.at(-1);
+
+  const controller = new ThreadUnread(f.hub, "a", "peer");
+  t.after(() => controller.close());
+  const marking = controller.markUnread();
+  await unreadStarted.promise;
+
+  // Switch to account b while account a has both a catalog reload and markUnread in flight.
+  const contactsBeforeSwitch = f.counts.contacts;
+  await f.hub.activate("b");
+  assert.equal(catalogSignal?.aborted, true, "switching accounts must abort the previous account's catalog reload");
+
+  // Resolve the old account's late responses.
+  gate.release.resolve();
+  unreadPending.resolve();
+  await Promise.all([reload, marking]);
+
+  assert.equal(f.hub.snapshot().account, "b");
+  assert.deepEqual(
+    f.hub.snapshot().threads.map((item) => item.id),
+    ["peer_b"],
+  );
+  // Only account b's single empty contact page should have run after switching; none of account a's remaining 41 pages.
+  assert.equal(f.counts.contacts - contactsBeforeSwitch, 1);
+});
+
+test("live SSE watch processes thread.read-state without stalling behind an in-flight contact catalog reload", async (t) => {
+  const pushContact = deferred();
+  const pushReadState = deferred();
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected"), makeThread("peer", { unreadCount: 2, badgeCount: 2, readStateVersion: "1" })],
+    totalContacts: 8600,
+    overrides: {
+      watch: async function* (_account, _after, signal, options) {
+        options?.onActivity?.();
+        await pushContact.promise;
+        yield { cursor: "21", kind: "contact.updated", data: { contactId: "wxid_c_0", action: "update_remark" } };
+        await pushReadState.promise;
+        yield { cursor: "22", kind: "thread.read-state", data: { threadId: "peer" } };
+        await new Promise((done) => (signal.aborted ? done() : signal.addEventListener("abort", done, { once: true })));
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 2);
+
+  const gate = f.gateContactPage(1);
+  pushContact.resolve();
+  await gate.entered.promise;
+
+  // Now peer is marked read on another device while the 43-page contact catalog is still paused at page 1.
+  f.state.threads[1].unreadCount = 0;
+  f.state.threads[1].badgeCount = 0;
+  f.state.threads[1].readStateVersion = "2";
+  pushReadState.resolve();
+
+  // thread.read-state (cursor 22) must be processed even though contact.updated (cursor 21) is still blocked on page 1 of 43.
+  await until(() => threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")) === 0, "thread.read-state processed while contacts blocked");
+
+  gate.release.resolve();
+});
+
+test("opening an unread chat and interacting with a marked-unread chat clear unread state during a 43-page contact reload", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [
+      makeThread("selected", { markedUnread: true, badgeCount: 1, readStateVersion: "2" }),
+      makeThread("peer", { unreadCount: 3, badgeCount: 3, readStateVersion: "5" }),
+    ],
+    totalContacts: 8600,
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial 43-page contact catalog");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "selected")), 1);
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 3);
+
+  const gate = f.gateContactPage(1);
+  const reload = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
+  await gate.entered.promise;
+
+  const contactsBefore = f.counts.contacts;
+  const threadsBefore = f.counts.threads;
+
+  // Interacting with the open marked-unread chat clears it while contact reload is paused.
+  await f.hub.readOnInteraction("a", "selected");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "selected")), 0);
+
+  // Opening another unread chat clears its unread badge while contact reload is still paused.
+  await f.hub.select("peer");
+  assert.equal(threadBadgeCount(f.hub.snapshot().threads.find((item) => item.id === "peer")), 0);
+  assert.equal(f.counts.contacts, contactsBefore, "select and readOnInteraction must not wait on contact pages");
+  assert.equal(f.counts.threads, threadsBefore, "select and readOnInteraction must not reload the full threads list");
+
+  gate.release.resolve();
+  await reload;
+});
+
+test("superseded refresh preserves page-1 event cursor so reconcile never triggers spurious recovery", async (t) => {
+  const page1Entered = deferred();
+  const page1Release = deferred();
+  let gatePage1 = false;
+  let messagesReads = 0;
+
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected")],
+    totalContacts: 200,
+    overrides: {
+      threads: async (_account, _options, state) => {
+        if (gatePage1) {
+          gatePage1 = false;
+          page1Entered.resolve();
+          await page1Release.promise;
+        }
+        return page(
+          state.threads.map((item) => ({ ...item })),
+          null,
+          "20",
+        );
+      },
+    },
+  });
+  f.client.messages = async () => {
+    messagesReads++;
+    return page([]);
+  };
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 1, "initial catalog");
+  const messagesBefore = messagesReads;
+
+  // Simulate disconnected state so reconcile() calls refresh(account, generation, false).
+  gatePage1 = true;
+  const boundaryPromise = f.hub.refresh("a", undefined, false);
+  await page1Entered.promise;
+
+  // Supersede refresh() while page 1 is in flight via refreshConversations().
+  const scheduled = f.hub.refreshConversations("a", false);
+  page1Release.resolve();
+  const boundary = await boundaryPromise;
+  await scheduled;
+
+  assert.equal(boundary, "20", "superseded refresh must still return page 1 asOfEventCursor, not '0'");
+  assert.equal(messagesReads, messagesBefore, "no spurious recovery should reload history");
+});
+
+test("projection.blocked (contact) does not abort initial catalog load, while metadata.changed aborts even when single-contact reads are 403", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer")],
+    totalContacts: 400,
+  });
+  f.client.contact = async () => {
+    throw new NativeApiError(403, "forbidden");
+  };
+  // Pause initial activate() catalog load at page 1.
+  const initGate = f.gateContactPage(1);
+  await f.hub.activate("a");
+  await initGate.entered.promise;
+
+  // projection.blocked diagnostic must not abort or drop the initial contacts/capabilities load.
+  await f.hub.consume({ kind: "projection.blocked", data: { stream: "contact" }, cursor: "21" }, "a");
+  initGate.release.resolve();
+  await until(() => f.hub.snapshot().contacts.length === 400, "initial catalog completes after projection.blocked");
+  assert.ok(Array.isArray(f.hub.snapshot().capabilities.threadPinningTargets));
+
+  // Deny contactQueries with a 403 single-contact read; metadata.changed must still abort superseded catalog pages.
+  await assert.rejects(() => f.hub.contactQueries.read("a", "wxid_c_0", new AbortController().signal));
+  assert.equal(f.hub.contactQueries.denied("a"), true);
+
+  const gate = f.gateContactPage(1);
+  f.setCatalogVersion("v2");
+  const first = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "22" }, "a");
+  await gate.entered.promise;
+  const signal = f.contactSignals.at(-1);
+
+  f.setCatalogVersion("v3");
+  const second = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "23" }, "a");
+  assert.equal(signal?.aborted, true, "metadata.changed must abort superseded catalog even when contactQueries is denied");
+  gate.release.resolve();
+  await Promise.all([first, second]);
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3");
+});
+
+test("explicit refresh() during an in-flight catalog load aborts stale pages and publishes fresh contacts", async (t) => {
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer")],
+    totalContacts: 8600,
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial catalog");
+
+  const gate = f.gateContactPage(1);
+  f.setCatalogVersion("v2");
+  const inFlight = f.hub.consume({ kind: "contact.updated", data: { contactId: "wxid_c_0", origin: "live", source: "remote_sync" }, cursor: "21" }, "a");
+  await gate.entered.promise;
+  const staleSignal = f.contactSignals.at(-1);
+  const contactsAtAbort = f.counts.contacts;
+
+  // Explicit refresh() (as called by recover() or after mutations) must abort stale v2 and load v3.
+  f.setCatalogVersion("v3");
+  const explicit = f.hub.refresh();
+  await until(() => staleSignal?.aborted === true, "explicit refresh aborts stale in-flight catalog");
+  assert.equal(staleSignal?.aborted, true, "explicit refresh must abort stale in-flight catalog");
+  gate.release.resolve();
+  await Promise.all([inFlight, explicit]);
+
+  assert.equal(f.counts.contacts - contactsAtAbort, 43, "only the fresh 43-page v3 pass should run after abort");
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3");
+});
+
+test("catalog load aborts remaining contact pages when capabilities fails", async (t) => {
+  let failCapabilities = false;
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer")],
+    totalContacts: 8600,
+  });
+  const baseCapabilities = f.client.capabilities;
+  f.client.capabilities = async (account) => {
+    if (failCapabilities) throw new NativeApiError(500, "internal");
+    return baseCapabilities(account);
+  };
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 43, "initial catalog");
+
+  const gate = f.gateContactPage(1);
+  failCapabilities = true;
+  const before = f.counts.contacts;
+  const failing = f.hub.refresh();
+  await assert.rejects(failing, /internal/);
+
+  const signal = f.contactSignals.at(-1);
+  assert.equal(signal?.aborted, true, "failing capabilities must abort remaining contact pages");
+  gate.release.resolve();
+  await new Promise((done) => setTimeout(done, 20));
+  assert.ok(f.counts.contacts - before <= 2, "must not keep fetching remaining 41 contact pages after failure");
+});
+
+test("markUnread surfaces a retryable error when the follow-up thread readback fails", async (t) => {
+  let failThreadRead = false;
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected"), makeThread("peer")],
+    totalContacts: 200,
+    overrides: {
+      thread: async (_account, id, _signal, state) => {
+        if (failThreadRead && id === "peer") throw new NativeApiError(503, "temporarily_unavailable");
+        return { ...state.threads.find((item) => item.id === id) };
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 1, "initial catalog");
+  await until(() => f.hub.snapshot().connected, "SSE connected");
+
+  const controller = new ThreadUnread(f.hub, "a", "peer");
+  t.after(() => controller.close());
+
+  failThreadRead = true;
+  await controller.markUnread();
+  assert.equal(controller.snapshot().busy, false);
+  assert.equal(controller.snapshot().canRetry, true);
+  assert.match(controller.snapshot().error, /temporarily_unavailable/i);
+
+  failThreadRead = false;
+  await controller.retry();
+  assert.equal(controller.snapshot().unread, true);
+  assert.equal(controller.snapshot().error, "");
+});
