@@ -41,11 +41,11 @@ const NoopWorkplaceView = () => null;
 test("workplaceNavigationTabs keeps fixed product order and filters by workplace availability", () => {
   assert.deepEqual(
     workplaceNavigationTabs().map((tab) => tab.id),
-    ["today", "assistant", "report", "todo", "files", "links", "notes"],
+    ["today", "context", "assistant", "report", "todo", "files", "links", "notes"],
   );
   assert.equal(workplaceNavigationTabs()[0].label, "Today");
 
-  // Context is not in the shipped registry yet, even if it is enabled in a custom registry.
+  // Registry order does not duplicate or reorder shipped entries when a custom Context is appended.
   const withContext = [...APP_REGISTRY, makeApp("context", { workplaceEnabled: true, WorkplaceView: NoopWorkplaceView })];
   assert.deepEqual(
     workplaceNavigationTabs(withContext).map((tab) => tab.id),
@@ -69,7 +69,7 @@ test("workplaceNavigationTabs keeps fixed product order and filters by workplace
   const reversed = [...APP_REGISTRY].reverse();
   assert.deepEqual(
     workplaceNavigationTabs(reversed).map((tab) => tab.id),
-    ["today", "assistant", "report", "todo", "files", "links", "notes"],
+    ["today", "context", "assistant", "report", "todo", "files", "links", "notes"],
   );
 
   const enabledOnly = APP_REGISTRY.map((app) => makeApp(app.id, { workplaceEnabled: true }));
@@ -105,7 +105,7 @@ test("WorkplaceWorkspace renders Today by default with aria-current on the Today
     const tabs = findByClass(container, "workplace-nav-tab");
     assert.deepEqual(
       tabs.map((tab) => collectText(tab)),
-      ["Today", "AI Copilot", "Daily Report", "Todo", "Files", "Links", "Notes"],
+      ["Today", "Customers & Projects", "AI Copilot", "Daily Report", "Todo", "Files", "Links", "Notes"],
     );
     assert.equal(tabs[0].getAttribute("aria-current"), "page");
     assert.equal(
