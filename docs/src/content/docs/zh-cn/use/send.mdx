@@ -1,7 +1,7 @@
 ---
 title: 发送消息
 description: 发送文本、引用回复、@ 提醒和链接卡片，收款或退还转账，撤回你发出的消息，以及在朋友圈中发表、点赞或评论。
-sourceHash: "cdbde77d2539"
+sourceHash: "c818e40e6062"
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -333,6 +333,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 </Tabs>
 
 文本、图片、视频、文件、表情、位置、链接、引用回复、聊天记录、视频号卡片和联系人名片都可以逐条转发。语音留言、通话记录、付款、系统通知、企业微信名片和已撤回的消息无法转发。联系人名片只能逐条转发，不能合并转发。逐条转发照片时，如果源消息有原图，会自动保留原图；只有标准图可用时，则以标准画质转发。
+
+## 发送到 ClawBot 聊天 \{#send-to-a-clawbot-chat}
+
+微信 ClawBot 聊天（ID 以 `@weclaw` 结尾）的读取和回复方式与一对一聊天相同。它支持纯文本、图片、普通画质视频、不超过 25 MB 的文件和语音消息。文本、图片、视频、文件和引用回复也可以逐条转发到该聊天，引用回复会以其文本内容送达。
+
+其他内容会在发送前失败，错误码为 `clawbot_send_unsupported`，包括引用、原画质视频、超过 25 MB 的文件、表情、名片、位置、拍一拍、多张照片和合并转发。仅限群聊的 @ 提醒会以 `mentions_require_group` 失败。
 
 ## 收款或退还转账 \{#accept-or-send-back-a-transfer}
 
