@@ -54,10 +54,9 @@ import { historySearchScenes } from "./history-search-scenes.mjs";
 import { sendRetryScenes } from "./send-retry-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
 import { workplaceAppsScenes } from "./workplace-apps-scenes.mjs";
+import { workplaceM2Scenes } from "./workplace-m2-scenes.mjs";
 import { workplaceScenes } from "./workplace-scenes.mjs";
-
 export { FIXED_TIME, encodeWxcmJpeg, prepareCallScene, standardWorld, viewports };
-
 /** Real media from the docs gallery, staged through the composer's own file input. */
 const composerFiles = {
   "afternoon-walk.jpg": "image/jpeg",
@@ -1495,6 +1494,7 @@ export const scenes = [
   ...accessKeysScenes,
   ...workplaceAppsScenes,
   ...workplaceScenes,
+  ...workplaceM2Scenes,
   ...historySearchScenes,
   ...sendRetryScenes,
 ];

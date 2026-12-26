@@ -122,7 +122,7 @@ for (const journey of journeys) {
       const requests = trackRequests(page);
       const sim = seeder(stack);
       const world = (await journey.setup?.(sim)) ?? {};
-      await journey.prepare?.({ page, world });
+      await journey.prepare?.({ page, world, stack });
       const route = { name: journey.route, server: stack.hub.serverId, ...journey.target?.(world) };
       await page.goto(`${ui.origin}/${formatRoute(route)}`);
       await journey.ready({ page, expect, world });
