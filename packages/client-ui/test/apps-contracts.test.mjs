@@ -55,10 +55,10 @@ test("APP_REGISTRY enables Workplace views via app definitions for todo and repo
   assert.equal(isWorkplaceAppEnabled(getApp("todo")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("report")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("assistant")), false);
-  assert.equal(isWorkplaceAppEnabled(getApp("links")), false);
+  assert.equal(isWorkplaceAppEnabled(getApp("links")), true);
   assert.equal(isWorkplaceAppEnabled(getApp("files")), false);
   assert.equal(isWorkplaceAppEnabled(getApp("notes")), false);
-  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 2);
+  assert.equal(APP_REGISTRY.filter(isWorkplaceAppEnabled).length, 3);
 });
 
 test("AppsClient supports PUT requests over browser fetch", async () => {
