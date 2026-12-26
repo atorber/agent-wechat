@@ -5,8 +5,10 @@ import {
   type NativeEvent,
   type NativePage,
   type NativeThread,
+  type NativeThreadMessage,
   type ThreadUpdatedEvent,
 } from "@agent-wechat/shared";
+import { timestamp } from "./message-patch.ts";
 import { linkAbortSignals, pause } from "./session-reveal.ts";
 
 /**
@@ -50,6 +52,20 @@ export function isUnreadMarkUpdate(event: NativeEvent): event is NativeEvent & {
   );
 }
 
+function threadKey(account: string, threadId: string): string {
+  return JSON.stringify([account, threadId]);
+}
+
+function isStrictlyNewerSummary(candidate: NativeThreadMessage | null | undefined, existing: NativeThreadMessage | null | undefined): boolean {
+  if (!candidate) return false;
+  if (!existing) return true;
+  // Same message id may carry a newer recall or edit written by updatePreview().
+  if (candidate.id === existing.id) return false;
+  const diff = timestamp(candidate.createdAt) - timestamp(existing.createdAt);
+  if (diff !== 0) return diff > 0;
+  return candidate.id.localeCompare(existing.id, undefined, { numeric: true }) > 0;
+}
+
 type LaneWaiter = {
   targetPass: number;
   resolve: () => void;
@@ -71,14 +87,18 @@ function resolveWaitersUpTo(waiters: LaneWaiter[], completedPass: number): void 
   waiters.splice(0, waiters.length, ...remaining);
 }
 
+function rejectWaitersUpTo(waiters: LaneWaiter[], completedPass: number, error: unknown): void {
+  const remaining: LaneWaiter[] = [];
+  for (const waiter of waiters) {
+    if (waiter.targetPass <= completedPass) waiter.reject(error);
+    else remaining.push(waiter);
+  }
+  waiters.splice(0, waiters.length, ...remaining);
+}
+
 function resolveAllWaiters(waiters: LaneWaiter[]): void {
   const pending = waiters.splice(0, waiters.length);
   for (const waiter of pending) waiter.resolve();
-}
-
-function rejectAllWaiters(waiters: LaneWaiter[], error: unknown): void {
-  const pending = waiters.splice(0, waiters.length);
-  for (const waiter of pending) waiter.reject(error);
 }
 
 function clampWaiters(waiters: LaneWaiter[], maxTargetPass: number): void {
@@ -103,11 +123,9 @@ export type CatalogMode = "background" | "debounced" | "explicit";
 type CatalogWork = {
   account: string;
   generation: number;
-  running: boolean;
-  again: boolean;
-  waitBeforeNext: boolean;
-  immediateActive: boolean;
-  nextImmediate: boolean;
+  activeMode: CatalogMode | null;
+  activeRequest: number;
+  nextMode: CatalogMode | null;
   completedPass: number;
   debounceAbort?: AbortController;
   waiters: LaneWaiter[];
@@ -117,12 +135,14 @@ export type PointReadToken = {
   key: string;
   seq: number;
   request: number;
+  previewRevision: number;
 };
 
 export type SessionRefreshDeps = {
   isCurrent: (account: string, generation: number) => boolean;
   streamSignal: () => AbortSignal;
   selectedThread: () => string | null;
+  currentThreads: () => NativeThread[];
   fetchThreads: (account: string, cursor?: string) => Promise<NativePage<NativeThread>>;
   publishThreads: (threads: NativeThread[]) => void;
   refreshSelectedGroup: (account: string, threadId: string, generation: number) => Promise<void>;
@@ -155,6 +175,7 @@ export class SessionRefreshCoordinator {
   private threadsRequest = 0;
   private detailsRequest = 0;
   private threadRequests = new Map<string, number>();
+  private previewRequests = new Map<string, number>();
   private threadsWork?: ThreadsWork;
   private catalogWork?: CatalogWork;
   private catalogAbort?: AbortController;
@@ -175,11 +196,17 @@ export class SessionRefreshCoordinator {
 
   /** Start a single-thread point read, returning a fence token checked before publishing. */
   beginPointRead(account: string, threadId: string): PointReadToken {
-    const key = JSON.stringify([account, threadId]);
+    const key = threadKey(account, threadId);
     const seq = ++this.threadStateSeq;
     const request = (this.threadRequests.get(key) ?? 0) + 1;
     this.threadRequests.set(key, request);
-    return { key, seq, request };
+    return { key, seq, request, previewRevision: this.previewRequests.get(key) ?? 0 };
+  }
+
+  /** Record that `updatePreview()` wrote a newer `lastMessage` summary onto one thread. */
+  markPreviewUpdated(account: string, threadId: string): void {
+    const key = threadKey(account, threadId);
+    this.previewRequests.set(key, (this.previewRequests.get(key) ?? 0) + 1);
   }
 
   /**
@@ -191,12 +218,26 @@ export class SessionRefreshCoordinator {
     return token.seq >= this.publishedInventorySeq && this.threadRequests.get(token.key) === token.request;
   }
 
+  /** Merge a point-read thread without regressing a `lastMessage` updated while the read was in flight. */
+  mergePointReadThread(token: PointReadToken, current: NativeThread, incoming: NativeThread): NativeThread {
+    const merged = { ...current, ...incoming };
+    if (
+      (this.previewRequests.get(token.key) ?? 0) !== token.previewRevision &&
+      current.lastMessage &&
+      !isStrictlyNewerSummary(incoming.lastMessage, current.lastMessage)
+    ) {
+      return { ...merged, lastMessage: current.lastMessage };
+    }
+    return merged;
+  }
+
   /** Load the authoritative thread list; restarts from page 1 if a point read raced with pagination. */
   async refreshThreads(account: string, generation: number): Promise<{ cursor: string; request: number }> {
     while (true) {
       const request = ++this.threadsRequest;
       const inventorySeq = ++this.threadStateSeq;
       const revisions = new Map(this.threadRequests);
+      const previewRevisions = new Map(this.previewRequests);
       const threads = await inventory(
         (cursor) => this.deps.fetchThreads(account, cursor),
         () => !this.deps.isCurrent(account, generation) || request !== this.threadsRequest,
@@ -204,17 +245,46 @@ export class SessionRefreshCoordinator {
       if (!this.deps.isCurrent(account, generation) || request !== this.threadsRequest) {
         return { cursor: threads.cursor, request };
       }
-      // A point read begun during this inventory may carry a newer setting.
+      // A point read begun during this inventory may carry a newer read state, pin, or new row.
       // Restart at page one instead of splicing it into an older page order.
-      if (
-        threads.items.some((thread) => revisions.get(JSON.stringify([account, thread.id])) !== this.threadRequests.get(JSON.stringify([account, thread.id])))
-      ) {
+      const pointReadChanged = (thread: NativeThread) => {
+        const key = threadKey(account, thread.id);
+        return revisions.get(key) !== this.threadRequests.get(key);
+      };
+      if (threads.items.some(pointReadChanged) || this.deps.currentThreads().some(pointReadChanged)) {
         continue;
       }
+      const published = this.mergeNewerPreviews(account, threads.items, previewRevisions);
       this.publishedInventorySeq = inventorySeq;
-      this.deps.publishThreads(threads.items);
+      this.deps.publishThreads(published);
       return { cursor: threads.cursor, request };
     }
+  }
+
+  /** Preserve newer `lastMessage` previews written by `updatePreview()` during a multi-page threads read. */
+  private mergeNewerPreviews(account: string, incoming: NativeThread[], beforePreviews: Map<string, number>): NativeThread[] {
+    const touched = new Map<string, NativeThread>();
+    for (const thread of this.deps.currentThreads()) {
+      const key = threadKey(account, thread.id);
+      if (beforePreviews.get(key) !== this.previewRequests.get(key)) {
+        touched.set(thread.id, thread);
+      }
+    }
+    if (touched.size === 0) return incoming;
+    const seen = new Set<string>();
+    const merged = incoming.map((thread) => {
+      seen.add(thread.id);
+      const current = touched.get(thread.id);
+      if (!current?.lastMessage || isStrictlyNewerSummary(thread.lastMessage, current.lastMessage)) return thread;
+      return { ...thread, lastMessage: current.lastMessage };
+    });
+    const missing = [...touched.values()].filter((thread) => !seen.has(thread.id));
+    if (!missing.length) return merged;
+    const missingPinned = missing.filter((thread) => thread.pinned === true);
+    const missingOrdinary = missing.filter((thread) => thread.pinned !== true);
+    const firstOrdinary = merged.findIndex((thread) => thread.pinned !== true);
+    const at = firstOrdinary === -1 ? merged.length : firstOrdinary;
+    return [...missingPinned, ...merged.slice(0, at), ...missingOrdinary, ...merged.slice(at)];
   }
 
   /** Coalesce thread-list (and optional selected-group) refreshes without waiting on contact catalog pages. */
@@ -257,28 +327,33 @@ export class SessionRefreshCoordinator {
           work.selectedGroup = false;
           const groups = [...work.groups];
           work.groups.clear();
-          const completed = await this.refreshThreads(account, generation);
-          if (!this.deps.isCurrent(account, generation)) return;
-          if (completed.request !== this.threadsRequest) {
-            // An external refresh() superseded this pass before it published; retry for the same pass.
-            work.again = true;
-            work.selectedGroup ||= withSelectedGroup;
-            for (const item of groups) work.groups.add(item);
-            clampWaiters(work.waiters, work.completedPass + 1);
+          try {
+            const completed = await this.refreshThreads(account, generation);
+            if (!this.deps.isCurrent(account, generation)) return;
+            if (completed.request !== this.threadsRequest) {
+              // An external refresh() superseded this pass before it published; retry for the same pass.
+              work.again = true;
+              work.selectedGroup ||= withSelectedGroup;
+              for (const item of groups) work.groups.add(item);
+              clampWaiters(work.waiters, work.completedPass + 1);
+              work.running = false;
+              continue;
+            }
+            const selected = this.deps.selectedThread();
+            if (selected?.endsWith("@chatroom") && (withSelectedGroup || groups.includes(selected))) {
+              await this.deps.refreshSelectedGroup(account, selected, generation).catch(() => {});
+            }
+            if (!this.deps.isCurrent(account, generation)) return;
+            work.completedPass++;
             work.running = false;
-            continue;
+            resolveWaitersUpTo(work.waiters, work.completedPass);
+          } catch (error) {
+            work.running = false;
+            if (!this.deps.isCurrent(account, generation)) return;
+            work.completedPass++;
+            rejectWaitersUpTo(work.waiters, work.completedPass, error);
           }
-          const selected = this.deps.selectedThread();
-          if (selected?.endsWith("@chatroom") && (withSelectedGroup || groups.includes(selected))) {
-            await this.deps.refreshSelectedGroup(account, selected, generation).catch(() => {});
-          }
-          if (!this.deps.isCurrent(account, generation)) return;
-          work.completedPass++;
-          work.running = false;
-          resolveWaitersUpTo(work.waiters, work.completedPass);
         } while (work.again || work.selectedGroup || work.groups.size);
-      } catch (error) {
-        rejectAllWaiters(work.waiters, error);
       } finally {
         if (this.threadsWork === work) this.threadsWork = undefined;
         resolveAllWaiters(work.waiters);
@@ -295,33 +370,26 @@ export class SessionRefreshCoordinator {
   scheduleCatalog(account: string, generation: number, mode: CatalogMode): Promise<void> {
     const previous = this.catalogWork;
     if (previous?.account === account && previous.generation === generation) {
-      const passInProgress = previous.running && !this.catalogAbort?.signal.aborted;
+      const passInProgress = previous.activeMode !== null && previous.activeRequest === this.detailsRequest;
       if (passInProgress) {
-        if (mode === "explicit" && !previous.immediateActive) {
+        if (mode === "explicit" && previous.activeMode !== "explicit") {
           // Explicit refresh() or recover() over a stale background/debounced pass:
           // abort the stale pass once and start a fresh pass right away.
           this.detailsRequest++;
           this.catalogAbort?.abort();
-          previous.again = true;
-          previous.waitBeforeNext = false;
-          previous.nextImmediate = true;
+          previous.nextMode = "explicit";
           const nextPass = previous.completedPass + 1;
           clampWaiters(previous.waiters, nextPass);
           return addWaiter(previous.waiters, nextPass);
         }
-        previous.again = true;
-        if (mode === "explicit") {
-          previous.waitBeforeNext = false;
-          previous.nextImmediate = true;
-        } else if (!previous.nextImmediate) {
-          previous.waitBeforeNext = true;
-        }
+        previous.nextMode = mode === "explicit" || previous.nextMode === "explicit" ? "explicit" : "debounced";
         return addWaiter(previous.waiters, previous.completedPass + 2);
       }
       if (mode === "explicit") {
-        previous.waitBeforeNext = false;
-        previous.nextImmediate = true;
+        previous.nextMode = "explicit";
         previous.debounceAbort?.abort();
+      } else if (previous.nextMode === null) {
+        previous.nextMode = mode;
       }
       return addWaiter(previous.waiters, previous.completedPass + 1);
     }
@@ -329,11 +397,9 @@ export class SessionRefreshCoordinator {
     const work: CatalogWork = {
       account,
       generation,
-      running: false,
-      again: false,
-      waitBeforeNext: mode === "debounced",
-      immediateActive: false,
-      nextImmediate: mode === "explicit",
+      activeMode: null,
+      activeRequest: 0,
+      nextMode: mode,
       completedPass: 0,
       waiters: [],
     };
@@ -341,30 +407,34 @@ export class SessionRefreshCoordinator {
     const result = addWaiter(work.waiters, 1);
     void (async () => {
       try {
-        if (work.waitBeforeNext) {
-          await this.pauseCatalogDebounce(work);
-        }
-        do {
-          if (!this.deps.isCurrent(account, generation)) return;
-          work.again = false;
-          work.waitBeforeNext = false;
-          work.immediateActive = work.nextImmediate;
-          work.nextImmediate = false;
-          work.running = true;
-          const completed = await this.runCatalogOnce(account, generation);
-          work.running = false;
-          work.immediateActive = false;
-          if (!this.deps.isCurrent(account, generation)) return;
-          if (completed) {
-            work.completedPass++;
-            resolveWaitersUpTo(work.waiters, work.completedPass);
-          }
-          if (work.again && work.waitBeforeNext) {
+        while (work.nextMode !== null) {
+          if (work.nextMode === "debounced") {
             await this.pauseCatalogDebounce(work);
           }
-        } while (work.again);
-      } catch (error) {
-        rejectAllWaiters(work.waiters, error);
+          if (!this.deps.isCurrent(account, generation)) return;
+          if (work.nextMode === null) break;
+          const passMode = work.nextMode;
+          work.nextMode = null;
+          const request = ++this.detailsRequest;
+          work.activeMode = passMode;
+          work.activeRequest = request;
+          try {
+            const completed = await this.runCatalogOnce(account, generation, request);
+            work.activeMode = null;
+            if (!this.deps.isCurrent(account, generation)) return;
+            if (completed && request === this.detailsRequest) {
+              work.completedPass++;
+              resolveWaitersUpTo(work.waiters, work.completedPass);
+            }
+          } catch (error) {
+            work.activeMode = null;
+            if (!this.deps.isCurrent(account, generation)) return;
+            if (request === this.detailsRequest) {
+              work.completedPass++;
+              rejectWaitersUpTo(work.waiters, work.completedPass, error);
+            }
+          }
+        }
       } finally {
         work.debounceAbort = undefined;
         if (this.catalogWork === work) this.catalogWork = undefined;
@@ -386,8 +456,7 @@ export class SessionRefreshCoordinator {
     }
   }
 
-  private async runCatalogOnce(account: string, generation: number): Promise<boolean> {
-    const request = ++this.detailsRequest;
+  private async runCatalogOnce(account: string, generation: number, request: number): Promise<boolean> {
     const controller = new AbortController();
     this.catalogAbort = controller;
     const { signal } = controller;

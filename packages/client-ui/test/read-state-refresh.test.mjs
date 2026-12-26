@@ -935,3 +935,317 @@ test("refreshConversations(account, false) settles after its own threads pass wh
   await backgroundEvent;
   assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.muted, true);
 });
+
+test("failed catalog pass surfaces its error, still runs a queued contact reload, and does not loop on failure", async (t) => {
+  let capabilitiesCalls = 0;
+  let capabilitiesGate = null;
+  let capabilitiesError = null;
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("peer")],
+    totalContacts: 400,
+  });
+  const baseCapabilities = f.client.capabilities;
+  f.client.capabilities = async (account) => {
+    capabilitiesCalls++;
+    if (capabilitiesGate) {
+      const gate = capabilitiesGate;
+      capabilitiesGate = null;
+      gate.entered.resolve();
+      await gate.release.promise;
+    }
+    if (capabilitiesError) {
+      const err = capabilitiesError;
+      if (err.once) capabilitiesError = null;
+      throw err.error;
+    }
+    return baseCapabilities(account);
+  };
+  await f.hub.activate("a");
+  await until(() => f.hub.snapshot().contacts.length === 400, "initial 2-page contact catalog");
+
+  // Part 1: pass 1 fails once while a metadata.changed (contacts) reload is queued behind it.
+  const pass1Gate = { entered: deferred(), release: deferred() };
+  capabilitiesGate = pass1Gate;
+  capabilitiesError = { once: true, error: new NativeApiError(503, "catalog_temp_fail") };
+  f.setCatalogVersion("v2");
+  const failingPass = f.hub.refresh();
+  await pass1Gate.entered.promise;
+
+  f.setCatalogVersion("v3");
+  const queuedEvent = f.hub.consume({ kind: "metadata.changed", data: { kind: "contacts" }, cursor: "21" }, "a");
+
+  pass1Gate.release.resolve();
+  await assert.rejects(failingPass, /catalog_temp_fail/, "pass 1 caller must still receive its failure");
+  await queuedEvent;
+  assert.equal(f.hub.snapshot().contacts[0].displayName, "Contact 0 v3", "queued contact reload must still run after pass 1 fails");
+
+  // Part 2: a failing pass with nothing queued behind it surfaces its error and does not retry.
+  const callsBefore = capabilitiesCalls;
+  capabilitiesError = { once: false, error: new NativeApiError(503, "catalog_hard_fail") };
+  await f.hub.consume({ kind: "contact.updated", data: { contactId: "wxid_c_0", origin: "contact_sync", source: "remote_sync" }, cursor: "22" }, "a");
+  await until(() => Boolean(f.hub.snapshot().error), "error banner surfaces failed catalog pass");
+  assert.match(f.hub.snapshot().error ?? "", /catalog_hard_fail/i);
+  await new Promise((done) => setTimeout(done, 80));
+  assert.equal(capabilitiesCalls - callsBefore, 1, "failed pass with no queued event must not retry");
+});
+
+test("failed threads pass surfaces its error, still runs a queued thread refresh, and does not retry alone", async (t) => {
+  let threadsCalls = 0;
+  let threadsGate = null;
+  let threadsError = null;
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected"), makeThread("peer", { pinned: false })],
+    totalContacts: 200,
+    overrides: {
+      threads: async (_account, _options, state) => {
+        threadsCalls++;
+        if (threadsGate) {
+          const gate = threadsGate;
+          threadsGate = null;
+          gate.entered.resolve();
+          await gate.release.promise;
+        }
+        if (threadsError) {
+          const err = threadsError;
+          if (err.once) threadsError = null;
+          throw err.error;
+        }
+        return page(state.threads.map((item) => ({ ...item })));
+      },
+    },
+  });
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 1, "initial catalog");
+
+  // Part 1: pass 1 fails while a thread.updated event is queued behind it.
+  const pass1Gate = { entered: deferred(), release: deferred() };
+  threadsGate = pass1Gate;
+  threadsError = { once: true, error: new NativeApiError(503, "threads_temp_fail") };
+  const failingPass = f.hub.refreshConversations("a", false);
+  await pass1Gate.entered.promise;
+
+  f.state.threads[1].pinned = true;
+  const queuedEvent = f.hub.consume({ kind: "thread.updated", data: { threadId: "peer", pinned: true }, cursor: "21" }, "a");
+
+  pass1Gate.release.resolve();
+  await assert.rejects(failingPass, /threads_temp_fail/, "pass 1 caller must still receive its failure");
+  await queuedEvent;
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.pinned, true, "queued thread refresh must still run after pass 1 fails");
+
+  // Part 2: a failing pass with nothing queued behind it rejects once and does not retry.
+  const callsBefore = threadsCalls;
+  threadsError = { once: false, error: new NativeApiError(503, "threads_hard_fail") };
+  await assert.rejects(f.hub.refreshConversations("a", false), /threads_hard_fail/);
+  await new Promise((done) => setTimeout(done, 80));
+  assert.equal(threadsCalls - callsBefore, 1, "failed threads pass with no queued event must not retry");
+});
+
+test("running threads pass never overwrites a newer preview, recall text, unread count, or order written mid-pass", async (t) => {
+  const messagesById = new Map();
+  let page2Gate = null;
+  let pass2Page1Gate = null;
+  let passStarts = 0;
+
+  const oldMsg = { id: "m1", senderId: "peer", senderName: "Peer", direction: "incoming", type: 1, text: "old preview", createdAt: "2026-01-01T00:00:01.000Z" };
+  const f = setupLargeAccount(t, {
+    threads: [
+      makeThread("peer", { lastMessage: oldMsg, unreadCount: 0, badgeCount: 0, readStateVersion: "1" }),
+      makeThread("other", { lastMessage: null, unreadCount: 0, badgeCount: 0, readStateVersion: "1" }),
+    ],
+    totalContacts: 200,
+    overrides: {
+      threads: async (_account, options, state) => {
+        if (!options?.cursor) {
+          passStarts++;
+          if (pass2Page1Gate) {
+            const gate = pass2Page1Gate;
+            pass2Page1Gate = null;
+            gate.entered.resolve();
+            await gate.release.promise;
+          }
+          return page([{ ...state.threads[0] }], "page-2");
+        }
+        if (page2Gate) {
+          const gate = page2Gate;
+          page2Gate = null;
+          gate.entered.resolve();
+          await gate.release.promise;
+        }
+        return page([{ ...state.threads[1] }], null);
+      },
+    },
+  });
+  f.client.message = async (_account, id) => {
+    const found = messagesById.get(id);
+    if (!found) throw new NativeApiError(404, "not_found");
+    return found;
+  };
+  await f.hub.activate("a");
+  await until(() => f.counts.contacts === 1, "initial catalog");
+
+  // Case 1: message.committed updates lastMessage via updatePreview() while pass 1 is paused on page 2.
+  const gate1 = { entered: deferred(), release: deferred() };
+  page2Gate = gate1;
+  let pass1Settled = false;
+  const pass1 = f.hub.refreshConversations("a", false).then(() => {
+    pass1Settled = true;
+  });
+  await gate1.entered.promise;
+
+  const newMessage = {
+    id: "m2",
+    accountId: "a",
+    threadId: "peer",
+    senderId: "peer",
+    direction: "incoming",
+    type: 1,
+    body: "new preview",
+    createdAt: "2026-01-01T00:00:05.000Z",
+  };
+  messagesById.set("m2", newMessage);
+  f.state.threads[0] = {
+    ...f.state.threads[0],
+    lastMessage: { id: "m2", senderId: "peer", senderName: "Peer", direction: "incoming", type: 1, text: "new preview", createdAt: newMessage.createdAt },
+    unreadCount: 1,
+    badgeCount: 1,
+    readStateVersion: "2",
+  };
+  const committed = f.hub.consume({ kind: "message.committed", data: { messageId: "m2", threadId: "peer" }, cursor: "21" }, "a");
+  await until(() => f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text === "new preview", "updatePreview writes new preview");
+
+  const observedPreviews = [];
+  const stopCase1 = f.hub.subscribe(() => {
+    observedPreviews.push(f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text ?? null);
+  });
+
+  // Gate pass 2 so we also prove pass 1 settles without being starved by mid-pass messages.
+  const gatePass2 = { entered: deferred(), release: deferred() };
+  pass2Page1Gate = gatePass2;
+  gate1.release.resolve();
+  await until(() => pass1Settled, "pass 1 settles without waiting for pass 2");
+  await pass1;
+  await gatePass2.entered.promise;
+  assert.ok(!observedPreviews.includes("old preview"), `older preview must never overwrite newer preview (saw: ${JSON.stringify(observedPreviews)})`);
+
+  gatePass2.release.resolve();
+  await committed;
+  stopCase1();
+  assert.ok(!observedPreviews.includes("old preview"), `older preview must never appear (saw: ${JSON.stringify(observedPreviews)})`);
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.unreadCount, 1);
+
+  // Case 2: message.recalled updates the same lastMessage.id while a pass is paused on page 2.
+  const gate2 = { entered: deferred(), release: deferred() };
+  page2Gate = gate2;
+  const recallPass1 = f.hub.refreshConversations("a", false);
+  await gate2.entered.promise;
+
+  const recalledMessage = {
+    ...newMessage,
+    type: 10000,
+    body: "Peer recalled a message",
+    recall: { messageId: "m2", replacementText: "Peer recalled a message" },
+  };
+  messagesById.set("m2", recalledMessage);
+  f.state.threads[0] = {
+    ...f.state.threads[0],
+    lastMessage: {
+      id: "m2",
+      senderId: null,
+      senderName: null,
+      direction: null,
+      type: 10000,
+      text: "Peer recalled a message",
+      createdAt: newMessage.createdAt,
+    },
+  };
+  const recalled = f.hub.consume({ kind: "message.recalled", data: { messageId: "m2", threadId: "peer" }, cursor: "22" }, "a");
+  await until(
+    () => f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text === "Peer recalled a message",
+    "updatePreview writes recall text",
+  );
+
+  const observedRecalls = [];
+  const stopCase2 = f.hub.subscribe(() => {
+    observedRecalls.push(f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text ?? null);
+  });
+  gate2.release.resolve();
+  await Promise.all([recallPass1, recalled]);
+  stopCase2();
+  assert.ok(!observedRecalls.includes("new preview"), `un-recalled preview must never reappear (saw: ${JSON.stringify(observedRecalls)})`);
+
+  // Case 3: markRead updates unreadCount mid-pass; the older pass must never publish unreadCount=1 over unreadCount=0.
+  const gate3 = { entered: deferred(), release: deferred() };
+  page2Gate = gate3;
+  const readPass1 = f.hub.refreshConversations("a", false);
+  await gate3.entered.promise;
+
+  await f.hub.markRead("peer");
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.unreadCount, 0);
+
+  const observedUnread = [];
+  const stopCase3 = f.hub.subscribe(() => {
+    observedUnread.push(f.hub.snapshot().threads.find((item) => item.id === "peer")?.unreadCount ?? null);
+  });
+  gate3.release.resolve();
+  await readPass1;
+  stopCase3();
+  assert.ok(!observedUnread.includes(1), `older unreadCount=1 must never overwrite cleared unreadCount=0 (saw: ${JSON.stringify(observedUnread)})`);
+
+  // Case 4: page-2 thread moves to page 1 on the server mid-pass (omitted from stale page 2); it must stay visible with its new preview until pass 2 sets the new order.
+  const gate4 = { entered: deferred(), release: deferred() };
+  page2Gate = gate4;
+  const movePass1 = f.hub.refreshConversations("a", false);
+  await gate4.entered.promise;
+
+  const otherMsg = {
+    id: "m3",
+    accountId: "a",
+    threadId: "other",
+    senderId: "other",
+    direction: "incoming",
+    type: 1,
+    body: "other jumped to top",
+    createdAt: "2026-01-01T00:00:10.000Z",
+  };
+  messagesById.set("m3", otherMsg);
+  // Server reorders [other, peer] so stale page 2 now reads [peer] (omitting other).
+  f.state.threads = [
+    {
+      ...f.state.threads[1],
+      lastMessage: {
+        id: "m3",
+        senderId: "other",
+        senderName: "Other",
+        direction: "incoming",
+        type: 1,
+        text: "other jumped to top",
+        createdAt: otherMsg.createdAt,
+      },
+      unreadCount: 1,
+      badgeCount: 1,
+      readStateVersion: "2",
+    },
+    f.state.threads[0],
+  ];
+  const moved = f.hub.consume({ kind: "message.committed", data: { messageId: "m3", threadId: "other" }, cursor: "23" }, "a");
+  await until(() => f.hub.snapshot().threads.find((item) => item.id === "other")?.lastMessage?.text === "other jumped to top", "updatePreview updates other");
+
+  const observedOtherPresence = [];
+  const stopCase4 = f.hub.subscribe(() => {
+    const row = f.hub.snapshot().threads.find((item) => item.id === "other");
+    observedOtherPresence.push(row?.lastMessage?.text ?? null);
+  });
+  gate4.release.resolve();
+  await Promise.all([movePass1, moved]);
+  stopCase4();
+  assert.ok(
+    observedOtherPresence.every((text) => text === "other jumped to top"),
+    `preview-updated thread must never disappear or regress when moving across pages (saw: ${JSON.stringify(observedOtherPresence)})`,
+  );
+  assert.deepEqual(
+    f.hub.snapshot().threads.map((item) => item.id),
+    ["other", "peer"],
+    "pass 2 must publish the new server order",
+  );
+  assert.ok(passStarts >= 6);
+});

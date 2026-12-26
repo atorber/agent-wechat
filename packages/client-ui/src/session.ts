@@ -216,6 +216,7 @@ export class HubSession {
       isCurrent: (account, generation) => this.current(account, generation),
       streamSignal: () => this.stream?.signal ?? new AbortController().signal,
       selectedThread: () => this.value.selected,
+      currentThreads: () => this.value.threads,
       fetchThreads: (account, cursor) => this.client.threads(account, { cursor, limit: 200 }),
       publishThreads: (threads) => {
         this.publish({ threads });
@@ -806,7 +807,9 @@ export class HubSession {
     if (this.current(account, generation) && this.refreshCoordinator.canPublishPointRead(token)) {
       const found = this.value.threads.some((item) => item.id === threadId);
       this.publish({
-        threads: found ? this.value.threads.map((item) => (item.id === threadId ? { ...item, ...thread } : item)) : [thread, ...this.value.threads],
+        threads: found
+          ? this.value.threads.map((item) => (item.id === threadId ? this.refreshCoordinator.mergePointReadThread(token, item, thread) : item))
+          : [thread, ...this.value.threads],
       });
     }
     return thread;
@@ -1005,20 +1008,22 @@ export class HubSession {
   }
   private updatePreview(message: NativeMessage): void {
     const senderName = this.value.contacts.find((item) => item.id === message.senderId)?.displayName ?? null;
-    this.publish({
-      threads: this.value.threads.map((thread) => {
-        if (thread.id !== message.threadId) return thread;
-        const last = thread.lastMessage;
-        if (
-          last &&
-          last.id !== message.id &&
-          (timestamp(last.createdAt) > timestamp(message.createdAt) ||
-            (timestamp(last.createdAt) === timestamp(message.createdAt) && last.id.localeCompare(message.id, undefined, { numeric: true }) >= 0))
-        )
-          return thread;
-        return { ...thread, lastMessage: messageSummary(message, senderName) };
-      }),
+    let updated = false;
+    const threads = this.value.threads.map((thread) => {
+      if (thread.id !== message.threadId) return thread;
+      const last = thread.lastMessage;
+      if (
+        last &&
+        last.id !== message.id &&
+        (timestamp(last.createdAt) > timestamp(message.createdAt) ||
+          (timestamp(last.createdAt) === timestamp(message.createdAt) && last.id.localeCompare(message.id, undefined, { numeric: true }) >= 0))
+      )
+        return thread;
+      updated = true;
+      return { ...thread, lastMessage: messageSummary(message, senderName) };
     });
+    if (updated && this.value.account) this.refreshCoordinator.markPreviewUpdated(this.value.account, message.threadId);
+    this.publish({ threads });
   }
   private async acceptReceipt(intent: NativeSendIntent, account: string, generation: number, key?: string): Promise<void> {
     if (!this.current(account, generation) || intent.accountId !== account) return;
