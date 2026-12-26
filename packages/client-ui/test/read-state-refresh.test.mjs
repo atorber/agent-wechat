@@ -1249,3 +1249,113 @@ test("running threads pass never overwrites a newer preview, recall text, unread
   );
   assert.ok(passStarts >= 6);
 });
+
+test("in-flight single-thread readback preserves a newer mid-flight preview while applying cleared unreadCount", async (t) => {
+  const messagesById = new Map();
+  let readbackCalls = 0;
+  let readbackGate = null;
+  let threadsGate = null;
+
+  const oldMsg = { id: "m1", senderId: "peer", senderName: "Peer", direction: "incoming", type: 1, text: "old preview", createdAt: "2026-01-01T00:00:01.000Z" };
+  const f = setupLargeAccount(t, {
+    threads: [makeThread("selected"), makeThread("peer", { lastMessage: oldMsg, unreadCount: 2, badgeCount: 2, readStateVersion: "1" })],
+    totalContacts: 200,
+    overrides: {
+      threads: async (_account, _options, state) => {
+        if (threadsGate) {
+          const gate = threadsGate;
+          threadsGate = null;
+          gate.entered.resolve();
+          await gate.release.promise;
+        }
+        return page(state.threads.map((item) => ({ ...item })));
+      },
+      thread: async (_account, id, _signal, state) => {
+        if (id === "peer") {
+          readbackCalls++;
+          // Snapshot the post-markRead response (unreadCount=0, older lastMessage="old preview")
+          // before waiting on the gate, simulating a response captured before message.committed arrived.
+          const found = state.threads.find((item) => item.id === id);
+          const snapshot = { ...found };
+          if (readbackCalls === 2 && readbackGate) {
+            const gate = readbackGate;
+            readbackGate = null;
+            gate.entered.resolve();
+            await gate.release.promise;
+          }
+          return snapshot;
+        }
+        const found = state.threads.find((item) => item.id === id);
+        if (!found) throw new NativeApiError(404, "not_found");
+        return { ...found };
+      },
+    },
+  });
+  f.client.message = async (_account, id) => {
+    const found = messagesById.get(id);
+    if (!found) throw new NativeApiError(404, "not_found");
+    return found;
+  };
+
+  await f.hub.activate("a");
+  await until(() => f.hub.snapshot().contacts.length === 200, "initial catalog");
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.unreadCount, 2);
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text, "old preview");
+
+  // Hold the post-markRead GET /threads/peer readback open while it carries unreadCount=0 + "old preview".
+  const pointGate = { entered: deferred(), release: deferred() };
+  readbackGate = pointGate;
+  const marking = f.hub.markRead("peer");
+  await pointGate.entered.promise;
+
+  // Hold message.committed's follow-up GET /threads pass open so we observe the point-read publish directly.
+  const listGate = { entered: deferred(), release: deferred() };
+  threadsGate = listGate;
+
+  const newMessage = {
+    id: "m2",
+    accountId: "a",
+    threadId: "peer",
+    senderId: "peer",
+    direction: "incoming",
+    type: 1,
+    body: "new preview",
+    createdAt: "2026-01-01T00:00:05.000Z",
+  };
+  messagesById.set("m2", newMessage);
+  f.state.threads[1] = {
+    ...f.state.threads[1],
+    lastMessage: { id: "m2", senderId: "peer", senderName: "Peer", direction: "incoming", type: 1, text: "new preview", createdAt: newMessage.createdAt },
+    unreadCount: 1,
+    badgeCount: 1,
+    readStateVersion: "3",
+  };
+
+  const committed = f.hub.consume({ kind: "message.committed", data: { messageId: "m2", threadId: "peer" }, cursor: "21" }, "a");
+  await until(() => f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text === "new preview", "updatePreview writes new preview");
+  // Before releasing the readback, unreadCount is still 2 from before markRead's readback published.
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.unreadCount, 2);
+
+  const observedPreviews = [];
+  const stop = f.hub.subscribe(() => {
+    observedPreviews.push(f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text ?? null);
+  });
+
+  // Release the older GET /threads/peer readback while GET /threads is still gated.
+  pointGate.release.resolve();
+  await marking;
+  const afterPointRead = f.hub.snapshot().threads.find((item) => item.id === "peer");
+  assert.equal(afterPointRead?.lastMessage?.text, "new preview", "point-read readback must preserve newer mid-flight lastMessage");
+  assert.equal(afterPointRead?.unreadCount, 0, "point-read readback must still apply cleared unreadCount");
+  assert.equal(afterPointRead?.badgeCount, 0, "point-read readback must still apply cleared badgeCount");
+  assert.ok(!observedPreviews.includes("old preview"), `older preview must never overwrite newer preview (saw: ${JSON.stringify(observedPreviews)})`);
+
+  // Release the follow-up GET /threads pass and confirm final convergence.
+  await listGate.entered.promise;
+  listGate.release.resolve();
+  await committed;
+  stop();
+  assert.ok(!observedPreviews.includes("old preview"), `older preview must never appear (saw: ${JSON.stringify(observedPreviews)})`);
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.lastMessage?.text, "new preview");
+  assert.equal(f.hub.snapshot().threads.find((item) => item.id === "peer")?.unreadCount, 1);
+});
