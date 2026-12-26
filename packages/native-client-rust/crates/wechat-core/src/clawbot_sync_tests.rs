@@ -29,6 +29,10 @@ struct Bot {
     avatar_url: StdMutex<Option<String>>,
     /// Return an empty `bypgetcontact` entry list when true.
     empty_contacts: std::sync::atomic::AtomicBool,
+    /// Fail `contact_rpc_raw` with a transport error when true.
+    fail_contacts: std::sync::atomic::AtomicBool,
+    /// Ordinary `(username, nickname)` records returned by CGI 182 `lookup_contacts_raw`.
+    ordinary_contacts: StdMutex<Vec<(String, String)>>,
     /// Avatar URLs fetched through `download_avatar`.
     avatar_downloads: StdMutex<Vec<String>>,
 }
@@ -60,6 +64,9 @@ impl crate::upstream::Upstream for Bot {
         request: &wechat_protocol::ContactRpc,
     ) -> Result<Vec<u8>> {
         self.contacts.lock().unwrap().push(request.cgi);
+        if self.fail_contacts.load(Ordering::Relaxed) {
+            anyhow::bail!("simulated_transport_failure");
+        }
         let flag = self.flag.load(Ordering::Relaxed);
         if flag == REFUSED {
             return Ok(p::bytes(1, &p::int32(1, -1)));
@@ -85,6 +92,34 @@ impl crate::upstream::Upstream for Bot {
             ok,
             p::bytes(2, &p::message(&[p::uint(1, 1), p::bytes(2, &record)])?),
         ])
+    }
+    fn lookup_contacts_raw(&self, _: &mut AccountState, ids: &[String]) -> Result<Vec<u8>> {
+        assert!(
+            ids.iter()
+                .all(|id| !wechat_protocol::clawbot::is_clawbot_chat(id)),
+            "ClawBot IDs must not reach ordinary CGI 182 getcontact: {ids:?}"
+        );
+        let known = self.ordinary_contacts.lock().unwrap();
+        if known.is_empty() {
+            anyhow::bail!("unexpected_ordinary_contact_lookup");
+        }
+        let mut fields = vec![p::bytes(1, &p::uint(1, 0)), p::uint(2, ids.len() as u64)];
+        for id in ids {
+            let nick = known
+                .iter()
+                .find(|(user, _)| user == id)
+                .map(|(_, nick)| nick.as_str())
+                .unwrap_or("Unknown");
+            let record = p::message(&[
+                p::bytes(1, &p::bytes(1, id.as_bytes())),
+                p::bytes(2, &p::bytes(1, nick.as_bytes())),
+                p::uint(7, u32::MAX.into()),
+                p::uint(8, 1),
+            ])?;
+            fields.push(p::bytes(3, &record));
+            fields.push(p::uint(4, 0));
+        }
+        p::message(&fields)
     }
     fn download_avatar(&self, _: &mut AccountState, source: &str) -> Result<Vec<u8>> {
         self.avatar_downloads
@@ -167,6 +202,8 @@ fn fixture(own: &str, pages: Vec<Result<ClawBotSyncPage>>) -> Fixture {
         flag: 1.into(),
         avatar_url: StdMutex::default(),
         empty_contacts: false.into(),
+        fail_contacts: false.into(),
+        ordinary_contacts: StdMutex::default(),
         avatar_downloads: StdMutex::default(),
     });
     Arc::get_mut(&mut Arc::get_mut(&mut core).unwrap().shared)
@@ -903,11 +940,7 @@ async fn clawbot_contact_refresh_uses_bypgetcontact_and_preserves_saved_state_wh
     assert_eq!(row(&f.core)["pinned"], false);
     assert_eq!(row(&f.core)["muted"], true);
     assert_eq!(*f.bot.contacts.lock().unwrap(), [CONTACT_CGI, CONTACT_CGI]);
-    assert!(f
-        .store
-        .runtime("one", "metadata-contacts-unavailable")
-        .unwrap()
-        .is_none());
+    assert!(f.core.contact_unavailable("one").unwrap().is_empty());
 
     // An empty bypgetcontact reply leaves the saved name, pin and mute intact.
     f.bot.empty_contacts.store(true, Ordering::Relaxed);
@@ -925,11 +958,7 @@ async fn clawbot_contact_refresh_uses_bypgetcontact_and_preserves_saved_state_wh
     assert_eq!(row(&f.core)["displayName"], "Helper");
     assert_eq!(row(&f.core)["pinned"], false);
     assert_eq!(row(&f.core)["muted"], true);
-    assert!(f
-        .store
-        .runtime("one", "metadata-contacts-unavailable")
-        .unwrap()
-        .is_none());
+    assert!(f.core.contact_unavailable("one").unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -987,4 +1016,157 @@ async fn clawbot_avatar_refresh_uses_bypgetcontact_and_preserves_contact_fields(
     assert_eq!(row(&f.core)["muted"], true);
     let cached = f.core.contact_account("one").avatar(BOT).await.unwrap();
     assert_eq!(cached.bytes, test_png());
+}
+
+fn seed_unavailable(f: &Fixture, usernames: &[&str]) {
+    let key = "metadata-contacts-unavailable";
+    let entries: Vec<_> = usernames
+        .iter()
+        .map(|name| json!({"username": name, "serviceCode": 1}))
+        .collect();
+    let sealed = f
+        .core
+        .vault
+        .seal("one", key, &serde_json::to_vec(&entries).unwrap())
+        .unwrap();
+    f.store.put_runtime("one", key, &sealed).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clawbot_unavailable_entry_clears_on_answered_lookup_and_stays_on_error() {
+    let f = fixture(OWN, vec![page(1, false, vec![question()])]);
+    f.bot.flag.store(0x801, Ordering::Relaxed);
+    *f.bot.avatar_url.lock().unwrap() = Some("https://avatar.invalid/clawbot.png".into());
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    let avatar_done = finish_metadata(
+        &f,
+        MetadataAction::Avatar {
+            contact_id: BOT.into(),
+            room_id: None,
+        },
+    )
+    .await;
+    assert_eq!(avatar_done.state, "succeeded", "{}", avatar_done.result);
+
+    // 1. A failed request must not clear or settle the unavailable entry.
+    seed_unavailable(&f, &[BOT]);
+    f.core.stage_contact_catalog_page("one", vec![]).unwrap();
+    f.bot.fail_contacts.store(true, Ordering::Relaxed);
+    assert!(f.core.run_contact_catalog_pass("one").is_err());
+    let still_listed: Vec<_> = f
+        .core
+        .contact_unavailable("one")
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.username)
+        .collect();
+    assert_eq!(still_listed, [BOT]);
+
+    // 2. A successful ClawBot lookup removes the entry and lets sync complete.
+    f.bot.fail_contacts.store(false, Ordering::Relaxed);
+    f.bot.flag.store(0x200, Ordering::Relaxed);
+    let ok = f.core.run_contact_catalog_pass("one").unwrap();
+    assert_eq!(ok["complete"], true);
+    assert_eq!(ok["catalogComplete"], true);
+    assert_eq!(ok["unavailableCount"], 0);
+    assert_eq!(ok["recordCount"], 1);
+    assert!(f.core.contact_unavailable("one").unwrap().is_empty());
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], false);
+    assert_eq!(row(&f.core)["muted"], true);
+
+    // 3. An empty accepted reply also clears the entry and completes without
+    // overwriting saved name, avatar, pin or mute.
+    seed_unavailable(&f, &[BOT]);
+    f.core.stage_contact_catalog_page("one", vec![]).unwrap();
+    f.bot.empty_contacts.store(true, Ordering::Relaxed);
+    let empty = f.core.run_contact_catalog_pass("one").unwrap();
+    assert_eq!(empty["complete"], true);
+    assert_eq!(empty["catalogComplete"], true);
+    assert_eq!(empty["unavailableCount"], 0);
+    assert_eq!(empty["failedItems"], 0);
+    assert!(f.core.contact_unavailable("one").unwrap().is_empty());
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], false);
+    assert_eq!(row(&f.core)["muted"], true);
+    assert_eq!(
+        f.core
+            .contact_account("one")
+            .avatar(BOT)
+            .await
+            .unwrap()
+            .bytes,
+        test_png()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_contact_sync_saves_ordinary_contact_and_completes_on_empty_clawbot() {
+    let f = fixture(OWN, vec![page(1, false, vec![question()])]);
+    f.bot.flag.store(0x801, Ordering::Relaxed);
+    *f.bot.avatar_url.lock().unwrap() = Some("https://avatar.invalid/clawbot.png".into());
+    f.core
+        .clawbot_sync_with("one", &f.fence, Retry::Heartbeat)
+        .await
+        .unwrap();
+    let avatar_done = finish_metadata(
+        &f,
+        MetadataAction::Avatar {
+            contact_id: BOT.into(),
+            room_id: None,
+        },
+    )
+    .await;
+    assert_eq!(avatar_done.state, "succeeded", "{}", avatar_done.result);
+
+    // Put the ClawBot ID both in a mixed unavailable retry batch and on a mixed
+    // catalog page alongside ordinary contacts; bypgetcontact returns empty.
+    seed_unavailable(&f, &[BOT, "peer_retry"]);
+    f.bot.empty_contacts.store(true, Ordering::Relaxed);
+    *f.bot.ordinary_contacts.lock().unwrap() = vec![
+        ("peer_retry".into(), "Retried Peer".into()),
+        ("peer".into(), "Ordinary Peer".into()),
+    ];
+    f.core
+        .stage_contact_catalog_page("one", vec![BOT.into(), "peer".into()])
+        .unwrap();
+
+    let result = f.core.run_contact_catalog_pass("one").unwrap();
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["catalogComplete"], true);
+    assert_eq!(result["unavailableCount"], 0);
+    assert_eq!(result["failedItems"], 0);
+    assert_eq!(result["recordCount"], 2);
+    assert!(f.core.contact_unavailable("one").unwrap().is_empty());
+    assert!(f
+        .store
+        .runtime("one", "metadata-contacts-cursor")
+        .unwrap()
+        .is_some());
+
+    // Both ordinary contacts were saved via CGI 182 while ClawBot stayed intact.
+    let saved_retry = f
+        .core
+        .contact_account("one")
+        .get("peer_retry")
+        .await
+        .unwrap();
+    assert_eq!(saved_retry["displayName"], "Retried Peer");
+    let saved_peer = f.core.contact_account("one").get("peer").await.unwrap();
+    assert_eq!(saved_peer["displayName"], "Ordinary Peer");
+    assert_eq!(row(&f.core)["displayName"], "Helper");
+    assert_eq!(row(&f.core)["pinned"], true);
+    assert_eq!(row(&f.core)["muted"], false);
+    assert_eq!(
+        f.core
+            .contact_account("one")
+            .avatar(BOT)
+            .await
+            .unwrap()
+            .bytes,
+        test_png()
+    );
 }

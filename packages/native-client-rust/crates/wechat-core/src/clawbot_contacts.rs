@@ -2,7 +2,7 @@
 //! and mute. They are read again when the push session starts, when a notice
 //! says one changed, once a chat without a record gets a message, and on
 //! explicit contact or avatar refreshes.
-use super::contact_hydration::{contact_hydration, ContactHydration};
+use super::contact_hydration::ContactHydration;
 use super::*;
 use wechat_protocol::{clawbot, ContactLookup, MetadataReply};
 
@@ -46,7 +46,9 @@ impl Core {
 
     /// Refresh one or more ClawBot chats through `bypgetcontact` instead of
     /// ordinary `getcontact`, preserving saved profile rows when the reply
-    /// returns no records.
+    /// returns no records. An accepted reply (`BaseResponse 0`) settles every
+    /// requested chat even when no record is returned; a transport, session or
+    /// service failure returns `Err` and settles nothing.
     pub(super) fn metadata_clawbot_contact_lookup(
         &self,
         account: &str,
@@ -62,7 +64,27 @@ impl Core {
         };
         for chunk in ids.chunks(clawbot::CONTACT_LIMIT) {
             let reply = self.metadata_clawbot_contact_reply(account, chunk)?;
-            let mut hydration = contact_hydration(chunk, &reply.value, 0);
+            let mut hydration = ContactHydration {
+                applied: 0,
+                failed: 0,
+                unresolved: 0,
+                settled: Vec::new(),
+                rejections: Vec::new(),
+                unreadable: Vec::new(),
+            };
+            for id in chunk {
+                if !hydration.settled.contains(id) {
+                    hydration.settled.push(id.clone());
+                }
+                if !reply
+                    .value
+                    .contacts
+                    .iter()
+                    .any(|record| record.username == *id)
+                {
+                    hydration.failed += 1;
+                }
+            }
             if !reply.value.contacts.is_empty() {
                 let applied = self.apply_contact_reply(account, chunk.to_vec(), reply)?;
                 hydration.applied = applied.count;
