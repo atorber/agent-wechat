@@ -2553,7 +2553,7 @@ impl Core {
             self.prepare_send_video(job, permit.as_deref_mut(), &mut plan, &mut state)?;
         }
         if plan.request.kind == MediaKind::Voice {
-            return self.send_voice_notes(job, &mut plan, &mut state);
+            return self.send_voice_notes(job, permit.as_deref_mut(), &mut plan, &mut state);
         }
         if initialize_file_upload_ids(&mut plan, source_len)? {
             ensure!(

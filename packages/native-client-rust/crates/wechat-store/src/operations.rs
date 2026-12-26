@@ -20,7 +20,7 @@ pub const ACCOUNT_SCHEMA_VERSION: i64 = 18;
 pub(crate) struct SyncStage<'a> {
     pub(crate) id: &'a str,
     pub(crate) payload: &'a [u8],
-    pub(crate) received_cursor: &'a [u8],
+    pub(crate) received_cursor: Option<&'a [u8]>,
     pub(crate) stream: &'a str,
     /// Live or catchup, for a message batch fresh in this call.
     pub(crate) origin: Option<&'a str>,
@@ -749,7 +749,7 @@ impl Store {
         let staged = SyncStage {
             id,
             payload,
-            received_cursor,
+            received_cursor: Some(received_cursor),
             stream: "message",
             origin: None,
         };
@@ -772,7 +772,7 @@ impl Store {
         let staged = SyncStage {
             id,
             payload,
-            received_cursor,
+            received_cursor: Some(received_cursor),
             stream: "message",
             origin: Some(origin),
         };
@@ -798,18 +798,25 @@ impl Store {
             "openim" => "openim-received-cursor",
             _ => "received-cursor",
         };
-        self.control(account,|db|{
-        let tx=db.transaction()?;let fresh=tx.execute("INSERT OR IGNORE INTO apply_intents(id,payload,state,created_at,stream) VALUES(?1,?2,'pending',?3,?4)",params![id,payload,chrono::Utc::now().to_rfc3339(),stream])? == 1;
-        tx.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![cursor_key,received_cursor])?;
-        if stream == "message" { tx.execute("INSERT INTO runtime VALUES('cursor-projection-needed',?1) ON CONFLICT(key)DO UPDATE SET value=excluded.value",[b"1".as_slice()])?; }
-        if let Some(origin) = origin.filter(|_| fresh) {
-            let key = format!("apply-origin:{id}");
-            let sql = "INSERT INTO runtime(key,value) VALUES(?1,?2) \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-            tx.execute(sql, params![key, origin.as_bytes()])?;
-        }
-        tx.commit()?;Ok(fresh)
-    })
+        self.control(account, |db| {
+            let tx = db.transaction()?;
+            let fresh = tx.execute(
+                "INSERT OR IGNORE INTO apply_intents(id,payload,state,created_at,stream) VALUES(?1,?2,'pending',?3,?4)",
+                params![id, payload, chrono::Utc::now().to_rfc3339(), stream],
+            )? == 1;
+            if let Some(received_cursor) = received_cursor {
+                tx.execute("INSERT INTO runtime(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![cursor_key, received_cursor])?;
+                if stream == "message" {
+                    tx.execute("INSERT INTO runtime(key,value) VALUES('cursor-projection-needed',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [b"1".as_slice()])?;
+                }
+            }
+            if let Some(origin) = origin.filter(|_| fresh) {
+                let key = format!("apply-origin:{id}");
+                tx.execute("INSERT INTO runtime(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, origin.as_bytes()])?;
+            }
+            tx.commit()?;
+            Ok(fresh)
+        })
     }
     pub fn pending_reads(&self, account: &str) -> Result<usize> {
         self.control(account, |db| {

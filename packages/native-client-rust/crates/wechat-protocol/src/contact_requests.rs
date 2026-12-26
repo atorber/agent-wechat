@@ -252,6 +252,8 @@ pub(crate) fn validate_contact_rpc(request: &ContactRpc) -> Result<()> {
         8674 => "contactsync",
         853 => "verifyopenimcontact",
         15031 => "openimcontactsync",
+        crate::clawbot::contact::CONTACT_CGI => "bypgetcontact",
+        crate::clawbot::contact::OPLOG_CGI => "bypoplog",
         _ => bail!("invalid_contact_rpc"),
     };
     ensure!(

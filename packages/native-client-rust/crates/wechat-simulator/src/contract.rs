@@ -673,6 +673,11 @@ pub enum Control {
     SeedOfficialAccounts {
         account: String,
     },
+    /// Seed a synthetic WeChat ClawBot chat (`sim_clawbot@weclaw`) with an
+    /// outgoing message and an incoming type-49/subtype-1 text reply.
+    SeedClawbot {
+        account: String,
+    },
     /// The account's next `count` valid lookups of one metadata kind, for any
     /// group or contact, fail as if the network dropped them. `count` 0 clears
     /// the fault. The state reports what remains.

@@ -114,6 +114,7 @@ pub mod pat;
 pub mod payments;
 pub mod raw_rpc;
 pub use openim::{OpenImContact, OpenImServiceError};
+pub mod clawbot;
 pub use raw_rpc::{RawRpcReply, RawRpcReplyTooLarge, RawRpcRequest};
 pub mod protobuf;
 pub mod push;

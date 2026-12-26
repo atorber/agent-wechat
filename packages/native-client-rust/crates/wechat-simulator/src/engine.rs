@@ -968,11 +968,10 @@ impl Engine {
             Control::SeedGroups { account, count } => {
                 return groups::seed_groups(&mut db, &account, count);
             }
-            Control::SeedWecom { account } => {
-                return contacts::openim::seed_contact(&mut db, &account);
-            }
-            Control::SeedOfficialAccounts { account } => {
-                return official_accounts::seed_official_accounts(&mut db, &account);
+            Control::SeedWecom { .. }
+            | Control::SeedOfficialAccounts { .. }
+            | Control::SeedClawbot { .. } => {
+                return contacts::seed_fixture(&mut db, control);
             }
             Control::MetadataFault {
                 account,
@@ -1300,10 +1299,7 @@ fn group_envelope(
     Ok(format!("{sender}:\n"))
 }
 fn validate_destination(db: &Connection, account: &str, peer: &str) -> Result<()> {
-    if validate_peer(peer).is_ok()
-        || contacts::openim::is_contact(db, account, peer)?
-        || official_accounts::is_known(peer)
-    {
+    if validate_peer(peer).is_ok() || contacts::is_seeded_peer(db, account, peer)? {
         return Ok(());
     }
     ensure!(
