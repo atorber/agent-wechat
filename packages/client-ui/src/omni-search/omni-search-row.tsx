@@ -1,5 +1,5 @@
 import { Command } from "cmdk";
-import { BadgeCheck, BookOpen, MessageSquare, Newspaper, Users } from "lucide-react";
+import { BadgeCheck, BookOpen, LayoutGrid, MessageSquare, Newspaper, Users } from "lucide-react";
 import { HubAvatar } from "../avatars.tsx";
 import type { Connection } from "../connection.ts";
 import { requestAction } from "../contact-requests.tsx";
@@ -80,6 +80,13 @@ function LocalHitThumb({ connection, account, hit }: { connection: Connection; a
       </span>
     );
   }
+  if (hit.kind === "workplace") {
+    return (
+      <span className="omni-thumb" aria-hidden="true">
+        <LayoutGrid size={15} strokeWidth={1.75} />
+      </span>
+    );
+  }
   return (
     <span className="omni-thumb" aria-hidden="true">
       <Newspaper size={15} strokeWidth={1.75} />
@@ -107,7 +114,7 @@ export function OmniLocalResultRow({
   onOpenOfficialAccountChat: (officialAccountId: string) => void;
   onOpenOfficialAccountProfile: (officialAccountId: string) => void;
 }) {
-  const showSnippetClamp = hit.kind === "messages" || hit.kind === "moments" || hit.kind === "favorites" || hit.kind === "articles";
+  const showSnippetClamp = hit.kind === "messages" || hit.kind === "moments" || hit.kind === "favorites" || hit.kind === "articles" || hit.kind === "workplace";
   const dateLabel = formatHitDate(hit.createdAt, hit.kind === "messages");
 
   return (

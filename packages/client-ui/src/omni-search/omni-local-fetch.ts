@@ -45,6 +45,12 @@ export async function fetchLocalSourcePage({
 }): Promise<LocalSourcePageResult> {
   const client = connection.session.client;
 
+  // Workplace is served by a dedicated hook (use-omni-workplace-search), never
+  // via this daemon source mapper; keep the branch so the source type is total.
+  if (source === "workplace") {
+    return { rows: [], nextCursor: null };
+  }
+
   if (source === "groups") {
     const page = await client.groups(account, { query: search, limit, cursor }, signal);
     const rows: LocalHit[] = page.items

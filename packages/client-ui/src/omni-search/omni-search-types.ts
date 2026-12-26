@@ -10,7 +10,7 @@ import {
 } from "@agent-wechat/shared";
 
 /** Scope pills shown in the OmniSearch bar (`all` pinned + 8 scrollable local scopes). */
-export type OmniScope = "all" | "contacts" | "groups" | "messages" | "favorites" | "moments" | "officialAccounts" | "articles" | "otherPeople";
+export type OmniScope = "all" | "contacts" | "groups" | "messages" | "favorites" | "moments" | "officialAccounts" | "articles" | "otherPeople" | "workplace";
 
 /** Ordered local scopes rendered inside the horizontal scroller beside pinned `all`. */
 export const SCROLLABLE_OMNI_SCOPES: readonly Exclude<OmniScope, "all">[] = [
@@ -22,6 +22,7 @@ export const SCROLLABLE_OMNI_SCOPES: readonly Exclude<OmniScope, "all">[] = [
   "officialAccounts",
   "articles",
   "otherPeople",
+  "workplace",
 ];
 
 /**
@@ -39,6 +40,7 @@ export const LOCAL_SECTION_ORDER: readonly LocalSectionKind[] = [
   "favorites",
   "moments",
   "articles",
+  "workplace",
 ];
 
 /** Maximum hits shown per local section in `All` before collapsing behind `See all`. */
@@ -47,8 +49,18 @@ export const ALL_SCOPE_SECTION_CAP = 3;
 /** Local HTTP search debounce while typing. */
 export const LOCAL_SEARCH_DEBOUNCE_MS = 150;
 
-/** Backing daemon query sources for progressive local search. */
-export type LocalSearchSource = "contacts" | "groups" | "officialAccounts" | "non_contact" | "unknown" | "messages" | "favorites" | "moments" | "articles";
+/** Backing query sources for local search; `workplace` is served by `apps-service`. */
+export type LocalSearchSource =
+  | "contacts"
+  | "groups"
+  | "officialAccounts"
+  | "non_contact"
+  | "unknown"
+  | "messages"
+  | "favorites"
+  | "moments"
+  | "articles"
+  | "workplace";
 
 export const SECTION_SOURCES: Record<LocalSectionKind, readonly LocalSearchSource[]> = {
   contacts: ["contacts"],
@@ -59,6 +71,7 @@ export const SECTION_SOURCES: Record<LocalSectionKind, readonly LocalSearchSourc
   favorites: ["favorites"],
   moments: ["moments"],
   articles: ["articles"],
+  workplace: ["workplace"],
 };
 
 export type SourcePageState = {
@@ -86,6 +99,9 @@ export type OmniArticleSelection = {
   item: OfficialAccountArticleItem;
 };
 
+/** Where selecting a Workplace hit navigates: a Workplace app view or a source message. */
+export type WorkplaceNavigation = { kind: "app"; app: string } | { kind: "message"; threadId: string; messageId: string };
+
 /** One local search hit rendered in the upper local-results area. */
 export type LocalHit = {
   id: string;
@@ -100,6 +116,8 @@ export type LocalHit = {
   moment?: Moment;
   officialAccount?: OfficialAccount;
   article?: OmniArticleSelection;
+  /** Present for `workplace` hits and carries the destination view or message. */
+  workplace?: WorkplaceNavigation;
 };
 
 /** Normalize any route/button scope string into a valid [`OmniScope`]. */
@@ -113,6 +131,7 @@ export function normalizeOmniScope(value: string): OmniScope {
     case "officialAccounts":
     case "articles":
     case "otherPeople":
+    case "workplace":
       return value;
     default:
       return "all";

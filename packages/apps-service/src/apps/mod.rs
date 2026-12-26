@@ -6,6 +6,7 @@ pub mod files;
 pub mod links;
 pub mod llm;
 pub mod notes;
+pub mod push_rules;
 pub mod report;
 pub mod todo;
 
@@ -28,5 +29,6 @@ pub fn registered_apps() -> Vec<Box<dyn AppModule>> {
         Box::new(links::LinksApp),
         Box::new(notes::NotesApp),
         Box::new(llm::LlmApp::default()),
+        Box::new(push_rules::PushRulesApp),
     ]
 }

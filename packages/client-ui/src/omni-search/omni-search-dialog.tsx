@@ -31,6 +31,7 @@ import { OmniWechatSection } from "./omni-wechat-section.tsx";
 import { useOmniPersonSync, type OmniContactSendEvent } from "./omni-wechat-sync.ts";
 import { useOmniCommandSelection } from "./use-omni-command-selection.ts";
 import { useOmniLocalSearch } from "./use-omni-local-search.ts";
+import { useOmniWorkplaceSearch } from "./use-omni-workplace-search.ts";
 import { useOmniWechatLookup } from "./use-omni-wechat-lookup.ts";
 import "./omni-search.css";
 
@@ -54,6 +55,8 @@ function scopeLabel(scope: OmniScope): string {
       return t("omniSearch.scopeArticles");
     case "otherPeople":
       return t("contactsUi.otherPeople");
+    case "workplace":
+      return t("omniSearch.scopeWorkplace");
   }
 }
 
@@ -116,6 +119,7 @@ export function OmniSearchDialog({
   const lookupKey = `${account}\0${trimmed}`;
 
   const local = useOmniLocalSearch({ connection, account, query, scope, composing });
+  const workplace = useOmniWorkplaceSearch({ serverId: here.server, accountId: account, query, scope });
   const wechat = useOmniWechatLookup({ connection, account, query, cache: wechatCache });
   const { invalidateTarget, refreshFound } = wechat;
   const personEntry = wechat.entries.person;
@@ -165,6 +169,7 @@ export function OmniSearchDialog({
   );
 
   function sectionHits(kind: LocalSectionKind): LocalHit[] {
+    if (kind === "workplace") return workplace.hits;
     const items = merged.filter((hit) => hit.kind === kind);
     return kind === "otherPeople" ? [...items].sort((a, b) => compareContactLabels(a.name, b.name, a.id, b.id)) : items;
   }
@@ -185,6 +190,7 @@ export function OmniSearchDialog({
   }
 
   function sectionLoading(kind: LocalSectionKind): boolean {
+    if (kind === "workplace") return workplace.loading;
     return SECTION_SOURCES[kind].some((source) => Boolean(local.pages[source]?.loading));
   }
 
@@ -260,6 +266,16 @@ export function OmniSearchDialog({
       }
       return;
     }
+    if (hit.kind === "workplace") {
+      close();
+      const target = hit.workplace;
+      if (target?.kind === "message") {
+        router.push({ name: "message", ...here, thread: target.threadId, message: target.messageId });
+      } else if (target?.kind === "app") {
+        router.push({ name: "workplace-app", ...here, app: target.app });
+      }
+      return;
+    }
     close();
     open(hit.thread ?? hit.id, hit.kind === "messages" ? hit.id : undefined);
   };
@@ -302,7 +318,7 @@ export function OmniSearchDialog({
     const values: string[] = [];
     if (!local.stale) {
       for (const kind of visibleSections) {
-        const items = merged.filter((hit) => hit.kind === kind);
+        const items = kind === "workplace" ? workplace.hits : merged.filter((hit) => hit.kind === kind);
         const ordered = kind === "otherPeople" ? [...items].sort((a, b) => compareContactLabels(a.name, b.name, a.id, b.id)) : items;
         const rendered = scope === "all" ? ordered.slice(0, ALL_SCOPE_SECTION_CAP) : ordered;
         for (const hit of rendered) values.push(`${kind}:${hit.id}`);
@@ -314,7 +330,7 @@ export function OmniSearchDialog({
       else if (entry.status === "found") values.push(`wechat:${target}:found`);
     }
     return values;
-  }, [local.stale, visibleSections, merged, scope, wechatTargets, wechat.entries]);
+  }, [local.stale, visibleSections, merged, scope, wechatTargets, wechat.entries, workplace.hits]);
 
   const selection = useOmniCommandSelection({
     queryKey,
@@ -371,7 +387,8 @@ export function OmniSearchDialog({
   };
 
   const hasAnyError = Object.values(local.pages).some((page) => Boolean(page?.error));
-  const needsQueryForScope = !trimmed && (scope === "messages" || scope === "favorites" || scope === "moments" || scope === "otherPeople");
+  const needsQueryForScope =
+    !trimmed && (scope === "messages" || scope === "favorites" || scope === "moments" || scope === "otherPeople" || scope === "workplace");
   const showLocalEmptyAboveWechat =
     visibleSections.length === 0 && !merged.length && !local.anyLoading && !local.pending && !hasAnyError && !needsQueryForScope && wechatTargets.length > 0;
   const showFullEmpty = visibleSections.length === 0 && !merged.length && !local.anyLoading && !local.pending && !hasAnyError && wechatTargets.length === 0;
