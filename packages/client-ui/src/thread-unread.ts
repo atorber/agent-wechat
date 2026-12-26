@@ -161,9 +161,7 @@ export class ThreadUnread {
     this.update();
 
     try {
-      const result = await this.session.client.markUnread(this.account, this.threadId);
-      if (this.stopped) return;
-      await this.session.refreshConversations(this.account).catch(() => {});
+      const result = await this.session.markUnread(this.threadId);
       if (this.stopped) return;
       if (result.remoteSync === "failed" || result.remoteSync === "rejected") {
         this.partialRemoteUnread = true;
