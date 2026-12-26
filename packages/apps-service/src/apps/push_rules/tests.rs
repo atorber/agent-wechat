@@ -1,7 +1,16 @@
 use crate::build_router;
 use crate::{
-    apps::push_rules::store::{decrypt_url, encrypt_url, validate_webhook_url},
-    core::{crypto::MasterCipher, db::DbPool},
+    apps::push_rules::{
+        routes::router_with_policy,
+        store::{decrypt_url, encrypt_url, validate_webhook_url},
+    },
+    core::{
+        app::AppContext,
+        crypto::MasterCipher,
+        db::DbPool,
+        llm::UnconfiguredLlmService,
+        soul::{CORE_SOUL_APP_ID, MIGRATIONS as SOUL_MIGRATIONS},
+    },
 };
 use axum::{
     body::Body,
@@ -9,6 +18,7 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 const CIPHER_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -134,6 +144,24 @@ fn incoming_message(thread_id: &str, body: &str) -> Value {
     })
 }
 
+/// Builds an isolated push-rules router with an enabled test cipher and
+/// loopback allowed only inside unit tests so mock webhooks on `127.0.0.1` work.
+fn test_push_router(db: DbPool) -> axum::Router {
+    use crate::core::app::AppModule;
+    db.apply_migrations(CORE_SOUL_APP_ID, SOUL_MIGRATIONS)
+        .unwrap();
+    let app_mod = super::PushRulesApp;
+    db.apply_migrations(app_mod.id(), app_mod.migrations())
+        .unwrap();
+    let ctx = AppContext {
+        db,
+        data_dir: std::env::temp_dir(),
+        cipher: Arc::new(MasterCipher::from_hex(CIPHER_HEX).unwrap()),
+        llm: Arc::new(UnconfiguredLlmService),
+    };
+    axum::Router::new().nest("/v1/apps/push-rules", router_with_policy(ctx, true))
+}
+
 #[test]
 fn webhook_url_encrypts_and_decrypts_round_trip() {
     let cipher = MasterCipher::from_hex(CIPHER_HEX).unwrap();
@@ -144,22 +172,26 @@ fn webhook_url_encrypts_and_decrypts_round_trip() {
     assert_eq!(decrypt_url(&cipher, &enc).unwrap(), url);
     assert!(!hint.contains("secret-token"));
 
+    // Fail-closed: disabled cipher must never fall back to plaintext storage.
     let disabled = MasterCipher::disabled();
-    let (plain_enc, _) = encrypt_url(&disabled, "https://example.test/hook").unwrap();
-    assert!(plain_enc.starts_with("plain:"));
-    assert_eq!(
-        decrypt_url(&disabled, &plain_enc).unwrap(),
-        "https://example.test/hook"
-    );
+    assert!(encrypt_url(&disabled, "https://example.test/hook").is_err());
+    assert!(decrypt_url(&disabled, "plain:https://example.test/hook").is_err());
 }
 
 #[test]
 fn webhook_url_validation_rejects_unsafe_forms() {
-    assert!(validate_webhook_url("http://127.0.0.1:8080/hook").is_ok());
     assert!(validate_webhook_url("https://open.feishu.cn/open-apis/bot/v2/hook/x").is_ok());
     assert!(validate_webhook_url("ftp://example.test/hook").is_err());
     assert!(validate_webhook_url("https://host/hook#frag").is_err());
     assert!(validate_webhook_url("https://user:pass@host/hook").is_err());
+    assert!(validate_webhook_url("https://example.test/hook\r\ninjected").is_err());
+    assert!(validate_webhook_url("http://127.0.0.1:8080/hook").is_err());
+    assert!(validate_webhook_url("http://localhost:6174/v1/health").is_err());
+    assert!(validate_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(validate_webhook_url("http://10.0.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://192.168.1.1/hook").is_err());
+    assert!(validate_webhook_url("http://[::1]:8080/hook").is_err());
+    assert!(validate_webhook_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
     assert!(validate_webhook_url("not-a-url").is_err());
     assert!(validate_webhook_url("   ").is_err());
 }
@@ -167,7 +199,7 @@ fn webhook_url_validation_rejects_unsafe_forms() {
 #[tokio::test]
 async fn push_rule_crud_never_leaks_the_webhook_url() {
     let db = DbPool::open_in_memory().unwrap();
-    let app = build_router(db, None, None).unwrap();
+    let app = test_push_router(db);
     let secret_url = "https://open.feishu.cn/open-apis/bot/v2/hook/SECRET123456789";
 
     let (status, created) = send(
@@ -234,9 +266,115 @@ async fn push_rule_crud_never_leaks_the_webhook_url() {
 }
 
 #[tokio::test]
-async fn deliver_sends_once_and_records_the_outcome() {
+async fn disabled_cipher_fails_closed_on_create() {
     let db = DbPool::open_in_memory().unwrap();
     let app = build_router(db, None, None).unwrap();
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/push-rules/rules",
+        None,
+        Some(webhook_rule(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/SECRET",
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn failed_webhook_request_never_leaks_secret_url_and_allows_retry() {
+    let db = DbPool::open_in_memory().unwrap();
+    let app = test_push_router(db.clone());
+    // Bind and immediately drop to guarantee connection refused on localhost.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let secret = "SECRET_TOKEN_NEVER_LEAK_XYZ";
+    let dead_url = format!("http://127.0.0.1:{port}/hook/{secret}");
+
+    let (status, created) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/push-rules/rules",
+        None,
+        Some(webhook_rule(&dead_url)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let rule_id = created["rule"]["id"].as_str().unwrap().to_string();
+
+    let (_, test_resp) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/push-rules/test",
+        None,
+        Some(json!({ "serverId": "srv-1", "accountId": "acc-1", "ruleId": rule_id })),
+    )
+    .await;
+    assert_eq!(test_resp["ok"], false);
+    assert!(!test_resp.to_string().contains(secret));
+
+    let (_, deliver_resp) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/push-rules/deliver",
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "messageId": "msg-retry",
+            "message": incoming_message("proj@chatroom", "Urgent retry test")
+        })),
+    )
+    .await;
+    assert_eq!(deliver_resp["matched"], 1);
+    assert_eq!(deliver_resp["sent"], 0);
+    assert_eq!(deliver_resp["failed"], 1);
+
+    let (_, log) = send(
+        &app,
+        Method::GET,
+        "/v1/apps/push-rules/deliveries?serverId=srv-1&accountId=acc-1",
+        None,
+        None,
+    )
+    .await;
+    assert!(!log.to_string().contains(secret));
+    assert_eq!(log["deliveries"][0]["status"], "failed");
+
+    // Failed row is reclaimable when the webhook recovers.
+    let (live_url, mut rx) = spawn_mock_webhook().await;
+    let (_, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/v1/apps/push-rules/rules/{rule_id}?serverId=srv-1&accountId=acc-1"),
+        None,
+        Some(json!({ "webhookUrl": live_url })),
+    )
+    .await;
+    let (_, retried) = send(
+        &app,
+        Method::POST,
+        "/v1/apps/push-rules/deliver",
+        None,
+        Some(json!({
+            "serverId": "srv-1",
+            "accountId": "acc-1",
+            "messageId": "msg-retry",
+            "message": incoming_message("proj@chatroom", "Urgent retry test")
+        })),
+    )
+    .await;
+    assert_eq!(retried["sent"], 1);
+    assert_eq!(retried["failed"], 0);
+    assert!(rx.recv().await.is_some());
+}
+
+#[tokio::test]
+async fn deliver_sends_once_and_records_the_outcome() {
+    let db = DbPool::open_in_memory().unwrap();
+    let app = test_push_router(db);
     let (hook_url, mut requests) = spawn_mock_webhook().await;
 
     let (status, created) = send(
@@ -326,7 +464,7 @@ async fn deliver_sends_once_and_records_the_outcome() {
 #[tokio::test]
 async fn test_card_reports_status_and_latency() {
     let db = DbPool::open_in_memory().unwrap();
-    let app = build_router(db, None, None).unwrap();
+    let app = test_push_router(db);
     let (hook_url, mut requests) = spawn_mock_webhook().await;
 
     let (status, result) = send(
@@ -357,7 +495,7 @@ async fn test_card_reports_status_and_latency() {
 #[tokio::test]
 async fn work_circle_scope_restricts_delivery_to_whitelisted_threads() {
     let db = DbPool::open_in_memory().unwrap();
-    let app = build_router(db.clone(), None, None).unwrap();
+    let app = test_push_router(db.clone());
     db.run(|conn| {
         conn.execute(
             "INSERT INTO work_circle_items (\
@@ -425,7 +563,7 @@ async fn work_circle_scope_restricts_delivery_to_whitelisted_threads() {
 #[tokio::test]
 async fn deliver_ignores_outgoing_and_recalled_messages() {
     let db = DbPool::open_in_memory().unwrap();
-    let app = build_router(db, None, None).unwrap();
+    let app = test_push_router(db);
     let (hook_url, _requests) = spawn_mock_webhook().await;
 
     send(

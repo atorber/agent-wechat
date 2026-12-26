@@ -5,7 +5,7 @@
 //! can drive them without a live hub. [`useReportScheduler`] wires them to one
 //! account every 60 seconds and once after it connects.
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { AppsClient } from "../client.ts";
 import { collectReportDigest, type ReportDigest } from "./report-source.ts";
 import { reportStore } from "./report-store.ts";
@@ -103,12 +103,11 @@ export async function runSchedulerCycle(env: SchedulerEnvironment): Promise<void
 
   const now = env.now();
   const today = localDayString(now);
-  const patch: Partial<ReportSchedule> = {};
 
   if (shouldAutoReport(schedule, now)) {
     const [since, until] = dayRangeMs(today);
     if (await env.collectAndGenerate(today, since, until, threadIds)) {
-      patch.lastAutoDay = today;
+      await env.saveSchedule({ lastAutoDay: today });
     }
   }
 
@@ -117,12 +116,8 @@ export async function runSchedulerCycle(env: SchedulerEnvironment): Promise<void
   if (shouldOfflineCatchup(schedule, now, hasYesterdayReport)) {
     const [since, until] = dayRangeMs(yesterday);
     if (await env.collectAndGenerate(yesterday, since, until, threadIds)) {
-      patch.lastCatchupDay = yesterday;
+      await env.saveSchedule({ lastCatchupDay: yesterday });
     }
-  }
-
-  if (patch.lastAutoDay || patch.lastCatchupDay) {
-    await env.saveSchedule(patch);
   }
 }
 
@@ -161,6 +156,9 @@ export type ReportSchedulerDeps = {
  * The hook is a no-op until the account is connected.
  */
 export function useReportScheduler({ client, serverId, accountId, connection, account, resolveName }: ReportSchedulerDeps): void {
+  const resolveNameRef = useRef(resolveName);
+  resolveNameRef.current = resolveName;
+
   useEffect(() => {
     if (!account) return;
 
@@ -190,12 +188,13 @@ export function useReportScheduler({ client, serverId, accountId, connection, ac
         return res.report != null && (res.report.threadId ?? "") === "";
       },
       async collectAndGenerate(day, since, until, threadIds) {
+        const resolve = (id: string) => resolveNameRef.current(id);
         const digest: ReportDigest = await collectReportDigest(
           connection.session.client,
           account,
           since,
           until,
-          threadIds ? { threadIds, resolveName } : { kind: "all", resolveName },
+          threadIds ? { threadIds, resolveName: resolve } : { kind: "all", resolveName: resolve },
         );
         if (digest.messages.length === 0) return false;
         await reportStore.generate(client, { ...scope, threadId: "" }, day, digest, timezone);
@@ -204,13 +203,17 @@ export function useReportScheduler({ client, serverId, accountId, connection, ac
     };
 
     let cancelled = false;
+    let running = false;
     let timer: number | undefined;
     const check = async () => {
-      if (cancelled) return;
+      if (cancelled || running) return;
+      running = true;
       try {
         await runSchedulerCycle(env);
       } catch {
         // Silently skip transient failures; the next tick retries.
+      } finally {
+        running = false;
       }
     };
 
@@ -220,5 +223,5 @@ export function useReportScheduler({ client, serverId, accountId, connection, ac
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [client, serverId, accountId, connection, account, resolveName]);
+  }, [client, serverId, accountId, connection, account]);
 }

@@ -3,9 +3,10 @@
 use super::{
     matcher::{rule_matches, MessageFacts},
     store::{
-        already_delivered, create_rule, decrypt_url, delete_rule, get_rule, in_work_circle,
-        list_deliveries, list_rules, record_delivery, update_rule, validate_webhook_url,
-        DeliveryTarget, DeliveryView, NewRule, RulePatch, RuleView,
+        claim_delivery, create_rule_with_policy, decrypt_url, delete_rule, finish_delivery,
+        get_rule, in_work_circle, list_deliveries, list_rules, update_rule_with_policy,
+        validate_webhook_url_with_policy, DeliveryTarget, DeliveryView, NewRule, RulePatch,
+        RuleView,
     },
     templates::{build_card, CardContext},
     TargetKind,
@@ -27,6 +28,7 @@ use std::time::Instant;
 pub struct PushRulesState {
     pub ctx: AppContext,
     pub http: reqwest::Client,
+    pub allow_loopback: bool,
 }
 
 pub const DELIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -114,6 +116,10 @@ struct DeliverResponse {
 }
 
 pub fn router(ctx: AppContext) -> Router {
+    router_with_policy(ctx, false)
+}
+
+pub(super) fn router_with_policy(ctx: AppContext, allow_loopback: bool) -> Router {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(DELIVER_TIMEOUT)
@@ -128,7 +134,11 @@ pub fn router(ctx: AppContext) -> Router {
         .route("/test", post(handle_test_rule))
         .route("/deliver", post(handle_deliver))
         .route("/deliveries", get(handle_list_deliveries))
-        .with_state(PushRulesState { ctx, http })
+        .with_state(PushRulesState {
+            ctx,
+            http,
+            allow_loopback,
+        })
 }
 
 async fn handle_list_rules(
@@ -145,7 +155,9 @@ async fn handle_create_rule(
     State(state): State<PushRulesState>,
     Json(body): Json<NewRule>,
 ) -> Result<(StatusCode, Json<RuleResponse>), ApiError> {
-    let record = create_rule(&state.ctx.db, &state.ctx.cipher, body).await?;
+    let record =
+        create_rule_with_policy(&state.ctx.db, &state.ctx.cipher, body, state.allow_loopback)
+            .await?;
     Ok((
         StatusCode::CREATED,
         Json(RuleResponse {
@@ -161,13 +173,14 @@ async fn handle_update_rule(
     Json(body): Json<RulePatch>,
 ) -> Result<Json<RuleResponse>, ApiError> {
     let (server_id, account_id) = require_scope(query.server_id, query.account_id)?;
-    let record = update_rule(
+    let record = update_rule_with_policy(
         &state.ctx.db,
         &state.ctx.cipher,
         &server_id,
         &account_id,
         &id,
         body,
+        state.allow_loopback,
     )
     .await?;
     match record {
@@ -224,11 +237,12 @@ async fn handle_test_rule(
                 }));
             };
             let url = decrypt_url(&state.ctx.cipher, &rule.webhook_url_enc)?;
+            let url = validate_webhook_url_with_policy(&url, state.allow_loopback)?;
             (rule.name, rule.target_kind, url)
         }
         None => {
             let url = match body.webhook_url {
-                Some(raw) => validate_webhook_url(&raw)?,
+                Some(raw) => validate_webhook_url_with_policy(&raw, state.allow_loopback)?,
                 None => return Err(ApiError::bad_request("webhookUrl is required")),
             };
             let rule_name = body
@@ -273,7 +287,7 @@ async fn handle_test_rule(
             ok: false,
             http_status: None,
             latency_ms,
-            message: format!("Webhook request failed: {error}"),
+            message: format!("Webhook request failed: {}", error.without_url()),
         })),
     }
 }
@@ -296,7 +310,7 @@ async fn handle_deliver(
     }
 
     let facts = MessageFacts::from_message(&body.message);
-    if facts.is_outgoing || facts.is_recalled || facts.thread_id.is_empty() {
+    if !facts.is_incoming || facts.is_system || facts.is_recalled || facts.thread_id.is_empty() {
         return Ok(Json(DeliverResponse {
             matched: 0,
             sent: 0,
@@ -323,17 +337,19 @@ async fn handle_deliver(
             rule.id.clone(),
             message_id.clone(),
         );
-        if already_delivered(&state.ctx.db, &target).await? {
+        if !claim_delivery(&state.ctx.db, &target).await? {
             continue;
         }
-        let Ok(url) = decrypt_url(&state.ctx.cipher, &rule.webhook_url_enc) else {
+        let Ok(url) = decrypt_url(&state.ctx.cipher, &rule.webhook_url_enc)
+            .and_then(|raw| validate_webhook_url_with_policy(&raw, state.allow_loopback))
+        else {
             failed += 1;
-            record_delivery(
+            finish_delivery(
                 &state.ctx.db,
                 target,
                 "failed",
                 None,
-                Some("cannot decrypt webhook URL".to_string()),
+                Some("cannot decrypt or validate webhook URL".to_string()),
             )
             .await?;
             continue;
@@ -350,11 +366,11 @@ async fn handle_deliver(
                 let status = response.status().as_u16();
                 if response.status().is_success() {
                     sent += 1;
-                    record_delivery(&state.ctx.db, target, "sent", Some(status as i64), None)
+                    finish_delivery(&state.ctx.db, target, "sent", Some(status as i64), None)
                         .await?;
                 } else {
                     failed += 1;
-                    record_delivery(
+                    finish_delivery(
                         &state.ctx.db,
                         target,
                         "failed",
@@ -366,12 +382,12 @@ async fn handle_deliver(
             }
             Err(error) => {
                 failed += 1;
-                record_delivery(
+                finish_delivery(
                     &state.ctx.db,
                     target,
                     "failed",
                     None,
-                    Some(error.to_string()),
+                    Some(error.without_url().to_string()),
                 )
                 .await?;
             }

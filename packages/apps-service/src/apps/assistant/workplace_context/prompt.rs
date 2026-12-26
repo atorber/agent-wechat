@@ -247,12 +247,17 @@ fn format_reports(reports: &[ReportEntry]) -> Vec<String> {
     lines
 }
 
+fn neutralize_tags(knowledge: &str) -> String {
+    knowledge.replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn assemble(knowledge: &str) -> String {
-    let mut out = String::with_capacity(knowledge.len() + OPEN_TAG.len() + CLOSE_TAG.len() + 2);
+    let escaped = neutralize_tags(knowledge);
+    let mut out = String::with_capacity(escaped.len() + OPEN_TAG.len() + CLOSE_TAG.len() + 2);
     out.push_str(OPEN_TAG);
     out.push('\n');
-    out.push_str(knowledge);
-    if !knowledge.ends_with('\n') {
+    out.push_str(&escaped);
+    if !escaped.ends_with('\n') {
         out.push('\n');
     }
     out.push_str(CLOSE_TAG);

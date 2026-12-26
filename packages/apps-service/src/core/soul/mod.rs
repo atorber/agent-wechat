@@ -362,6 +362,12 @@ fn format_member_line(member: &ResolvedMemberPersona) -> Option<String> {
     Some(format!("{label}: {}", parts.join("; ")))
 }
 
+/// Neutralizes XML-like angle brackets inside untrusted context text so a
+/// third-party display name or note cannot close `<soul_context>`.
+fn escape_context_tags(raw: &str) -> String {
+    raw.replace('<', "&lt;").replace('>', "&gt;")
+}
+
 /// Formats one conversation's Work Circle & Soul context as a concise prompt block,
 /// or returns `None` when no context has been saved.
 pub fn format_thread_soul_prompt(bundle: &ThreadSoulBundle) -> Option<String> {
@@ -369,10 +375,8 @@ pub fn format_thread_soul_prompt(bundle: &ThreadSoulBundle) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    Some(format!(
-        "<soul_context>\n{}\n</soul_context>",
-        lines.join("\n")
-    ))
+    let body = escape_context_tags(&lines.join("\n"));
+    Some(format!("<soul_context>\n{body}\n</soul_context>"))
 }
 
 /// Formats Soul context blocks across multiple conversations (deduped, capped at 50)

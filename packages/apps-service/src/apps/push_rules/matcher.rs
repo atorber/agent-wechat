@@ -13,13 +13,17 @@ use serde_json::Value;
 /// message. Named constants keep the wire numbers out of comparison code.
 const APP_SUBTYPE_LINK: i64 = 5;
 const APP_SUBTYPE_FILE: i64 = 6;
+/// WeChat system notice message types excluded from push-rule matching.
+const MSG_TYPE_SYSTEM: i64 = 10000;
+const MSG_TYPE_SYSMSG: i64 = 10002;
 
 /// The facts a rule can match against, extracted once per incoming message.
 #[derive(Clone, Debug, Default)]
 pub struct MessageFacts {
     pub thread_id: String,
     pub body: String,
-    pub is_outgoing: bool,
+    pub is_incoming: bool,
+    pub is_system: bool,
     pub is_recalled: bool,
     pub mentions_me: bool,
     pub has_file: bool,
@@ -30,7 +34,9 @@ impl MessageFacts {
     pub fn from_message(message: &Value) -> Self {
         let thread_id = as_text(message, "threadId");
         let body = as_text(message, "body");
-        let is_outgoing = message.get("direction").and_then(Value::as_str) == Some("outgoing");
+        let is_incoming = message.get("direction").and_then(Value::as_str) == Some("incoming");
+        let msg_type = message.get("type").and_then(Value::as_i64);
+        let is_system = matches!(msg_type, Some(MSG_TYPE_SYSTEM | MSG_TYPE_SYSMSG));
         let is_recalled = message.get("recall").is_some_and(Value::is_object)
             || message
                 .get("recalledAt")
@@ -52,7 +58,8 @@ impl MessageFacts {
         Self {
             thread_id,
             body,
-            is_outgoing,
+            is_incoming,
+            is_system,
             is_recalled,
             mentions_me,
             has_file,
@@ -102,7 +109,12 @@ pub fn triggers_match(rule: &RuleRecord, facts: &MessageFacts) -> bool {
 /// Full match decision for one enabled rule against one incoming message.
 /// Outgoing, recalled or thread-less messages never match.
 pub fn rule_matches(rule: &RuleRecord, facts: &MessageFacts, in_work_circle: bool) -> bool {
-    if !rule.enabled || facts.is_outgoing || facts.is_recalled || facts.thread_id.is_empty() {
+    if !rule.enabled
+        || !facts.is_incoming
+        || facts.is_system
+        || facts.is_recalled
+        || facts.thread_id.is_empty()
+    {
         return false;
     }
     scope_allows(rule, facts, in_work_circle) && triggers_match(rule, facts)
@@ -151,9 +163,18 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_and_recalled_never_match() {
+    fn outgoing_system_and_recalled_never_match() {
         let mut facts = incoming(serde_json::json!({"direction": "outgoing"}));
-        assert!(facts.is_outgoing);
+        assert!(!facts.is_incoming);
+        assert!(!rule_matches(&rule(), &facts, true));
+
+        facts = incoming(serde_json::json!({"direction": null, "type": 10000}));
+        assert!(!facts.is_incoming);
+        assert!(facts.is_system);
+        assert!(!rule_matches(&rule(), &facts, true));
+
+        facts = incoming(serde_json::json!({"type": 10002}));
+        assert!(facts.is_system);
         assert!(!rule_matches(&rule(), &facts, true));
 
         facts = incoming(serde_json::json!({"recall": {"by": "x"}}));

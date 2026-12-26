@@ -1,9 +1,9 @@
 //! Persistence for push rules and their delivery receipts in `apps.db`.
 //!
-//! Webhook URLs are stored encrypted (`v1:...`) when a master cipher is loaded,
-//! or with an explicit `plain:` prefix when encryption is disabled (local dev
-//! and tests). Nothing here ever returns the stored URL intact: list views only
-//! carry the masked `webhook_url_hint`.
+//! Webhook URLs are stored encrypted (`v1:...`) using the runtime
+//! `MasterCipher` (fail-closed when encryption is disabled). Nothing here ever
+//! returns the stored URL intact: list views only carry the masked
+//! `webhook_url_hint`.
 
 use super::{ScopeMode, TargetKind};
 use crate::core::{
@@ -11,13 +11,14 @@ use crate::core::{
     db::DbPool,
     error::ApiError,
 };
-use rusqlite::{params, Connection, Row};
+use reqwest::Url;
+use rusqlite::{params, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-const PLAIN_PREFIX: &str = "plain:";
 const MAX_WEBHOOK_URL_CHARS: usize = 2048;
 
 pub fn now_millis() -> i64 {
@@ -137,56 +138,115 @@ pub struct RulePatch {
 
 /// Validates and normalizes a webhook URL: `http`/`https`, no fragment, and no
 /// embedded credentials. Standard bot-hook URLs (Feishu/DingTalk/WeCom) pass.
+fn is_blocked_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
+    if ip.is_loopback() {
+        return !allow_loopback;
+    }
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(mapped, allow_loopback);
+    }
+    if ip.is_loopback() {
+        return !allow_loopback;
+    }
+    let segments = ip.segments();
+    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+    is_unique_local || is_link_local || ip.is_unspecified() || ip.is_multicast()
+}
+
+fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6, allow_loopback),
+    }
+}
+
+/// Validates a webhook URL using strict URL parsing and SSRF host/IP checks.
+#[cfg(test)]
 pub fn validate_webhook_url(raw: &str) -> Result<String, ApiError> {
-    let url = raw.trim();
-    if url.is_empty() {
+    validate_webhook_url_with_policy(raw, false)
+}
+
+/// Validates a webhook URL with an explicit loopback override for local tests.
+pub(super) fn validate_webhook_url_with_policy(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(ApiError::bad_request("webhookUrl is required"));
     }
-    if url.chars().count() > MAX_WEBHOOK_URL_CHARS {
+    if trimmed.chars().count() > MAX_WEBHOOK_URL_CHARS {
         return Err(ApiError::bad_request("webhookUrl exceeds 2048 characters"));
     }
-    if !url.to_ascii_lowercase().starts_with("http://")
-        && !url.to_ascii_lowercase().starts_with("https://")
-    {
-        return Err(ApiError::bad_request("webhookUrl must use http or https"));
+    if trimmed.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "webhookUrl must not contain control characters",
+        ));
     }
-    if url.contains('#') {
+    let parsed =
+        Url::parse(trimmed).map_err(|_| ApiError::bad_request("webhookUrl is not a valid URL"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err(ApiError::bad_request("webhookUrl must use http or https")),
+    }
+    if parsed.fragment().is_some() {
         return Err(ApiError::bad_request(
             "webhookUrl must not contain a fragment",
         ));
     }
-    let scheme_end = url.find("://").unwrap_or(0) + 3;
-    let authority = url[scheme_end..]
-        .split(['/', '?'])
-        .next()
-        .unwrap_or_default();
-    if authority.is_empty() {
-        return Err(ApiError::bad_request("webhookUrl is missing a host"));
-    }
-    if authority.contains('@') {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ApiError::bad_request(
             "webhookUrl must not embed credentials",
         ));
     }
-    Ok(url.to_string())
+    let Some(host) = parsed.host_str() else {
+        return Err(ApiError::bad_request("webhookUrl is missing a host"));
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        if !allow_loopback {
+            return Err(ApiError::bad_request(
+                "webhookUrl must not target a loopback host",
+            ));
+        }
+    } else if host_lower == "metadata.google.internal" {
+        return Err(ApiError::bad_request(
+            "webhookUrl must not target a metadata host",
+        ));
+    }
+    let ip_candidate = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        if is_blocked_ip(ip, allow_loopback) {
+            return Err(ApiError::bad_request(
+                "webhookUrl must not target a private, link-local, or loopback IP",
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
-/// Encrypts a webhook URL (or stores it with a `plain:` prefix when cipher is
-/// disabled) and derives the masked hint.
+/// Encrypts a webhook URL using `cipher` (fail-closed when disabled) and
+/// derives the masked hint.
 pub fn encrypt_url(cipher: &MasterCipher, url: &str) -> Result<(String, String), ApiError> {
     let hint = mask_secret(url);
-    if cipher.is_enabled() {
-        Ok((cipher.encrypt(url)?, hint))
-    } else {
-        Ok((format!("{PLAIN_PREFIX}{url}"), hint))
-    }
+    Ok((cipher.encrypt(url)?, hint))
 }
 
-/// Recovers a stored webhook URL from its `v1:` envelope or `plain:` prefix.
+/// Recovers a stored webhook URL from its `v1:` envelope.
 pub fn decrypt_url(cipher: &MasterCipher, encoded: &str) -> Result<String, ApiError> {
-    if let Some(rest) = encoded.strip_prefix(PLAIN_PREFIX) {
-        return Ok(rest.to_string());
-    }
     cipher.decrypt(encoded)
 }
 
@@ -282,11 +342,13 @@ pub async fn get_rule(
     .await
 }
 
-/// Stores one new rule, encrypting its webhook URL with `cipher`.
-pub async fn create_rule(
+/// Stores one new rule, encrypting its webhook URL with `cipher` and checking
+/// SSRF policy (loopback disabled in production).
+pub async fn create_rule_with_policy(
     db: &DbPool,
     cipher: &MasterCipher,
     input: NewRule,
+    allow_loopback: bool,
 ) -> Result<RuleRecord, ApiError> {
     let server_id = input.server_id.trim().to_string();
     let account_id = input.account_id.trim().to_string();
@@ -297,7 +359,7 @@ pub async fn create_rule(
     if name.is_empty() {
         return Err(ApiError::bad_request("name is required"));
     }
-    let url = validate_webhook_url(&input.webhook_url)?;
+    let url = validate_webhook_url_with_policy(&input.webhook_url, allow_loopback)?;
     let (enc, hint) = encrypt_url(cipher, &url)?;
     let now = now_millis();
     let record = RuleRecord {
@@ -351,13 +413,14 @@ pub async fn create_rule(
 }
 
 /// Applies a patch to one rule, re-encrypting its URL when one is provided.
-pub async fn update_rule(
+pub async fn update_rule_with_policy(
     db: &DbPool,
     cipher: &MasterCipher,
     server_id: &str,
     account_id: &str,
     id: &str,
     patch: RulePatch,
+    allow_loopback: bool,
 ) -> Result<Option<RuleRecord>, ApiError> {
     let Some(mut record) = get_rule(db, server_id, account_id, id).await? else {
         return Ok(None);
@@ -394,7 +457,7 @@ pub async fn update_rule(
         record.target_kind = target;
     }
     if let Some(url) = patch.webhook_url {
-        let url = validate_webhook_url(&url)?;
+        let url = validate_webhook_url_with_policy(&url, allow_loopback)?;
         let (enc, hint) = encrypt_url(cipher, &url)?;
         record.webhook_url_enc = enc;
         record.webhook_url_hint = hint;
@@ -512,54 +575,52 @@ impl DeliveryTarget {
 
 /// Whether a delivery for the target identity is already recorded, sent or
 /// failed.
-pub async fn already_delivered(db: &DbPool, target: &DeliveryTarget) -> Result<bool, ApiError> {
+/// Atomically reserves a delivery row for `(server_id, account_id, rule_id,
+/// message_id)` so concurrent requests never send the same card twice.
+///
+/// Inserts a `pending` row when absent, or re-claims an earlier `failed` row
+/// so transient errors can be retried. Returns `true` only when this caller
+/// owns the delivery attempt.
+pub async fn claim_delivery(db: &DbPool, target: &DeliveryTarget) -> Result<bool, ApiError> {
     let target = target.clone();
     db.run(move |conn| {
-        let found = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM push_deliveries \
-             WHERE server_id = ?1 AND account_id = ?2 AND rule_id = ?3 AND message_id = ?4)",
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO push_deliveries (\
+               id, server_id, account_id, rule_id, message_id, status, http_status, \
+               error_message, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, NULL, ?6)",
+            params![
+                Uuid::new_v4().to_string(),
+                target.server_id,
+                target.account_id,
+                target.rule_id,
+                target.message_id,
+                now_millis(),
+            ],
+        )?;
+        if inserted > 0 {
+            return Ok(true);
+        }
+        let reclaimed = conn.execute(
+            "UPDATE push_deliveries \
+             SET status = 'pending', http_status = NULL, error_message = NULL \
+             WHERE server_id = ?1 AND account_id = ?2 AND rule_id = ?3 \
+               AND message_id = ?4 AND status = 'failed'",
             params![
                 target.server_id,
                 target.account_id,
                 target.rule_id,
-                target.message_id
+                target.message_id,
             ],
-            |row| row.get::<_, i64>(0),
         )?;
-        Ok(found != 0)
+        Ok(reclaimed > 0)
     })
     .await
 }
 
-fn record_delivery_row(
-    conn: &Connection,
-    target: &DeliveryTarget,
-    status: &str,
-    http_status: Option<i64>,
-    error_message: Option<String>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO push_deliveries (\
-           id, server_id, account_id, rule_id, message_id, status, http_status, \
-           error_message, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            Uuid::new_v4().to_string(),
-            target.server_id,
-            target.account_id,
-            target.rule_id,
-            target.message_id,
-            status,
-            http_status,
-            error_message,
-            now_millis(),
-        ],
-    )?;
-    Ok(())
-}
-
-/// Records a delivery outcome (sent or failed) for one rule and message.
-pub async fn record_delivery(
+/// Updates a previously claimed delivery row with its final outcome (`sent` or
+/// `failed`).
+pub async fn finish_delivery(
     db: &DbPool,
     target: DeliveryTarget,
     status: &'static str,
@@ -567,7 +628,20 @@ pub async fn record_delivery(
     error_message: Option<String>,
 ) -> Result<(), ApiError> {
     db.run(move |conn| {
-        record_delivery_row(conn, &target, status, http_status, error_message)?;
+        conn.execute(
+            "UPDATE push_deliveries \
+             SET status = ?1, http_status = ?2, error_message = ?3 \
+             WHERE server_id = ?4 AND account_id = ?5 AND rule_id = ?6 AND message_id = ?7",
+            params![
+                status,
+                http_status,
+                error_message,
+                target.server_id,
+                target.account_id,
+                target.rule_id,
+                target.message_id,
+            ],
+        )?;
         Ok(())
     })
     .await
