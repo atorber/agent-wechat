@@ -42,10 +42,14 @@ import { canReply } from "./reply.ts";
 import { buildQuoteSendReference, resolveRestoredPartialSelection, type ReplyDraft } from "./selection-quote.ts";
 import { DownloadMessagesDialog } from "./download-messages.tsx";
 import { ForwardMessagesDialog } from "./forward-messages.tsx";
+import { BatchRecallDialog } from "./batch-recall.tsx";
+import { ReminderProvider, SetReminderDialog, useReminderWorkflow } from "./message-reminders.tsx";
 import { useMessageSelection } from "./message-selection.ts";
 import { FavoritesSidebar } from "./favorites/favorites-sidebar.tsx";
 import { parseFavoriteRouteId } from "./favorites/favorites-helpers.ts";
 import { useFavorites } from "./favorites/use-favorites.ts";
+import { OfficialAccountsSidebar } from "./official-accounts/official-accounts-sidebar.tsx";
+import { useOfficialAccounts } from "./official-accounts/use-official-accounts.ts";
 import { MomentComposerProvider } from "./moments/moment-composer-context.tsx";
 import { useMomentFeedStatus } from "./moments/use-moment-feed-status.ts";
 import { useMomentNotices } from "./moments/use-moment-notices.ts";
@@ -55,6 +59,9 @@ import "./style.css";
 import "./primitives/spinner.css";
 import "./onboarding.css";
 import "./client.css";
+import "./message-reading.css";
+import "./message-reminders.css";
+import "./batch-recall.css";
 import "./chat-font-size.css";
 import "./thread-folding.css";
 import "./calls/calls.css";
@@ -111,11 +118,13 @@ function homeRoute(connection: Connection, accounts: Account[]): Exclude<Route, 
         ? "contacts"
         : section === "favorites"
           ? "favorites"
-          : section === "moments"
-            ? "moments"
-            : section === "workplace"
-              ? "workplace"
-              : "chats";
+          : section === "official-accounts"
+            ? "official-accounts"
+            : section === "moments"
+              ? "moments"
+              : section === "workplace"
+                ? "workplace"
+                : "chats";
   return { name, server, account: returning.id };
 }
 function App() {
@@ -623,24 +632,27 @@ function Chats({
   const lastView = useRef<ViewRoute>({ name: "chats", ...here });
   if (isViewRoute(route)) lastView.current = route;
   const view = isViewRoute(route) ? route : lastView.current;
-  const section: "chats" | "contacts" | "favorites" | "moments" | "workplace" | "me" =
+  const section: "chats" | "contacts" | "favorites" | "workplace" | "official-accounts" | "moments" | "me" =
     view.name === "me"
       ? "me"
       : view.name === "workplace" || view.name === "workplace-app"
         ? "workplace"
-        : view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
-          ? "moments"
-          : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
-            ? "contacts"
-            : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
-              ? "favorites"
-              : "chats";
+        : view.name === "official-accounts" || view.name === "official-account"
+          ? "official-accounts"
+          : view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
+            ? "moments"
+            : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
+              ? "contacts"
+              : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
+                ? "favorites"
+                : "chats";
   const callSplitActive =
     callStageOpen &&
     callSplitChat &&
     view.name !== "friend-requests" &&
     view.name !== "contact-labels" &&
     section !== "favorites" &&
+    section !== "official-accounts" &&
     section !== "moments" &&
     section !== "workplace" &&
     section !== "me";
@@ -652,6 +664,19 @@ function Chats({
     account: state.account,
     active: section === "favorites",
     selectedId: selectedFavoriteId,
+  });
+  const selectedOfficialAccountId = view.name === "official-account" ? view.officialAccount : null;
+  const [mobileOfficialFeedOpen, setMobileOfficialFeedOpen] = useState(false);
+  useEffect(() => {
+    if (section !== "official-accounts" || view.name === "official-account") {
+      setMobileOfficialFeedOpen(false);
+    }
+  }, [section, view.name]);
+  const officialAccounts = useOfficialAccounts({
+    connection,
+    account: state.account,
+    active: section === "official-accounts",
+    selectedId: selectedOfficialAccountId,
   });
   const momentNotices = useMomentNotices(connection, state.account);
   const momentFeedStatus = useMomentFeedStatus(connection, state.account);
@@ -671,6 +696,8 @@ function Chats({
     view.name === "contact-labels" ||
     view.name === "favorite" ||
     view.name === "favorite-new" ||
+    view.name === "official-account" ||
+    (view.name === "official-accounts" && mobileOfficialFeedOpen) ||
     section === "moments" ||
     section === "workplace" ||
     section === "me";
@@ -884,6 +911,7 @@ function Chats({
   const active = account?.authenticated !== false && !leftGroup;
   const forwardEnabled = active && state.capabilities.messageForward === true;
   const downloadEnabled = state.capabilities.messageDownload === true;
+  const recallEnabled = active;
   const msgSelection = useMessageSelection({
     connection,
     account: state.account,
@@ -891,6 +919,18 @@ function Chats({
     messages: state.messages,
     forwardEnabled,
     downloadEnabled,
+    recallEnabled,
+  });
+  const reminders = useReminderWorkflow({
+    connection,
+    session,
+    accountId: state.account,
+    connected: account?.authenticated !== false && state.connected && !state.reconnecting && !state.signInRequired,
+    route,
+    here,
+    select: (id) => select(id, "push", false),
+    onMessageNotFound: (threadId) => fallBack(t("messageReminders.messageNotFound"), chatRoute(threadId)),
+    onMessageTooFarBack: (threadId) => fallBack(t("messageReminders.messageTooFarBack"), chatRoute(threadId)),
   });
   const supportHardInterrupt =
     !state.connected ||
@@ -913,6 +953,9 @@ function Chats({
     requestSelection !== null ||
     accountMenu ||
     groupCallPicker !== null ||
+    reminders.popoverOpen ||
+    reminders.dialogMessage !== null ||
+    msgSelection.batchRecallDialog !== null ||
     view.name === "media" ||
     view.name === "favorite-new";
   const supportPrompt = useSupportPrompt({
@@ -1024,6 +1067,7 @@ function Chats({
         view.name === "friend-requests" ||
         view.name === "contact-labels" ||
         section === "favorites" ||
+        section === "official-accounts" ||
         section === "moments" ||
         section === "workplace" ||
         section === "me"
@@ -1069,6 +1113,25 @@ function Chats({
           localHubStatus={localHubStatus}
           setFocusTroubleshoot={setFocusTroubleshoot}
         />
+      ) : section === "official-accounts" ? (
+        <OfficialAccountsSidebar
+          connection={connection}
+          state={state}
+          account={account}
+          simulator={simulator}
+          here={here}
+          selectedId={selectedOfficialAccountId}
+          officialAccounts={officialAccounts}
+          onOpenFeed={() => {
+            setMobileOfficialFeedOpen(true);
+            if (route.name !== "official-accounts") {
+              router.push({ name: "official-accounts", ...here });
+            }
+          }}
+          localHubBanner={localHubBanner}
+          localHubStatus={localHubStatus}
+          setFocusTroubleshoot={setFocusTroubleshoot}
+        />
       ) : section !== "moments" && section !== "workplace" && section !== "me" ? (
         <ChatsSidebar
           connection={connection}
@@ -1101,6 +1164,9 @@ function Chats({
           localHubBanner={localHubBanner}
           localHubStatus={localHubStatus}
           setFocusTroubleshoot={setFocusTroubleshoot}
+          remindersOpen={reminders.popoverOpen}
+          setRemindersOpen={reminders.setPopoverOpen}
+          onSelectReminder={reminders.jumpToReminder}
         />
       ) : null}
       {callController && state.account && ownedCall && callStageOpen && (
@@ -1129,95 +1195,101 @@ function Chats({
           callSplitDragRef={callSplitDragRef}
         />
       )}
-      <MomentComposerProvider connection={connection} accountId={state.account} account={account} contacts={state.contacts} here={here}>
-        <ShellWorkspace
-          connection={connection}
-          session={session}
-          state={state}
-          account={account}
-          simulator={simulator}
-          here={here}
-          listRoute={listRoute}
-          chatRoute={chatRoute}
-          route={route}
-          view={view}
-          details={details}
-          routeThread={routeThread}
-          selectedThread={selectedThread}
-          selectedName={selectedName}
-          name={name}
-          select={select}
-          active={active}
-          leftGroup={leftGroup}
-          localHubBanner={localHubBanner}
-          setFocusTroubleshoot={setFocusTroubleshoot}
-          shownNotice={shownNotice}
-          dismissNotice={dismissNotice}
-          fallBack={fallBack}
-          switchAccount={switchAccount}
-          requests={requests}
-          setRequestSelection={setRequestSelection}
-          favorites={favorites}
-          momentNotices={momentNotices}
-          momentFeedStatus={momentFeedStatus}
-          momentsFeedReloadToken={momentsFeedReloadToken}
-          contactLabels={contactLabels}
-          callController={callController}
-          callSplitActive={callSplitActive}
-          closeCallSplitChat={closeCallSplitChat}
-          setGroupCallPicker={setGroupCallPicker}
-          find={find}
-          setFind={setFind}
-          inChat={inChat}
-          setInChat={setInChat}
-          simBody={simBody}
-          setSimBody={setSimBody}
-          simStatus={simStatus}
-          setSimStatus={setSimStatus}
-          forwardEnabled={forwardEnabled}
-          downloadEnabled={downloadEnabled}
-          msgSelection={msgSelection}
-          composerInput={composerInput}
-          messageInput={messageInput}
-          mentionInput={mentionInput}
-          composing={composing}
-          focusMessage={focusMessage}
-          draftKey={draftKey}
-          draft={draft}
-          changeDraft={changeDraft}
-          send={send}
-          acknowledgeComposer={acknowledgeComposer}
-          stickerDraft={stickerDraft}
-          putSticker={putSticker}
-          contactCardDraft={contactCardDraft}
-          putContactCard={putContactCard}
-          reply={reply}
-          replyInvalid={replyInvalid}
-          setReplyDrafts={setReplyDrafts}
-          pendingQuote={pendingQuote}
-          quoteRestoring={quoteRestoring}
-          setQuoteRestoring={setQuoteRestoring}
-          clearReply={clearReply}
-          attachments={attachments}
-          attachmentSendError={attachmentSendError}
-          inlineEditor={inlineEditor}
-          inlineCapable={inlineCapable}
-          draftMentions={draftMentions}
-          allowAllMention={allowAllMention}
-          allMentionBlocked={allMentionBlocked}
-          mentionOpen={mentionOpen}
-          setMentionOpen={setMentionOpen}
-          mentionProblems={mentionProblems}
-          setMentionProblems={setMentionProblems}
-          openContactCard={openContactCard}
-          openMessageSenderCard={openMessageSenderCard}
-          sidePanelApp={sidePanelApp}
-          sidePanelExpanded={sidePanelExpanded}
-          onSelectSidePanelApp={(appId) => setSidePanelApp(appId)}
-          onToggleSidePanelExpand={() => setSidePanelExpanded((expanded) => !expanded)}
-          onCloseSidePanel={() => setSidePanelApp(null)}
-        />
-      </MomentComposerProvider>
+      <ReminderProvider value={reminders.actions}>
+        <MomentComposerProvider connection={connection} accountId={state.account} account={account} contacts={state.contacts} here={here}>
+          <ShellWorkspace
+            connection={connection}
+            session={session}
+            state={state}
+            account={account}
+            simulator={simulator}
+            here={here}
+            listRoute={listRoute}
+            chatRoute={chatRoute}
+            route={route}
+            view={view}
+            details={details}
+            routeThread={routeThread}
+            selectedThread={selectedThread}
+            selectedName={selectedName}
+            name={name}
+            select={select}
+            active={active}
+            leftGroup={leftGroup}
+            localHubBanner={localHubBanner}
+            setFocusTroubleshoot={setFocusTroubleshoot}
+            shownNotice={shownNotice}
+            dismissNotice={dismissNotice}
+            fallBack={fallBack}
+            switchAccount={switchAccount}
+            requests={requests}
+            setRequestSelection={setRequestSelection}
+            favorites={favorites}
+            officialAccounts={officialAccounts}
+            mobileOfficialFeedOpen={mobileOfficialFeedOpen}
+            onCloseMobileOfficialFeed={() => setMobileOfficialFeedOpen(false)}
+            momentNotices={momentNotices}
+            momentFeedStatus={momentFeedStatus}
+            momentsFeedReloadToken={momentsFeedReloadToken}
+            contactLabels={contactLabels}
+            callController={callController}
+            callSplitActive={callSplitActive}
+            closeCallSplitChat={closeCallSplitChat}
+            setGroupCallPicker={setGroupCallPicker}
+            find={find}
+            setFind={setFind}
+            inChat={inChat}
+            setInChat={setInChat}
+            simBody={simBody}
+            setSimBody={setSimBody}
+            simStatus={simStatus}
+            setSimStatus={setSimStatus}
+            forwardEnabled={forwardEnabled}
+            downloadEnabled={downloadEnabled}
+            recallEnabled={recallEnabled}
+            msgSelection={msgSelection}
+            composerInput={composerInput}
+            messageInput={messageInput}
+            mentionInput={mentionInput}
+            composing={composing}
+            focusMessage={focusMessage}
+            draftKey={draftKey}
+            draft={draft}
+            changeDraft={changeDraft}
+            send={send}
+            acknowledgeComposer={acknowledgeComposer}
+            stickerDraft={stickerDraft}
+            putSticker={putSticker}
+            contactCardDraft={contactCardDraft}
+            putContactCard={putContactCard}
+            reply={reply}
+            replyInvalid={replyInvalid}
+            setReplyDrafts={setReplyDrafts}
+            pendingQuote={pendingQuote}
+            quoteRestoring={quoteRestoring}
+            setQuoteRestoring={setQuoteRestoring}
+            clearReply={clearReply}
+            attachments={attachments}
+            attachmentSendError={attachmentSendError}
+            inlineEditor={inlineEditor}
+            inlineCapable={inlineCapable}
+            draftMentions={draftMentions}
+            allowAllMention={allowAllMention}
+            allMentionBlocked={allMentionBlocked}
+            mentionOpen={mentionOpen}
+            setMentionOpen={setMentionOpen}
+            mentionProblems={mentionProblems}
+            setMentionProblems={setMentionProblems}
+            openContactCard={openContactCard}
+            openMessageSenderCard={openMessageSenderCard}
+            sidePanelApp={sidePanelApp}
+            sidePanelExpanded={sidePanelExpanded}
+            onSelectSidePanelApp={(appId) => setSidePanelApp(appId)}
+            onToggleSidePanelExpand={() => setSidePanelExpanded((expanded) => !expanded)}
+            onCloseSidePanel={() => setSidePanelApp(null)}
+          />
+        </MomentComposerProvider>
+      </ReminderProvider>
       {callController && state.account && (
         <CallWorkspaceChrome
           connection={connection}
@@ -1312,6 +1384,34 @@ function Chats({
           messages={msgSelection.downloadDialog.messages}
           close={() => msgSelection.setDownloadDialog(null)}
           completed={() => msgSelection.clearSelection()}
+        />
+      )}
+      {msgSelection.batchRecallDialog && state.account && (
+        <BatchRecallDialog
+          connection={connection}
+          accountId={state.account}
+          sourceThreadId={msgSelection.batchRecallDialog.sourceThreadId}
+          messages={msgSelection.batchRecallDialog.messages}
+          attempts={msgSelection.batchRecallAttempts.current}
+          onClose={() => msgSelection.setBatchRecallDialog(null)}
+          onCompleted={() => msgSelection.clearSelection()}
+        />
+      )}
+      {reminders.dialogMessage && state.account && (
+        <SetReminderDialog
+          connection={connection}
+          accountId={state.account}
+          message={reminders.dialogMessage}
+          senderName={
+            reminders.dialogMessage.direction === "outgoing"
+              ? t("main.you")
+              : reminders.dialogMessage.senderId
+                ? name(reminders.dialogMessage.senderId)
+                : name(reminders.dialogMessage.threadId)
+          }
+          onClose={() => reminders.setDialogMessage(null)}
+          onSaved={() => reminders.setPopoverOpen(true)}
+          onOpenReminders={() => reminders.setPopoverOpen(true)}
         />
       )}
 

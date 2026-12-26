@@ -41,6 +41,7 @@ mod me_cli;
 mod messages_send_args;
 mod miniprogram_cli;
 mod moments_cli;
+mod official_accounts_cli;
 mod outcome;
 mod output;
 mod parent_watch;
@@ -293,6 +294,12 @@ enum Command {
     Moments {
         #[command(subcommand)]
         command: moments_cli::MomentsCommand,
+    },
+    /// List followed Official Accounts, inspect or refresh profiles, and read their article feed.
+    #[command(name = "official-accounts")]
+    OfficialAccounts {
+        #[command(subcommand)]
+        command: official_accounts_cli::OfficialAccountsCommand,
     },
     /// Read or send messages and retrieve their attachments.
     Messages {
@@ -869,10 +876,16 @@ enum MessageCommand {
         #[command(subcommand)]
         command: MediaJobAction,
     },
-    /// List messages in a chat.
+    /// List messages in a chat, or search messages across every chat when no chat ID is given.
     List {
-        /// Chat ID from wx chats list.
-        thread: String,
+        /// Chat ID from wx chats list. Omit to search or list across every chat in the account.
+        thread: Option<String>,
+        /// Only list messages matching this text; repeat it with --cursor to scan older history.
+        #[arg(long)]
+        search: Option<String>,
+        /// Only list messages from chats of this kind when no chat ID is given: direct, group or system.
+        #[arg(long, value_parser = ["direct", "group", "system"], conflicts_with = "thread")]
+        kind: Option<String>,
         /// Continue from the next-page cursor of the previous result.
         #[arg(long)]
         cursor: Option<String>,

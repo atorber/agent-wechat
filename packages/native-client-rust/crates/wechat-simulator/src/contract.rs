@@ -189,6 +189,21 @@ pub enum Request {
         session: Session,
         cover_bytes: Vec<u8>,
     },
+    TextStatusIcons {
+        session: Session,
+    },
+    TextStatusHistories {
+        session: Session,
+        limit: u32,
+    },
+    PublishTextStatus {
+        session: Session,
+        input: wechat_protocol::text_status::PublishTextStatusInput,
+    },
+    ClearTextStatus {
+        session: Session,
+        status_id: String,
+    },
     Room {
         session: Session,
         room: String,
@@ -215,6 +230,18 @@ pub enum Request {
         session: Session,
         receiver: String,
         status: wechat_protocol::typing::TypingStatus,
+    },
+    /// Refresh an Official Account's public attributes (`bizattrsync`, CGI 1075).
+    SyncOfficialAccountAttributes {
+        session: Session,
+        username: String,
+        last_attr_version: Vec<u8>,
+    },
+    /// Query read-only subscribe-message settings for an Official Account (`subscribemsg`, CGI 2920).
+    OfficialAccountNotices {
+        session: Session,
+        username: String,
+        action: wechat_protocol::official_accounts::SubscribeMsgReadAction,
     },
 }
 impl Request {
@@ -256,11 +283,17 @@ impl Request {
             Self::OwnQrCode { .. } => "own_qr_code",
             Self::DownloadOwnCover { .. } => "download_own_cover",
             Self::UploadOwnCover { .. } => "upload_own_cover",
+            Self::TextStatusIcons { .. } => "text_status_icons",
+            Self::TextStatusHistories { .. } => "text_status_histories",
+            Self::PublishTextStatus { .. } => "publish_text_status",
+            Self::ClearTextStatus { .. } => "clear_text_status",
             Self::Room { .. } => "room",
             Self::Moments { request, .. } => request.op(),
             Self::Favorites { request, .. } => request.op(),
             Self::SyncTypingTickets { .. } => "sync_typing_tickets",
             Self::SendTyping { .. } => "send_typing",
+            Self::SyncOfficialAccountAttributes { .. } => "sync_official_account_attributes",
+            Self::OfficialAccountNotices { .. } => "official_account_notices",
         }
     }
 }
@@ -458,6 +491,26 @@ pub struct Authorization {
 pub struct SendReply {
     pub accepted: bool,
     pub server_id: Option<String>,
+    /// WeChat-style result code when refused (`0` when accepted; `-1` when omitted on a refusal).
+    #[serde(default)]
+    pub service_code: i32,
+}
+
+/// Parameters for [`Control::GroupNotice`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupNoticeControl {
+    pub account: String,
+    pub room: String,
+    pub template_type: String,
+    #[serde(default)]
+    pub template: String,
+    #[serde(default)]
+    pub pc_plain: Option<String>,
+    #[serde(default)]
+    pub links_xml: Option<String>,
+    #[serde(default = "yes")]
+    pub notify: bool,
 }
 
 /// Reply to [`Request::SendPat`].
@@ -467,6 +520,9 @@ pub struct PatReply {
     pub server_id: Option<String>,
     /// The `<sysmsg type="pat">` the service fills in for the sender.
     pub sysmsg: String,
+    /// WeChat-style result code when refused (`0` when accepted; `-1` when omitted on a refusal).
+    #[serde(default)]
+    pub service_code: i32,
 }
 
 /// Red packet simulator RPCs (`receivewxhb`, `openwxhb`, `qrydetailwxhb`).
@@ -605,6 +661,11 @@ pub enum Control {
     SeedWecom {
         account: String,
     },
+    /// Seed two synthetic followed Official Accounts (`gh_sim_harbour` and
+    /// `gh_sim_transit`) along with a multi-article push and a template card.
+    SeedOfficialAccounts {
+        account: String,
+    },
     /// The account's next `count` valid lookups of one metadata kind, for any
     /// group or contact, fail as if the network dropped them. `count` 0 clears
     /// the fault. The state reports what remains.
@@ -616,7 +677,13 @@ pub enum Control {
     SendFault {
         account: String,
         fault: SendFault,
+        /// Optional non-zero service code returned when `fault` is `reject` (defaults to `-1`).
+        #[serde(default)]
+        service_code: Option<i32>,
     },
+    /// Deliver a group-named `sysmsgtemplate` system notice (`room@chatroom:\n<sysmsg ...>`)
+    /// into a joined group's sync stream.
+    GroupNotice(GroupNoticeControl),
     /// Refuses the account's saved-device sign-ins with `code` until cleared
     /// with `null`. QR sign-ins are unaffected.
     SavedLoginFault {

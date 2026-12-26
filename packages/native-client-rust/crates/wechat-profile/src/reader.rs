@@ -22,7 +22,7 @@ use std::{
     io::Read,
 };
 #[path = "reader_messages.rs"]
-mod messages;
+pub(crate) mod messages;
 #[path = "thread_previews.rs"]
 pub(crate) mod thread_previews;
 
@@ -297,7 +297,7 @@ pub(crate) fn decode(r: &RawFields, column: &str, flag: &str, max: usize) -> Res
         }),
     }
 }
-fn name_map(c: &Connection) -> Result<BTreeMap<i64, String>> {
+pub(crate) fn name_map(c: &Connection) -> Result<BTreeMap<i64, String>> {
     let present: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id')",
         [],
@@ -335,7 +335,7 @@ pub(crate) fn shard(name: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })
 }
-fn validate_name(s: &str) -> Result<()> {
+pub(crate) fn validate_name(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 4096 || s.contains('\0') {
         Err(ProfileError::InvalidQuery)
     } else {
@@ -1105,7 +1105,7 @@ impl ProfileReader {
     }
 
     /// Build a message from its row, its chat and the shard's sender names.
-    fn message_record(
+    pub(crate) fn message_record(
         &self,
         r: RawFields,
         id: &SourceMessageId,
@@ -1366,7 +1366,7 @@ impl ProfileReader {
         )
     }
 }
-fn require_message_columns(table: &crate::TableSchema, database: &str) -> Result<()> {
+pub(crate) fn require_message_columns(table: &crate::TableSchema, database: &str) -> Result<()> {
     let required = [
         "local_id",
         "server_id",

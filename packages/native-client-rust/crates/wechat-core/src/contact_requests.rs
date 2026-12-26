@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 use wechat_profile::{ContactRequestMessage, ContactRequestProjection, StagedContactRequest};
 use wechat_protocol::{AcceptContactRequest, ContactRequestTarget, ContactRpc, SendContactRequest};
 
+#[cfg(test)]
+#[path = "contact_mutation_tests.rs"]
+mod contact_mutation_tests;
 #[path = "contact_mutation_finish.rs"]
 mod finish;
 #[path = "contact_label_edits.rs"]
@@ -282,7 +285,8 @@ impl Core {
             // An ordinary star or block copies the whole flag word too.
             action,
             ContactMutation::SetContactFlag { username, .. } if !is_wecom(username)
-        ) {
+        ) || matches!(action, ContactMutation::SetOfficialAccountStar { .. })
+        {
             ensure!(
                 !self
                     .store
@@ -293,7 +297,7 @@ impl Core {
         Ok(())
     }
 
-    fn ensure_no_active_contact_privacy(
+    pub(crate) fn ensure_no_active_contact_privacy(
         &self,
         account: &str,
         username: &str,
@@ -321,6 +325,7 @@ impl Core {
                 ContactMutation::SetContactFlag { username, .. } if !is_wecom(username) => {
                     Some(username.as_str())
                 }
+                ContactMutation::SetOfficialAccountStar { username, .. } => Some(username.as_str()),
                 ContactMutation::SendRequest {
                     privacy: Some(_), ..
                 }

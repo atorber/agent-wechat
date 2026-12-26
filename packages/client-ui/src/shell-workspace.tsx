@@ -18,7 +18,11 @@ import { ConversationMessages } from "./conversation-messages.tsx";
 import { ConversationNavigation } from "./conversation-navigation.tsx";
 import { FavoritesWorkspace } from "./favorites/favorites-workspace.tsx";
 import type { FavoritesState } from "./favorites/use-favorites.ts";
+import { OfficialAccountsWorkspace } from "./official-accounts/official-accounts-workspace.tsx";
+import type { OfficialAccountsState } from "./official-accounts/use-official-accounts.ts";
 import { ForwardContext } from "./forward-context.ts";
+import { GroupPinBanner } from "./group-pin-banner.tsx";
+import { GroupPinsProvider } from "./group-pins-context.tsx";
 import { t } from "./i18n.ts";
 import { MeWorkspace } from "./me/me-workspace.tsx";
 import type { MentionToken } from "./mentions.ts";
@@ -72,6 +76,9 @@ export type ShellWorkspaceProps = {
   requests: ReturnType<typeof useContactRequests>;
   setRequestSelection: (selection: RequestSelection | null) => void;
   favorites: FavoritesState;
+  officialAccounts: OfficialAccountsState;
+  mobileOfficialFeedOpen: boolean;
+  onCloseMobileOfficialFeed: () => void;
   momentNotices: MomentNoticesHandle;
   momentFeedStatus: MomentFeedStatusHandle;
   momentsFeedReloadToken?: number;
@@ -90,6 +97,7 @@ export type ShellWorkspaceProps = {
   setSimStatus: (value: string) => void;
   forwardEnabled: boolean;
   downloadEnabled: boolean;
+  recallEnabled?: boolean;
   msgSelection: ReturnType<typeof useMessageSelection>;
   composerInput: RefObject<HTMLDivElement | null>;
   messageInput: RefObject<HTMLTextAreaElement | null>;
@@ -162,6 +170,9 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
     requests,
     setRequestSelection,
     favorites,
+    officialAccounts,
+    mobileOfficialFeedOpen,
+    onCloseMobileOfficialFeed,
     momentNotices,
     momentFeedStatus,
     momentsFeedReloadToken,
@@ -180,6 +191,7 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
     setSimStatus,
     forwardEnabled,
     downloadEnabled,
+    recallEnabled = false,
     msgSelection,
     composerInput,
     messageInput,
@@ -284,6 +296,20 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
     return <FavoritesWorkspace connection={connection} here={here} view={view} favorites={favorites} />;
   }
 
+  if (view.name === "official-accounts" || view.name === "official-account") {
+    return (
+      <OfficialAccountsWorkspace
+        connection={connection}
+        here={here}
+        view={view}
+        officialAccounts={officialAccounts}
+        mobileFeedOpen={mobileOfficialFeedOpen}
+        onCloseMobileFeed={onCloseMobileOfficialFeed}
+        onOpenChat={(threadId) => select(threadId, "push", false)}
+      />
+    );
+  }
+
   const appScope: AppScope | null = state.account && state.selected ? { serverId: here.server, accountId: state.account, threadId: state.selected } : null;
   const chatBridge: AppChatBridge | undefined =
     state.account && state.selected
@@ -365,149 +391,169 @@ export function ShellWorkspace(props: ShellWorkspaceProps) {
         />
         {simulator && <SimulatorTools state={state} simBody={simBody} setSimBody={setSimBody} simStatus={simStatus} setSimStatus={setSimStatus} />}
         <ConversationNavigation key={`${state.account}:${state.selected}`} session={session} closeSearch={() => setInChat("")}>
-          <ReplyContext.Provider
-            value={{
-              enabled: active && (canQuoteTextCapability(state.capabilities) || canQuoteMediaCapability(state.capabilities)),
-              partialEnabled: active && canQuotePartialTextCapability(state.capabilities),
-              reply(message, partial) {
-                if (message.accountId !== state.account || message.threadId !== state.selected || !canReply(message)) return;
-                pendingQuote.current = undefined;
-                setQuoteRestoring(false);
-                setReplyDrafts((replies) => ({
-                  ...replies,
-                  [draftKey]: { message, ...(partial ? { partial } : {}) },
-                }));
-                focusMessage();
-              },
+          <GroupPinsProvider
+            connection={connection}
+            accountId={state.account}
+            group={state.selectedGroup}
+            connected={state.connected}
+            ownUsername={account?.ownUsername}
+            detailsOpen={details}
+            resolveName={name}
+            onOpenDetails={() => {
+              if (state.selected) router.push({ name: "info", ...here, thread: state.selected });
+            }}
+            onCloseDetails={() => {
+              const targetThread = view.name === "info" ? view.thread : state.selected;
+              if (targetThread) router.up(chatRoute(targetThread));
             }}
           >
-            <ForwardContext.Provider
+            <GroupPinBanner resolveName={name} />
+            <ReplyContext.Provider
               value={{
-                enabled: forwardEnabled,
-                downloadEnabled,
-                selecting: msgSelection.selectingForThread,
-                selectedIds: msgSelection.selectedIds,
-                canSelect: msgSelection.canSelect,
-                forwardOne: msgSelection.forwardOne,
-                forwardMany: msgSelection.forwardMany,
-                downloadMany: msgSelection.downloadMany,
-                startSelect: msgSelection.startSelect,
-                startSelectMany: msgSelection.startSelectMany,
-                toggleSelect: msgSelection.toggleSelect,
-                toggleSelectMany: msgSelection.toggleSelectMany,
+                enabled: active && (canQuoteTextCapability(state.capabilities) || canQuoteMediaCapability(state.capabilities)),
+                partialEnabled: active && canQuotePartialTextCapability(state.capabilities),
+                reply(message, partial) {
+                  if (message.accountId !== state.account || message.threadId !== state.selected || !canReply(message)) return;
+                  pendingQuote.current = undefined;
+                  setQuoteRestoring(false);
+                  setReplyDrafts((replies) => ({
+                    ...replies,
+                    [draftKey]: { message, ...(partial ? { partial } : {}) },
+                  }));
+                  focusMessage();
+                },
               }}
             >
-              <AppsContext.Provider
+              <ForwardContext.Provider
                 value={{
-                  scope: appScope,
-                  client: appsClient,
-                  openApp: onSelectSidePanelApp,
-                  resolveSenderName: name,
+                  enabled: forwardEnabled,
+                  downloadEnabled,
+                  recallEnabled,
+                  selecting: msgSelection.selectingForThread,
+                  selectedIds: msgSelection.selectedIds,
+                  canSelect: msgSelection.canSelect,
+                  forwardOne: msgSelection.forwardOne,
+                  forwardMany: msgSelection.forwardMany,
+                  downloadMany: msgSelection.downloadMany,
+                  startSelect: msgSelection.startSelect,
+                  startSelectMany: msgSelection.startSelectMany,
+                  toggleSelect: msgSelection.toggleSelect,
+                  toggleSelectMany: msgSelection.toggleSelectMany,
                 }}
               >
-                <PhotoViewer
-                  connection={connection}
-                  route={{
-                    id: route.name === "media" ? route.message : null,
-                    open: (message) => state.selected && router.push({ name: "media", ...here, thread: state.selected, message }),
-                    move: (message) => state.selected && router.replace({ name: "media", ...here, thread: state.selected, message }),
-                    close: () => state.selected && router.up(chatRoute(state.selected)),
-                    showMessage: (message) => state.selected && router.replace({ name: "message", ...here, thread: state.selected, message }),
-                    missing: () => state.selected && fallBack(t("main.photoOrVideoNotAvailable"), chatRoute(state.selected)),
+                <AppsContext.Provider
+                  value={{
+                    scope: appScope,
+                    client: appsClient,
+                    openApp: onSelectSidePanelApp,
+                    resolveSenderName: name,
                   }}
                 >
-                  {view.name === "message" && state.account && state.selected === view.thread && (
-                    <RouteMessage
-                      session={session}
-                      account={state.account}
-                      thread={view.thread}
-                      message={view.message}
-                      missing={() => fallBack(t("main.messageNotInChat"), chatRoute(view.thread))}
-                    />
-                  )}
-                  <div className="body-row">
-                    <section className="conversation" aria-label={t("main.conversation")}>
-                      <ConversationMessages
-                        connection={connection}
+                  <PhotoViewer
+                    connection={connection}
+                    route={{
+                      id: route.name === "media" ? route.message : null,
+                      open: (message) => state.selected && router.push({ name: "media", ...here, thread: state.selected, message }),
+                      move: (message) => state.selected && router.replace({ name: "media", ...here, thread: state.selected, message }),
+                      close: () => state.selected && router.up(chatRoute(state.selected)),
+                      showMessage: (message) => state.selected && router.replace({ name: "message", ...here, thread: state.selected, message }),
+                      missing: () => state.selected && fallBack(t("main.photoOrVideoNotAvailable"), chatRoute(state.selected)),
+                    }}
+                  >
+                    {view.name === "message" && state.account && state.selected === view.thread && (
+                      <RouteMessage
                         session={session}
-                        state={state}
-                        account={account}
-                        view={view}
-                        find={find}
-                        inChat={inChat}
-                        setInChat={setInChat}
-                        name={name}
-                        selectedThread={selectedThread}
-                        msgSelection={msgSelection}
-                        openMessageSenderCard={openMessageSenderCard}
-                        setRequestSelection={setRequestSelection}
-                      />
-                      <ChatComposer
-                        connection={connection}
-                        session={session}
-                        state={state}
-                        simulator={simulator}
-                        active={active}
-                        selectedName={selectedName}
-                        name={name}
-                        msgSelection={msgSelection}
-                        forwardEnabled={forwardEnabled}
-                        downloadEnabled={downloadEnabled}
-                        composerInput={composerInput}
-                        messageInput={messageInput}
-                        mentionInput={mentionInput}
-                        composing={composing}
-                        focusMessage={focusMessage}
-                        draftKey={draftKey}
-                        draft={draft}
-                        changeDraft={changeDraft}
-                        send={send}
-                        acknowledgeComposer={acknowledgeComposer}
-                        stickerDraft={stickerDraft}
-                        putSticker={putSticker}
-                        contactCardDraft={contactCardDraft}
-                        putContactCard={putContactCard}
-                        reply={reply}
-                        replyInvalid={replyInvalid}
-                        pendingQuote={pendingQuote}
-                        quoteRestoring={quoteRestoring}
-                        clearReply={clearReply}
-                        attachments={attachments}
-                        attachmentSendError={attachmentSendError}
-                        inlineEditor={inlineEditor}
-                        inlineCapable={inlineCapable}
-                        draftMentions={draftMentions}
-                        allowAllMention={allowAllMention}
-                        allMentionBlocked={allMentionBlocked}
-                        mentionOpen={mentionOpen}
-                        setMentionOpen={setMentionOpen}
-                        mentionProblems={mentionProblems}
-                        setMentionProblems={setMentionProblems}
-                      />
-                    </section>
-                    {details && state.selected && (
-                      <Details
-                        key={`${state.account}:${state.selected}`}
-                        connection={connection}
-                        threadId={state.selected}
-                        name={selectedName}
-                        onOpenContact={openContactCard}
-                        onOpenGroupCallPicker={(callType) => {
-                          const groupId = state.selected;
-                          if (!groupId) return;
-                          setGroupCallPicker({
-                            groupId,
-                            groupName: selectedName,
-                            callType,
-                          });
-                        }}
+                        account={state.account}
+                        thread={view.thread}
+                        message={view.message}
+                        missing={() => fallBack(t("main.messageNotInChat"), chatRoute(view.thread))}
                       />
                     )}
-                  </div>
-                </PhotoViewer>
-              </AppsContext.Provider>
-            </ForwardContext.Provider>
-          </ReplyContext.Provider>
+                    <div className="body-row">
+                      <section className="conversation" aria-label={t("main.conversation")}>
+                        <ConversationMessages
+                          connection={connection}
+                          session={session}
+                          state={state}
+                          account={account}
+                          view={view}
+                          find={find}
+                          inChat={inChat}
+                          setInChat={setInChat}
+                          name={name}
+                          selectedThread={selectedThread}
+                          msgSelection={msgSelection}
+                          openMessageSenderCard={openMessageSenderCard}
+                          setRequestSelection={setRequestSelection}
+                        />
+                        <ChatComposer
+                          connection={connection}
+                          session={session}
+                          state={state}
+                          simulator={simulator}
+                          active={active}
+                          selectedName={selectedName}
+                          name={name}
+                          msgSelection={msgSelection}
+                          forwardEnabled={forwardEnabled}
+                          downloadEnabled={downloadEnabled}
+                          recallEnabled={recallEnabled}
+                          composerInput={composerInput}
+                          messageInput={messageInput}
+                          mentionInput={mentionInput}
+                          composing={composing}
+                          focusMessage={focusMessage}
+                          draftKey={draftKey}
+                          draft={draft}
+                          changeDraft={changeDraft}
+                          send={send}
+                          acknowledgeComposer={acknowledgeComposer}
+                          stickerDraft={stickerDraft}
+                          putSticker={putSticker}
+                          contactCardDraft={contactCardDraft}
+                          putContactCard={putContactCard}
+                          reply={reply}
+                          replyInvalid={replyInvalid}
+                          pendingQuote={pendingQuote}
+                          quoteRestoring={quoteRestoring}
+                          clearReply={clearReply}
+                          attachments={attachments}
+                          attachmentSendError={attachmentSendError}
+                          inlineEditor={inlineEditor}
+                          inlineCapable={inlineCapable}
+                          draftMentions={draftMentions}
+                          allowAllMention={allowAllMention}
+                          allMentionBlocked={allMentionBlocked}
+                          mentionOpen={mentionOpen}
+                          setMentionOpen={setMentionOpen}
+                          mentionProblems={mentionProblems}
+                          setMentionProblems={setMentionProblems}
+                        />
+                      </section>
+                      {details && state.selected && (
+                        <Details
+                          key={`${state.account}:${state.selected}`}
+                          connection={connection}
+                          threadId={state.selected}
+                          name={selectedName}
+                          onOpenContact={openContactCard}
+                          onOpenGroupCallPicker={(callType) => {
+                            const groupId = state.selected;
+                            if (!groupId) return;
+                            setGroupCallPicker({
+                              groupId,
+                              groupName: selectedName,
+                              callType,
+                            });
+                          }}
+                        />
+                      )}
+                    </div>
+                  </PhotoViewer>
+                </AppsContext.Provider>
+              </ForwardContext.Provider>
+            </ReplyContext.Provider>
+          </GroupPinsProvider>
         </ConversationNavigation>
       </main>
       {sidePanelApp && appScope && (

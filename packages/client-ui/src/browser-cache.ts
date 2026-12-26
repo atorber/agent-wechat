@@ -23,7 +23,7 @@ export type AccountSnapshot = {
 };
 export type ViewState = {
   thread?: string;
-  section?: "chats" | "contacts" | "favorites" | "moments" | "workplace" | "me";
+  section?: "chats" | "contacts" | "favorites" | "workplace" | "official-accounts" | "moments" | "me";
   categories?: ConversationCategory[];
   filter?: "all" | "unread" | "groups";
 };

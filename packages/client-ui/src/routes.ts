@@ -27,6 +27,8 @@ export type RouteName =
   | "moment-detail"
   | "workplace"
   | "workplace-app"
+  | "official-accounts"
+  | "official-account"
   | "me"
   | "new-chat"
   | "settings";
@@ -53,6 +55,8 @@ export type Route =
   | { name: "moment-detail"; server: string; account: string; postId: string }
   | { name: "workplace"; server: string; account: string }
   | { name: "workplace-app"; server: string; account: string; app: string }
+  | { name: "official-accounts"; server: string; account: string }
+  | { name: "official-account"; server: string; account: string; officialAccount: string }
   | { name: "me"; server: string; account: string }
   | { name: "new-chat"; server: string; account: string }
   | { name: "settings"; server: string; account: string };
@@ -176,6 +180,16 @@ export const routeTable: readonly RouteEntry[] = [
     pattern: "/{server}/{account}/workplace/{app}",
     name: "workplace-app",
     description: "One Workplace app view for one account.",
+  },
+  {
+    pattern: "/{server}/{account}/official-accounts",
+    name: "official-accounts",
+    description: "Followed Official Accounts and their combined article feed for one account.",
+  },
+  {
+    pattern: "/{server}/{account}/official-accounts/{officialAccount}",
+    name: "official-account",
+    description: "One followed Official Account with its profile summary and saved articles.",
   },
   {
     pattern: "/{server}/{account}/me",

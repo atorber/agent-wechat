@@ -535,6 +535,7 @@ wx favorites get <ID> | position 1, required | Favorite ID from favorites list
 wx favorites list | - | List favorites, newest change first, and start reading changes from WeChat in the background. Starred is unknown (null with --json) while a favorite is pending, or when its stored copy doesn't say
 wx favorites list --cursor | takes <CURSOR> | Continue from the nextCursor of the previous page
 wx favorites list --limit | takes <LIMIT> | How many favorites to show, from 1 to 200 (default 50)
+wx favorites list --starred | switch | Only starred favorites. Items whose star status is unknown are left out
 wx favorites list --tag | takes <TAG> | Only favorites with this tag, by name or ID
 wx favorites list --type | takes <TYPE> | Only favorites of this type, such as text, image, link, file, location or chat_history
 wx favorites media | - | Retrieve one favorite attachment, note body, or Channels cover/video, or report its availability
@@ -725,6 +726,21 @@ wx me set --nickname | takes <NICKNAME> | New display nickname (non-empty, up to
 wx me set --pat-suffix | takes <PAT_SUFFIX> | New pat / "Tickle" suffix (up to 16 UTF-8 bytes)
 wx me set --province | takes <PROVINCE> | New region province or state
 wx me set --signature | takes <SIGNATURE> | New personal signature ("What's Up", up to 60 half-width units)
+wx me status | - | View, set, clear, or list icons for the account's 24-hour personal status
+wx me status clear | - | End the currently active 24-hour status (no-op when none is active)
+wx me status get | - | Show the account's currently active 24-hour status and who can see it
+wx me status icons | - | List active status icons grouped by category from WeChat
+wx me status set | - | Publish or replace the account's 24-hour status with explicit visibility
+wx me status set --everyone | switch | Show the status to all contacts allowed by your privacy settings
+wx me status set --hidden-from | takes <WXID>, repeatable | Hide the status from this contact WeChat ID; repeat for more contacts
+wx me status set --hidden-from-label | takes <ID>, repeatable | Hide the status from contacts with this label ID (from `wx contacts labels list`); repeat for more labels
+wx me status set --icon | required, takes <ID> | Active status icon ID from `wx me status icons` (for example `1011` or `userdefine`)
+wx me status set --icon-label | takes <LABEL> | Display label for the icon (required when `--icon userdefine`)
+wx me status set --idempotency-key | takes <KEY> | Use a fresh key for each new status; reuse a key only when retrying the same publish
+wx me status set --only-me | switch | Show the status only to you
+wx me status set --visible-to | takes <WXID>, repeatable | Show the status only to this contact WeChat ID; repeat for more contacts
+wx me status set --visible-to-label | takes <ID>, repeatable | Show the status only to contacts with this label ID (from `wx contacts labels list`); repeat for more labels
+wx me status set <TEXT> | position 1 | Optional status text (up to 2000 half-width units; omit for an icon-only status)
 wx media-jobs | - | Inspect, cancel or retry media jobs: file, image, video and voice sends, downloads and sticker work
 wx media-jobs cancel | - | Ask a media job to stop
 wx media-jobs cancel <ID> | position 1, required | Job ID, starting with job_, printed by a file, image, video or voice send, a download or a sticker command
@@ -740,6 +756,7 @@ wx media-jobs retry <ID> | position 1, required | Job ID, starting with job_, pr
 wx media-jobs status | hidden alias | Alias of wx media-jobs get
 wx messages | - | Read or send messages and retrieve their attachments
 wx messages article | - | Print the Official Account article a message links to, as Markdown. The daemon fetches the page with the account's web session; only mp.weixin.qq.com links are read
+wx messages article --item | takes <ITEM>, default 0 | Zero-based article index within a multi-article Official Account push (0 is the cover article)
 wx messages article <ID> | position 1, required | Message ID from wx messages list (the id field)
 wx messages download | - | Download one or more stored messages as a raw file, ZIP archive or extracted directory
 wx messages download --cached-only | switch | Use only rendered text and copies the daemon has already saved; never start a transfer
@@ -773,10 +790,12 @@ wx messages forward <TO_CHAT> | position 1, required | Destination chat ID from 
 wx messages get | - | Show a message by local ID, optionally qualified by chat
 wx messages get <ID> | position 2 | Message ID from wx messages list, checked to belong to the chat
 wx messages get <THREAD_OR_ID> | position 1, required | Message ID, or the chat ID when a message ID follows
-wx messages list | - | List messages in a chat
+wx messages list | - | List messages in a chat, or search messages across every chat when no chat ID is given
 wx messages list --cursor | takes <CURSOR> | Continue from the next-page cursor of the previous result
+wx messages list --kind | takes <KIND>, values direct|group|system | Only list messages from chats of this kind when no chat ID is given: direct, group or system
 wx messages list --limit | takes <LIMIT> | Return at most this many items
-wx messages list <THREAD> | position 1, required | Chat ID from wx chats list
+wx messages list --search | takes <SEARCH> | Only list messages matching this text; repeat it with --cursor to scan older history
+wx messages list <THREAD> | position 1 | Chat ID from wx chats list. Omit to search or list across every chat in the account
 wx messages media | - | Retrieve a message attachment or report its availability
 wx messages media --cached-only | switch | Use only a copy the daemon has already saved; never start a download
 wx messages media --detach | switch | Return as soon as the work is queued instead of waiting for it
@@ -968,6 +987,53 @@ wx moments unlike | - | Take your like of a post back
 wx moments unlike <ID> | position 1, required | Post ID from wx moments list
 wx moments unpin | - | Take the pin of one of your own posts away
 wx moments unpin <ID> | position 1, required | Post ID from wx moments list
+wx official-accounts | - | List followed Official Accounts, inspect or refresh profiles, and read their article feed
+wx official-accounts feed | - | Read saved Official Account article pushes in newest-first order, including every item in multi-article pushes
+wx official-accounts feed --account-id | takes <ACCOUNT_ID> | Show only pushes from this Official Account username
+wx official-accounts feed --cursor | takes <CURSOR> | Continuation cursor from the previous page's nextCursor
+wx official-accounts feed --limit | takes <LIMIT> | Maximum number of pushes to return (1 to 200)
+wx official-accounts feed --search | takes <SEARCH>, alias --q | Local text search over saved article titles, digests, URLs and publisher names or pinyin (also accepts --q)
+wx official-accounts follow | - | Follow an Official Account by direct ID (gh_...) or by --target-ref from `search`
+wx official-accounts follow --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts follow --idempotency-key | takes <IDEMPOTENCY_KEY> | Stable idempotency key for this follow request. Generated automatically if omitted
+wx official-accounts follow --target-ref | takes <TARGET_REF> | Opaque targetRef returned by `wx official-accounts search`
+wx official-accounts follow --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts follow <ID> | position 1 | Direct Official Account username (for example gh_...). Omit when passing --target-ref
+wx official-accounts get | - | Show one followed Official Account's profile, flags and menu summary
+wx official-accounts get <ID> | position 1, required | Official Account username (for example gh_... or weixin)
+wx official-accounts list | - | List followed Official Accounts from the saved profile
+wx official-accounts list --cursor | takes <CURSOR> | Continuation cursor from the previous page's nextCursor
+wx official-accounts list --kind | takes <KIND>, values subscription|service|other | Filter by Official Account category
+wx official-accounts list --limit | takes <LIMIT> | Maximum number of accounts to return (1 to 200)
+wx official-accounts list --q | takes <Q>, alias --search | Filter locally by text or Chinese pinyin matching name, remark, alias, ID, intro or verification info (also accepts --search)
+wx official-accounts list --starred | switch | Show only starred Official Accounts
+wx official-accounts menu | - | Show an Official Account's custom menu, or click one of its menu buttons
+wx official-accounts menu <ID> | position 1, required | Official Account username to inspect
+wx official-accounts menu click | - | Click a custom menu button (`type: click`) on a followed Official Account
+wx official-accounts menu click --button-id | required, takes <BUTTON_ID> | Server-assigned button ID from `wx official-accounts menu <ID>`
+wx official-accounts menu click --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts menu click --idempotency-key | takes <IDEMPOTENCY_KEY> | Stable idempotency key for this click request. Generated automatically if omitted
+wx official-accounts menu click --key | required, takes <KEY> | Event key of the click button from `wx official-accounts menu <ID>`
+wx official-accounts menu click --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts menu click <ID> | position 1, required | Official Account username
+wx official-accounts notices | - | Read subscribe-message notification settings for a saved Official Account (read-only)
+wx official-accounts notices <ID> | position 1, required | Official Account username to query
+wx official-accounts refresh | - | Fetch the latest public attributes and menu metadata for one followed Official Account from WeChat
+wx official-accounts refresh <ID> | position 1, required | Official Account username (for example gh_... or weixin)
+wx official-accounts search | - | Search for an Official Account by exact public WeChat ID or alias
+wx official-accounts search <QUERY> | position 1, required | Exact public WeChat ID or alias to look up
+wx official-accounts star | - | Star a followed Official Account so it sorts at the top of the list
+wx official-accounts star --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts star --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts star <ID> | position 1, required | Official Account username to star
+wx official-accounts unfollow | - | Unfollow a saved Official Account while keeping local chat history
+wx official-accounts unfollow --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts unfollow --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts unfollow <ID> | position 1, required | Official Account username to unfollow
+wx official-accounts unstar | - | Remove the star from a followed Official Account
+wx official-accounts unstar --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts unstar --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts unstar <ID> | position 1, required | Official Account username to unstar
 wx operations | hidden alias | Alias of wx account-operations
 wx profile | hidden alias | Alias of wx profiles
 wx profiles | - | Register and read stopped local WeChat profiles

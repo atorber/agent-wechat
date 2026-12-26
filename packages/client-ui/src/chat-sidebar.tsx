@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import type { NativeThread } from "@agent-wechat/shared";
+import type { MessageReminder, NativeThread } from "@agent-wechat/shared";
 import type { RequestSelection, useContactRequests } from "./contact-requests.tsx";
 import { ContactsSidebarList } from "./contacts-sidebar-list.tsx";
 import { ConversationRow } from "./conversation-row.tsx";
@@ -8,6 +8,7 @@ import type { ConversationCategory } from "./conversation-filters.ts";
 import { t } from "./i18n.ts";
 import type { LocalHubStatus } from "./desktop.ts";
 import type { Connection } from "./connection.ts";
+import { RemindersHeaderButton } from "./message-reminders.tsx";
 import { buildChatSidebarItems } from "./minimized-groups.ts";
 import { MinimizedGroupsEmpty, MinimizedGroupsHeader, MinimizedGroupsRow } from "./minimized-groups.tsx";
 import { PullToRefreshIndicator, usePullToRefresh } from "./pull-to-refresh.tsx";
@@ -46,7 +47,7 @@ export function ChatsRail({
   state: SessionState;
   account: Account | undefined;
   here: { server: string; account: string };
-  section: "chats" | "contacts" | "favorites" | "moments" | "workplace" | "me";
+  section: "chats" | "contacts" | "favorites" | "workplace" | "official-accounts" | "moments" | "me";
   listRoute: Route;
   onOpenChats?: () => void;
   onOpenMoments?: () => void;
@@ -95,6 +96,15 @@ export function ChatsRail({
         onClick={() => router.push({ name: "favorites", ...here })}
       >
         <Icon name="bookmark" />
+      </button>
+      <button
+        type="button"
+        className={`nav-btn ${section === "official-accounts" ? "active" : ""}`}
+        aria-label={t("officialAccounts.title")}
+        title={t("main.officialAccounts")}
+        onClick={() => router.push({ name: "official-accounts", ...here })}
+      >
+        <Icon name="official-accounts" />
       </button>
       <button
         type="button"
@@ -178,6 +188,9 @@ export function ChatsSidebar({
   localHubBanner,
   localHubStatus,
   setFocusTroubleshoot,
+  remindersOpen = false,
+  setRemindersOpen,
+  onSelectReminder,
 }: {
   connection: Connection;
   state: SessionState;
@@ -209,6 +222,9 @@ export function ChatsSidebar({
   localHubBanner: string | null;
   localHubStatus: LocalHubStatus | null;
   setFocusTroubleshoot: (focus: boolean) => void;
+  remindersOpen?: boolean;
+  setRemindersOpen?: (open: boolean) => void;
+  onSelectReminder?: (reminder: MessageReminder) => void;
 }) {
   const [chatListNode, setChatListNode] = useState<HTMLDivElement | null>(null);
   const [refreshingChats, setRefreshingChats] = useState(false);
@@ -250,11 +266,23 @@ export function ChatsSidebar({
           <div className="eyebrow">{account?.alias || "AgentWechat"}</div>
           <div className="title-row">
             <h1>{section === "chats" ? t("main.messages") : t("main.contacts")}</h1>
-            <Button
-              icon="plus"
-              label={section === "contacts" ? t("main.findPerson") : t("main.newConversation")}
-              onClick={() => (section === "contacts" ? setOmniScope("otherPeople") : router.push({ name: "new-chat", ...here }))}
-            />
+            <div className="title-row-actions">
+              {section === "chats" && setRemindersOpen && onSelectReminder && (
+                <RemindersHeaderButton
+                  connection={connection}
+                  accountId={state.account}
+                  open={remindersOpen}
+                  onOpenChange={setRemindersOpen}
+                  resolveName={name}
+                  onSelectReminder={onSelectReminder}
+                />
+              )}
+              <Button
+                icon="plus"
+                label={section === "contacts" ? t("main.findPerson") : t("main.newConversation")}
+                onClick={() => (section === "contacts" ? setOmniScope("otherPeople") : router.push({ name: "new-chat", ...here }))}
+              />
+            </div>
           </div>
           <button
             title={section === "contacts" ? t("main.searchContacts") : t("main.searchConversations")}
